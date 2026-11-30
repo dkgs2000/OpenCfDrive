@@ -27,12 +27,18 @@ public sealed record ListingOptions(string? HashType = null, bool WithTimes = tr
 ///  - <c>operations/readfile</c> does not exist; raw bytes come from --rc-serve
 ///    (see <see cref="RcloneServeClient"/>).
 ///  - <c>operations/uploadfile</c> takes <c>fs</c>/<c>remote</c> as query
-///    parameters and the payload in a multipart field named <c>file</c>.
+///    parameters and the payload in a multipart field named <c>file</c>. It is
+///    rclone's rcat: a stream of unknown size.
+///  - <c>operations/copyfile</c> takes the local folder as a remote of its own
+///    (<see cref="LocalFolder"/>); with rclone's usual encoding for Windows a
+///    name with a full-width ？ or ： is "object not found".
 /// </summary>
 public sealed class RcloneRcClient : IDisposable
 {
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _uploads;
     private readonly string _rcUrl;
+    private bool? _seesLocalFiles;
 
     public RcloneRcClient(string rcUrl)
         : this(new RcloneEndpoint(rcUrl))
@@ -40,9 +46,20 @@ public sealed class RcloneRcClient : IDisposable
     }
 
     public RcloneRcClient(RcloneEndpoint endpoint)
+        : this(endpoint, TimeSpan.FromMinutes(10))
+    {
+    }
+
+    /// <param name="requestTimeout">
+    /// How long a request may take. Not an upload: however long the file takes
+    /// on its way, rclone answers only then, and it gives up by itself on a
+    /// server that takes nothing any more (its --timeout).
+    /// </param>
+    internal RcloneRcClient(RcloneEndpoint endpoint, TimeSpan requestTimeout)
     {
         _rcUrl = endpoint.BaseUrl;
-        _httpClient = endpoint.CreateHttpClient(TimeSpan.FromMinutes(10));
+        _httpClient = endpoint.CreateHttpClient(requestTimeout);
+        _uploads = endpoint.CreateHttpClient(Timeout.InfiniteTimeSpan);
     }
 
     public string RcUrl => _rcUrl;
@@ -270,8 +287,14 @@ public sealed class RcloneRcClient : IDisposable
     }
 
     /// <summary>
-    /// Uploads a local file via <c>POST /operations/uploadfile</c>
-    /// (multipart/form-data with the bytes in the <c>file</c> field).
+    /// Uploads a local file over whatever the server has at that path. With
+    /// rclone's copy of one file (<c>operations/copyfile</c>) where rclone can
+    /// read it itself: rclone then knows its size, so it makes no temporary
+    /// copy first on servers that cannot take a stream, tries again after a
+    /// lost connection, and keeps the file's time where the server does. An
+    /// rclone on another PC is sent the bytes instead (<c>operations/uploadfile</c>).
+    /// Until it is sent the file is held as it is: refused while a program has
+    /// it open for writing, and no program can change it meanwhile.
     /// </summary>
     public async Task UploadFileAsync(
         string fs,
@@ -279,25 +302,149 @@ public sealed class RcloneRcClient : IDisposable
         string localFilePath,
         CancellationToken cancellationToken = default)
     {
-        var fsQuery = Uri.EscapeDataString(fs);
-        var remoteQuery = Uri.EscapeDataString(remoteDirectory.Trim('/'));
-        var url = $"{_rcUrl}/operations/uploadfile?fs={fsQuery}&remote={remoteQuery}";
-
-        using var form = new MultipartFormDataContent();
-        await using var fileStream = File.OpenRead(localFilePath);
-        var fileContent = new StreamContent(fileStream);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        form.Add(fileContent, "file", Path.GetFileName(localFilePath));
-
-        using var response = await _httpClient.PostAsync(url, form, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
+        await using var file = File.OpenRead(localFilePath);
+        if (await SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException(
-                $"operations/uploadfile failed ({(int)response.StatusCode}): {body}");
+            await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await SendFileAsync(fs, remoteDirectory.Trim('/'), file, Path.GetFileName(localFilePath), cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Whether this rclone reads the files of this PC: one that runs on
+    /// another PC (or in a container) is reached the same way, over 127.0.0.1
+    /// too, and the same path there can be another file. So it is asked for a
+    /// file just made here, under a name nothing else has. Asked once.
+    /// </summary>
+    public async Task<bool> SeesLocalFilesAsync(CancellationToken cancellationToken = default)
+    {
+        if (_seesLocalFiles is { } known)
+        {
+            return known;
+        }
+
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+        var name = $"opencfdrive-{Guid.NewGuid():N}.tmp";
+        FileStream marker;
+        try
+        {
+            marker = new FileStream(
+                Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false; // cannot ask now: sent through it, which always works
+        }
+
+        await using var made = marker;
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/stat")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { fs = LocalFolder(folder), remote = name }), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            // It has no such folder, or no such kind of path.
+            _seesLocalFiles = false;
+            return false;
+        }
+
+        using var doc = JsonDocument.Parse(body);
+        var sees = doc.RootElement.TryGetProperty("item", out var item) && item.ValueKind == JsonValueKind.Object;
+        _seesLocalFiles = sees;
+        return sees;
+    }
+
+    /// <summary>
+    /// A folder of this PC as rclone takes a remote: names as they are on
+    /// disk. rclone's own encoding for Windows takes a full-width ？ or ： for
+    /// the ? or : that Windows does not allow.
+    /// </summary>
+    private static object LocalFolder(string path) =>
+        new Dictionary<string, string> { ["type"] = "local", ["encoding"] = "Raw", ["_root"] = path };
+
+    private async Task CopyFileAsync(string fs, string remoteDirectory, string localFilePath, CancellationToken cancellationToken)
+    {
+        var path = Path.GetFullPath(localFilePath);
+        var name = Path.GetFileName(path);
+        var payload = new
+        {
+            srcFs = LocalFolder(Path.GetDirectoryName(path)!),
+            srcRemote = name,
+            dstFs = fs,
+            dstRemote = remoteDirectory.Length == 0 ? name : $"{remoteDirectory}/{name}",
+
+            // The caller has compared the file with the server's: it is sent
+            // whatever its size and time, without asking for the server's
+            // again, and straight to its name (not under a temporary one that
+            // others would see, on SFTP and the like).
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true },
+        };
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/copyfile")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await _uploads.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SendFileAsync(string fs, string remoteDirectory, Stream file, string name, CancellationToken cancellationToken)
+    {
+        var url = $"{_rcUrl}/operations/uploadfile?fs={Uri.EscapeDataString(fs)}&remote={Uri.EscapeDataString(remoteDirectory)}";
+        using var form = new MultipartFormDataContent();
+        var fileContent = new StreamContent(file);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        form.Add(fileContent, "file", name);
+
+        using var response = await _uploads.PostAsync(url, form, cancellationToken).ConfigureAwait(false);
+        await ThrowIfFailedAsync(response, "operations/uploadfile", cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ThrowIfFailedAsync(HttpResponseMessage response, string command, CancellationToken cancellationToken)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+        }
+    }
+
+    /// <summary>
+    /// rclone's answer to a failed call with only its error: it repeats the
+    /// whole request too, and the text is shown to the user (the file's state
+    /// in Explorer).
+    /// </summary>
+    internal static string ErrorOf(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("error", out var error) && error.GetString() is { Length: > 0 } text)
+            {
+                return JsonSerializer.Serialize(new { error = text }, ErrorJson);
+            }
+        }
+        catch (JsonException)
+        {
+            // Not rclone's own answer: as it is.
+        }
+
+        return body;
+    }
+
+    private static readonly JsonSerializerOptions ErrorJson = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public async Task DeleteFileAsync(string fs, string remoteFile, CancellationToken cancellationToken = default)
     {
@@ -391,7 +538,7 @@ public sealed class RcloneRcClient : IDisposable
     {
         var payload = new
         {
-            fs = Path.GetDirectoryName(Path.GetFullPath(localPath)),
+            fs = LocalFolder(Path.GetDirectoryName(Path.GetFullPath(localPath))!),
             remote = Path.GetFileName(localPath),
             hashType,
         };
@@ -500,5 +647,9 @@ public sealed class RcloneRcClient : IDisposable
         message.Contains("object not found", StringComparison.OrdinalIgnoreCase) ||
         message.Contains("directory not found", StringComparison.OrdinalIgnoreCase);
 
-    public void Dispose() => _httpClient.Dispose();
+    public void Dispose()
+    {
+        _httpClient.Dispose();
+        _uploads.Dispose();
+    }
 }

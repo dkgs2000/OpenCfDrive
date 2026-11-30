@@ -484,6 +484,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                 _log?.Invoke(_capabilities.Describe(_remote));
 
+                if (!await _rc.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
+                }
+
                 // Another kind of hash than last time (the remote was set up
                 // again): the ones kept say nothing about the new kind.
                 var hashType = _capabilities.HashType ?? string.Empty;

@@ -1,0 +1,279 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Tests.TestSupport;
+using Xunit.Abstractions;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>
+/// What becomes of an upload when something goes wrong on its way, with real
+/// rclone against a WebDAV server that can be made to misbehave; and, through
+/// the engine on a real drive, that no local change is lost by it.
+/// </summary>
+public sealed class UploadContractTests(ITestOutputHelper output)
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// A connection lost half way: rclone sends the file again by itself.
+    /// Sent as a stream (operations/uploadfile) it could not, on a server
+    /// that takes one: the upload failed.
+    /// </summary>
+    [SkippableFact]
+    public async Task AConnectionLostHalfWay_IsTriedAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        var file = MakeFile(env.TempRoot, "big.bin", 2_000_000);
+
+        server.LoseConnections(1);
+        using var rc = new RcloneRcClient(env.RcUrl);
+        await rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout);
+
+        Assert.Equal(2, server.Uploads.Count);
+        Assert.Equal(File.ReadAllText(file), RcloneTestEnvironment.GetFile(env.WebDavUrl, "big.bin"));
+    }
+
+    /// <summary>
+    /// The server keeps the file's own time, where it keeps times, as
+    /// Nextcloud's and OneDrive's clients have it; a stream got the time of
+    /// its upload.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheFilesTime_GoesWithIt()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        var file = MakeFile(env.TempRoot, "old.txt", 100);
+        var time = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(file, time);
+
+        using var rc = new RcloneRcClient(env.RcUrl);
+        await rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout);
+
+        var item = Assert.Single(await rc.ListDirectoryAsync("probe:", ""));
+        Assert.Equal(time, item.ModifiedTime?.UtcDateTime);
+    }
+
+    /// <summary>
+    /// What arrived is not what was sent: rclone removes it from the server
+    /// and says so. Left there, it would look like a change someone made.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnUploadThatArrivesWrong_IsRemovedFromTheServer_AndFails()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        var file = MakeFile(env.TempRoot, "wrong.bin", 5000);
+
+        server.MisreportNextUpload();
+        using var rc = new RcloneRcClient(env.RcUrl);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout));
+
+        Assert.Contains("sizes differ", failure.Message);
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "wrong.bin"));
+    }
+
+    /// <summary>An edit whose upload arrived wrong is still here, and is sent again.</summary>
+    [SkippableFact]
+    public async Task AnEditThatArrivesWrong_IsSentAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await first.WaitAsync(Timeout);
+
+        server.MisreportNextUpload();
+        var failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("note.txt"), "second version");
+        Assert.Contains("sizes differ", await failed.WaitAsync(Timeout));
+
+        // The next look at the server finds the file gone; what is here is
+        // newer than what the server had, so it goes up again.
+        var again = drive.Next("Uploaded 'note.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await again.WaitAsync(Timeout);
+
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+        Assert.Equal("second version", File.ReadAllText(drive.PathOf("note.txt")).Trim());
+        Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+    }
+
+    /// <summary>
+    /// The service stops while a file is on its way: the upload ends with it,
+    /// nothing of it is on the server, and the file goes up when the service
+    /// is back.
+    /// </summary>
+    [SkippableFact]
+    public async Task AServiceStoppedMidUpload_SendsTheFileWhenItIsBack()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        server.Hold();
+        var content = new string('x', 2_000_000);
+        File.WriteAllText(drive.PathOf("big.txt"), content);
+        await server.Held.Task.WaitAsync(Timeout);
+        await drive.StopAsync();
+        server.Release();
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "big.txt"));
+
+        var sent = drive.Next("Uploaded 'big.txt'");
+        await drive.StartAsync();
+        await sent.WaitAsync(Timeout);
+        Assert.Equal(content, RcloneTestEnvironment.GetFile(env.WebDavUrl, "big.txt"));
+    }
+
+    /// <summary>The engine through the rclone the service starts for itself, as the installed app runs.</summary>
+    [SkippableFact]
+    public async Task TheEngine_UploadsThroughTheRcloneItRunsItself()
+    {
+        Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        var folder = Path.Combine(Path.GetTempPath(), "opencfdrive-upload", Guid.NewGuid().ToString("N"));
+        var data = Path.Combine(folder, "server");
+        Directory.CreateDirectory(data);
+        var config = Path.Combine(folder, "rclone.conf");
+        File.WriteAllText(config, $"[files]\ntype = alias\nremote = {data}\n");
+        await using (var daemon = await RcloneDaemon.StartAsync(
+            new RcloneProgram(Prerequisites.RcloneExe, RcloneSource.Chosen), config, Path.Combine(folder, "rclone.log"), null, CancellationToken.None))
+        await using (var drive = new Drive(output, daemon.Endpoint, "files:"))
+        {
+            await drive.StartAsync();
+            var sent = drive.Next("Uploaded 'what？.txt'");
+            File.WriteAllText(drive.PathOf("what？.txt"), "through its own rclone");
+            await sent.WaitAsync(Timeout);
+            var arrived = Assert.Single(Directory.GetFiles(data));
+            Assert.Equal("through its own rclone", File.ReadAllText(arrived));
+        }
+
+        Directory.Delete(folder, recursive: true);
+    }
+
+    /// <summary>Through another process: what a program does to a file of the drive.</summary>
+    private static void Edit(string path, string content) => Run($"/c echo {content}> \"{path}\"");
+
+    private static void Run(string arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { CreateNoWindow = true, UseShellExecute = false })!;
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static string MakeFile(string folder, string name, int size)
+    {
+        var path = Path.Combine(folder, name);
+        File.WriteAllText(path, new string('x', size));
+        return path;
+    }
+
+    /// <summary>A WebDAV remote that takes streams and keeps times (ownCloud's kind), unlike the environment's own.</summary>
+    private static async Task AddRemoteAsync(string rcUrl, string name, string url)
+    {
+        using var client = new HttpClient();
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            name,
+            type = "webdav",
+            parameters = new { url, vendor = "owncloud", user = "demo", pass = "demo" },
+            opt = new { obscure = true },
+        });
+        using var response = await client.PostAsync($"{rcUrl}/config/create", new StringContent(json, Encoding.UTF8, "application/json"));
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>A drive of its own, run by the engine in this process.</summary>
+    private sealed class Drive(ITestOutputHelper output, RcloneEndpoint endpoint, string remote) : IAsyncDisposable
+    {
+        private readonly string _folder = Path.Combine(Path.GetTempPath(), "opencfdrive-upload", Guid.NewGuid().ToString("N"));
+        private readonly ConcurrentDictionary<TaskCompletionSource<string>, string> _awaited = new();
+
+        public string Root => Path.Combine(_folder, "drive");
+
+        public CloudSyncEngine Engine { get; private set; } = null!;
+
+        public string PathOf(string name) => Path.Combine(Root, name);
+
+        public async Task StartAsync()
+        {
+            Directory.CreateDirectory(_folder);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log);
+            Engine.ProblemReported += Log;
+            var status = await Engine.InitializeAsync().WaitAsync(Timeout);
+            Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
+            Engine.StartWatcher();
+            Engine.StartBackgroundSync();
+
+            // Opened by another program, as Explorer does: from then on the
+            // background sync looks at it.
+            Run($"/c dir /b \"{Root}\"");
+            await Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        public Task StopAsync() => Engine.DisposeAsync().AsTask();
+
+        /// <summary>The engine's next message with this in it.</summary>
+        public Task<string> Next(string text)
+        {
+            var source = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _awaited[source] = text;
+            return source.Task;
+        }
+
+        private void Log(string message)
+        {
+            foreach (var (source, text) in _awaited)
+            {
+                if (message.Contains(text, StringComparison.Ordinal) && _awaited.TryRemove(source, out _))
+                {
+                    source.TrySetResult(message);
+                }
+            }
+
+            try
+            {
+                output.WriteLine(message);
+            }
+            catch (InvalidOperationException)
+            {
+                // After the test.
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Engine.DisposeAsync();
+            new SyncRootRegistrar().Unregister(Root);
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try
+            {
+                Directory.Delete(_folder, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Still in use: LeftoverTestDrives clears it later.
+            }
+        }
+    }
+}

@@ -97,6 +97,9 @@ public sealed class RcloneDaemon : IAsyncDisposable
                      "--log-file", LogPath, "--log-level", "INFO",
                      // No one can type a config password: fail instead of waiting.
                      "--ask-password=false",
+                     // An upload is answered once the file is on the server,
+                     // however long that takes (the default is an hour).
+                     "--rc-server-write-timeout", "0s",
                  })
         {
             info.ArgumentList.Add(argument);

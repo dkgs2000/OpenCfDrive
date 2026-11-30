@@ -148,7 +148,7 @@ public static partial class ProblemText
     [GeneratedRegex(@"^\[\d{2}:\d{2}:\d{2}(\.\d+)?\]\s*")]
     private static partial Regex Timestamp();
 
-    // rclone's remote control wrapping the server's answer: ": operations/uploadfile failed (500)".
+    // rclone's remote control wrapping the server's answer: ": operations/copyfile failed (500)".
     [GeneratedRegex(@":\s*[a-z]+/[a-z]+ failed \(\d{3}\)")]
     private static partial Regex RcWrapper();
 

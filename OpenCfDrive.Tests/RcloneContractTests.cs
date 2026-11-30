@@ -197,20 +197,153 @@ public class RcloneContractTests
         Assert.True(response.IsSuccessStatusCode, response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
     }
 
-    [SkippableFact]
-    public void UploadFile_Multipart_LandsOnRemote()
+    [SkippableTheory]
+    [InlineData("upload-source.txt")]
+    [InlineData("what？ 10：30.txt")] // full-width: rclone's own Windows encoding does not find these
+    [InlineData("שלום café.txt")]
+    [InlineData("50% #1 & more, a=b.txt")]
+    public void UploadFile_LandsOnRemote_UnderItsName(string name)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
 
         using var env = RcloneTestEnvironment.Start();
-
-        var localFile = Path.Combine(env.TempRoot, "upload-source.txt");
+        var localFile = Path.Combine(env.TempRoot, name);
         File.WriteAllText(localFile, "uploaded-through-rc");
 
-        var rc = new RcloneRcClient(env.RcUrl);
-        rc.UploadFileAsync("e2e:", string.Empty, localFile).GetAwaiter().GetResult();
+        using var rc = new RcloneRcClient(env.RcUrl);
+        Assert.True(rc.SeesLocalFilesAsync().GetAwaiter().GetResult());
+        rc.UploadFileAsync("e2e:", "a folder/ünder", localFile).GetAwaiter().GetResult();
 
-        Assert.Equal("uploaded-through-rc", RcloneTestEnvironment.GetFile(env.WebDavUrl, "upload-source.txt"));
+        var item = Assert.Single(rc.ListFilesAsync(env.RemoteSpec).GetAwaiter().GetResult(), i => !i.IsDirectory);
+        Assert.Equal("a folder/ünder/" + name, item.Path);
+        Assert.Equal(19, item.Size);
+    }
+
+    /// <summary>Also under a name rclone's own Windows encoding does not find.</summary>
+    [SkippableTheory]
+    [InlineData("plain.txt")]
+    [InlineData("what？ 10：30.txt")]
+    public void HashLocalFile_FindsTheFileUnderItsName(string name)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start();
+        var localFile = Path.Combine(env.TempRoot, name);
+        File.WriteAllText(localFile, "x");
+        using var rc = new RcloneRcClient(env.RcUrl);
+
+        Assert.Equal("9dd4e461268c8034f5c8564e155c67a6", rc.HashLocalFileAsync(localFile, "md5").GetAwaiter().GetResult());
+    }
+
+    /// <summary>rclone's copy skips a file of the same size and time by default; an upload never is.</summary>
+    [SkippableFact]
+    public void UploadFile_ReplacesAFileOfTheSameSizeAndTime()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start();
+        var localFile = Path.Combine(env.TempRoot, "same.txt");
+        using var rc = new RcloneRcClient(env.RcUrl);
+        foreach (var content in new[] { "first one", "other one" })
+        {
+            File.WriteAllText(localFile, content);
+            File.SetLastWriteTimeUtc(localFile, new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+            rc.UploadFileAsync("e2e:", string.Empty, localFile).GetAwaiter().GetResult();
+            Assert.Equal(content, RcloneTestEnvironment.GetFile(env.WebDavUrl, "same.txt"));
+        }
+    }
+
+    /// <summary>As before: a file a program is writing is not sent half written.</summary>
+    [SkippableFact]
+    public void UploadFile_RefusesAFileOpenForWriting()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start();
+        var localFile = Path.Combine(env.TempRoot, "open.txt");
+        File.WriteAllText(localFile, "half written");
+        using var rc = new RcloneRcClient(env.RcUrl);
+        using (new FileStream(localFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            Assert.Throws<IOException>(() => rc.UploadFileAsync("e2e:", string.Empty, localFile).GetAwaiter().GetResult());
+        }
+
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "open.txt"));
+    }
+
+    /// <summary>
+    /// An rclone that does not read this PC's files is sent the bytes; and an
+    /// upload may take longer than other requests (it was cut off, and the
+    /// drive taken for offline).
+    /// </summary>
+    [Fact]
+    public async Task UploadFile_ToAnRcloneElsewhere_SendsTheBytes_AndHasNoTimeLimit()
+    {
+        var localFile = Path.Combine(Path.GetTempPath(), $"opencfdrive-upload-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(localFile, "the-bytes");
+        using var listener = new HttpListener();
+        var url = $"http://127.0.0.1:{RcloneTestEnvironment.GetFreePort()}/";
+        listener.Prefixes.Add(url);
+        listener.Start();
+        var arrived = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext context;
+                try
+                {
+                    context = await listener.GetContextAsync();
+                }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
+                {
+                    return;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    var path = context.Request.Url!.AbsolutePath;
+                    calls.Enqueue(path);
+                    using var reader = new StreamReader(context.Request.InputStream);
+                    var body = await reader.ReadToEndAsync();
+                    if (path == "/operations/uploadfile")
+                    {
+                        arrived.TrySetResult(body);
+                        await answer.Task;
+                    }
+                    else if (path != "/operations/stat")
+                    {
+                        return; // never answered
+                    }
+
+                    var bytes = path == "/operations/stat" ? """{"item":null}"""u8.ToArray() : "{}"u8.ToArray();
+                    await context.Response.OutputStream.WriteAsync(bytes);
+                    context.Response.Close();
+                });
+            }
+        });
+
+        try
+        {
+            using var rc = new RcloneRcClient(new RcloneEndpoint(url), TimeSpan.FromSeconds(1));
+            var upload = rc.UploadFileAsync("e2e:", "folder", localFile);
+            Assert.Contains("the-bytes", await arrived.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+
+            // A request made after it runs into the limit: the upload, going on for longer, has not.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rc.GetCapabilitiesAsync("e2e:"));
+            Assert.False(upload.IsCompleted);
+
+            answer.SetResult();
+            await upload.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.DoesNotContain("/operations/copyfile", calls);
+        }
+        finally
+        {
+            listener.Stop();
+            File.Delete(localFile);
+        }
     }
 
     [SkippableFact]
