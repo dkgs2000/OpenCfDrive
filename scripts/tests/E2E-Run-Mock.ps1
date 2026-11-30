@@ -9,7 +9,8 @@
 # the client-side (C##) ones all run.
 #
 #   -Backend webdav|s3   which server to run (default webdav)
-#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first)
+#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first),
+#                        or the httpd.exe that OPENCFDRIVE_E2E_HTTPD names
 #   -Only "C0*"          run only these scenarios
 #   -Coverage            measure which of the service's code the run executes:
 #                        coverage.cobertura.xml in the temp root (see

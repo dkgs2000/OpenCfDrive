@@ -466,6 +466,50 @@ function Test-RcloneHealthy {
 # -Backend apache: the container Apache runs in, "" without one.
 $script:E2EContainer = ""
 
+# An Apache for Windows (OPENCFDRIVE_E2E_HTTPD, its httpd.exe; CI uses the one
+# its machines come with, which cannot run Linux containers), in one process
+# of its own with only the modules WebDAV and a login need.
+function Start-E2EApacheForWindows([string]$Httpd, [int]$Port) {
+    $bin = Split-Path -Parent $Httpd
+    $root = (Split-Path -Parent $bin).Replace('\', '/')
+    $temp = $script:E2ETempRoot.Replace('\', '/')
+    $data = Join-Path $script:E2ETempRoot "server-data"
+    New-Item -ItemType Directory -Path $data -Force | Out-Null
+    $users = Join-Path $script:E2ETempRoot "apache-users"
+    $exit = Invoke-Native -FilePath (Join-Path $bin "htpasswd.exe") -Arguments @("-bcm", $users, "demo", "demo")
+    if ($exit -ne 0) { throw "htpasswd failed (exit $exit)" }
+    $lines = @(
+        "ServerRoot `"$root`"",
+        "ServerName 127.0.0.1",
+        "Listen 127.0.0.1:$Port",
+        "PidFile `"$temp/apache.pid`"",
+        "ErrorLog `"$temp/server.log`"")
+    foreach ($module in "authn_core", "authn_file", "authz_core", "authz_user", "auth_basic", "dav", "dav_fs") {
+        $lines += "LoadModule ${module}_module modules/mod_$module.so"
+    }
+    $lines += @(
+        "DavLockDB `"$temp/apache-dav-lock`"",
+        "DocumentRoot `"$temp/server-data`"",
+        "LimitRequestBody 0",
+        "LimitXMLRequestBody 0",
+        "<Directory `"$temp/server-data`">",
+        "    Dav On",
+        "    Options None",
+        "    AllowOverride None",
+        "    AuthType Basic",
+        "    AuthName `"e2e`"",
+        "    AuthUserFile `"$($users.Replace('\', '/'))`"",
+        "    Require valid-user",
+        "</Directory>")
+    $config = Join-Path $script:E2ETempRoot "apache.conf"
+    [System.IO.File]::WriteAllText($config, ($lines -join "`n") + "`n")
+    $check = Invoke-Native -FilePath $Httpd -Arguments @("-t", "-f", $config) -PassThruOutput
+    if ($check.ExitCode -ne 0) { throw "Apache refuses its configuration: $($check.Output -join ' ')" }
+
+    # -X: one process, so that pausing it pauses the server.
+    $script:E2EBackendProcess = Start-Process -FilePath $Httpd -ArgumentList @("-X", "-f", "`"$config`"") -WindowStyle Hidden -PassThru
+}
+
 # Apache's own image and stock configuration, with what WebDAV needs added.
 # Nothing is downloaded: the image has to be here (docker pull httpd:2.4).
 function Start-E2EApache([int]$Port) {
@@ -612,8 +656,13 @@ function Start-E2EBackend {
         "s3"     { @("serve", "s3", "`"$data`"", "--addr", "127.0.0.1:$port", "--auth-key", "e2ekey,e2esecret") }
     }
     if ($Backend -eq "apache") {
-        Write-E2ELog "Starting Apache in Docker (httpd:2.4)"
-        Start-E2EApache $port
+        if ($env:OPENCFDRIVE_E2E_HTTPD) {
+            Write-E2ELog "Starting Apache for Windows ($env:OPENCFDRIVE_E2E_HTTPD)"
+            Start-E2EApacheForWindows $env:OPENCFDRIVE_E2E_HTTPD $port
+        } else {
+            Write-E2ELog "Starting Apache in Docker (httpd:2.4)"
+            Start-E2EApache $port
+        }
     } else {
         $serveArgs += @("--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
 
@@ -627,8 +676,10 @@ function Start-E2EBackend {
         throw "$Backend did not become ready at $script:E2EBackendUrl"
     }
 
-    if ($script:E2EContainer) {
-        Write-E2ELog "Server: $((Invoke-Native -FilePath "docker" -Arguments @("exec", $script:E2EContainer, "httpd", "-v") -PassThruOutput).Output | Select-Object -First 1)"
+    if ($Backend -eq "apache") {
+        $version = if ($script:E2EContainer) { Invoke-Native -FilePath "docker" -Arguments @("exec", $script:E2EContainer, "httpd", "-v") -PassThruOutput }
+                   else { Invoke-Native -FilePath $env:OPENCFDRIVE_E2E_HTTPD -Arguments @("-v") -PassThruOutput }
+        Write-E2ELog "$($version.Output | Select-Object -First 1)"
     }
 
     switch ($Backend) {

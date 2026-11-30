@@ -236,7 +236,7 @@ Two GitHub Actions workflows run on Windows runners:
 
 - **Test** (`.github/workflows/test.yml`) runs on every push to `main`, every
   pull request, and by hand. It runs the unit and contract tests, and the E2E
-  suite in all four combinations (cloud and mock mode, WebDAV and S3), with the
+  suite in all six combinations (cloud and mock mode, WebDAV, S3 and Apache), with the
   servers as local processes. Each job keeps its logs and its code coverage
   report as an artifact, and a last job shows the coverage of all of them
   together on the run's page ([Testing](testing.md#code-coverage)). Every

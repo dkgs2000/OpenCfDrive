@@ -11,7 +11,8 @@
 # on exit, so nothing of the user's own folders is touched.
 #
 #   -Backend webdav|s3   which server to run (default webdav)
-#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first)
+#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first),
+#                        or the httpd.exe that OPENCFDRIVE_E2E_HTTPD names
 #   -Backend remote -Remote "myremote:"   a real server instead: every
 #                        scenario runs in a new folder opencfdrive-e2e-<time>
 #                        on that rclone remote, which is deleted at the end.
