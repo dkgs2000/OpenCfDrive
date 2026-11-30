@@ -323,6 +323,59 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return _transfers.Now();
     }
 
+    // What failed to be sent, and when it is tried again.
+    private readonly UploadRetries _retries = new();
+
+    /// <summary>
+    /// What failed before and is due goes with this run as any other change,
+    /// so what the server has meanwhile is looked at first. One that another
+    /// program holds open only once it opens: that asks the disk alone.
+    /// </summary>
+    private void QueueRetries()
+    {
+        if (_server is { IsOnline: false })
+        {
+            return;
+        }
+
+        foreach (var retry in _retries.Due())
+        {
+            if (!File.Exists(retry.LocalPath) && !Directory.Exists(retry.LocalPath))
+            {
+                _retries.Forget(retry.LocalPath);
+            }
+            else if (!retry.InUse || !IsOpenElsewhere(retry.LocalPath))
+            {
+                _changes.Changed(retry.LocalPath);
+            }
+        }
+    }
+
+    /// <summary>A program holds the file so that it cannot be sent (as <see cref="RcloneRcClient.UploadFileAsync"/> opens it).</summary>
+    private static bool IsOpenElsewhere(string localPath)
+    {
+        try
+        {
+            using var file = File.OpenRead(localPath);
+            return false;
+        }
+        catch (IOException ex)
+        {
+            return IsInUse(ex);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsInUse(Exception ex)
+    {
+        const int SharingViolation = 32;
+        const int LockViolation = 33;
+        return ex is IOException && (ex.HResult & 0xFFFF) is SharingViolation or LockViolation;
+    }
+
     private static string UploadGroup(long transfer) => $"opencfdrive/{transfer}";
 
     private void KeepTransfer(Transfer ended)
@@ -342,8 +395,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>A transfer that did not arrive: failed, or (offline, or stopped) still to come, which is no line.</summary>
     private void EndTransfer(long transfer, Exception ex)
     {
-        if (ex is OperationCanceledException || (_server is not null && ServerConnection.IsUnreachable(ex)))
+        if (ex is OperationCanceledException or FileNotFoundException or DirectoryNotFoundException ||
+            (_server is not null && ServerConnection.IsUnreachable(ex)))
         {
+            // Also renamed or deleted here while it was sent: that is sent instead.
             _transfers.Drop(transfer);
         }
         else
@@ -1038,6 +1093,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public Task SyncNowAsync()
     {
         _pollSchedule.MakeAllDue();
+        _retries.MakeAllDue();
         return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
     }
 
@@ -1079,6 +1135,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
+        QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var directory in _pendingDiffs.Keys.ToList())
@@ -1227,7 +1284,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         Follow(inside);
                     }
-                }).ConfigureAwait(false);
+                }, folder.LocalPath).ConfigureAwait(false);
             }
 
             using var slots = new SemaphoreSlim(ParallelUploads);
@@ -1248,7 +1305,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             // change was recorded, and the next run sends it.
                             _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed or deleted here while it was sent; the next run sends that change.");
                         }
-                    }).ConfigureAwait(false);
+                    }, upload.LocalPath).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1272,17 +1329,58 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// failed for any reason but an unreachable server. A failure is shown on
     /// the file (except while offline, when it is still waiting to upload).
     /// </summary>
-    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, Func<Task> step)
+    /// <param name="sent">The file or folder the step sends: tried again later if it fails.</param>
+    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, Func<Task> step, string? sent = null)
     {
         try
         {
             await step().ConfigureAwait(false);
+            if (sent is not null)
+            {
+                _retries.Forget(sent);
+            }
+
             ClearStates(from);
+        }
+        catch (IOException ex) when (sent is not null && IsInUse(ex))
+        {
+            if (_retries.InUse(sent))
+            {
+                _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
+            }
+
+            if (File.Exists(sent))
+            {
+                _itemStates.OpenElsewhere(sent);
+                _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Waiting, null, null);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
         {
-            ReportProblem($"{failure}: {ex.Message}");
-            foreach (var localPath in ChangedPaths(from))
+            // Told once; a later try that fails the same way is only logged.
+            var told = false;
+            if (sent is not null)
+            {
+                var (retry, isNew) = _retries.Failed(sent, ex.Message);
+                told = !isNew;
+                if (File.Exists(sent))
+                {
+                    _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Failed, retry.Reason, retry.At);
+                }
+
+                _log?.Invoke($"'{RelativeOf(sent)}' is tried again in {retry.Wait}.");
+            }
+
+            if (told)
+            {
+                _log?.Invoke($"{failure}, again: {ex.Message}");
+            }
+            else
+            {
+                ReportProblem($"{failure}: {ex.Message}");
+            }
+
+            foreach (var localPath in ChangedPaths(from).Append(sent ?? "").Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 if (File.Exists(localPath) || Directory.Exists(localPath))
                 {

@@ -1,0 +1,109 @@
+using OpenCfDrive.Core.CloudFiles;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>When a file whose upload failed is sent again. The clock is set by hand.</summary>
+public sealed class UploadRetriesTests
+{
+    private const string File = @"C:\drive\a.txt";
+    private readonly Clock _clock = new();
+
+    private UploadRetries New() => new(_clock);
+
+    private static string[] Due(UploadRetries retries) => retries.Due().Select(r => r.LocalPath).ToArray();
+
+    [Fact]
+    public void TheWaits_GrowFiveTimes_UpToADay()
+    {
+        var retries = New();
+        var waits = Enumerable.Range(0, 8).Select(_ => retries.Failed(File, "the server said no").Retry.Wait.TotalSeconds);
+
+        Assert.Equal([25, 125, 625, 3125, 15625, 78125, 86400, 86400], waits);
+    }
+
+    [Fact]
+    public void AFile_IsDueOnceItsWaitIsOver()
+    {
+        var retries = New();
+        retries.Failed(File, "no");
+
+        _clock.Advance(TimeSpan.FromSeconds(24));
+        Assert.Empty(Due(retries));
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal([File], Due(retries));
+
+        retries.Forget(File.ToUpperInvariant());
+        Assert.Empty(Due(retries));
+    }
+
+    [Theory]
+    [InlineData("unchunked simple update failed: Payload Too Large: 413 Payload Too Large")]
+    [InlineData("<title>413 Request Entity Too Large</title>")]
+    [InlineData("415 Unsupported Media Type")]
+    public void WhatTheServerWillNotTake_WaitsADay(string message) =>
+        Assert.Equal(TimeSpan.FromDays(1), New().Failed(File, message).Retry.Wait);
+
+    [Theory]
+    [InlineData("could not send 'report 413.txt'")]
+    [InlineData("Put \"http://127.0.0.1:41300/413 Payload.txt\": no")]
+    public void ANumberInAName_IsNotTheServersAnswer(string message) =>
+        Assert.Equal(UploadRetries.First, New().Failed(File, message).Retry.Wait);
+
+    [Fact]
+    public void WhatTheServerForbids_WaitsAnHourAtMost()
+    {
+        var retries = New();
+        var waits = Enumerable.Range(0, 6).Select(_ => retries.Failed(File, "403 Forbidden").Retry.Wait.TotalSeconds);
+
+        Assert.Equal([25, 125, 625, 3125, 3600, 3600], waits);
+    }
+
+    [Fact]
+    public void TheUserIsToldOnce_AndAgainForAnotherReason()
+    {
+        var retries = New();
+
+        Assert.True(retries.Failed(File, "one reason").New);
+        Assert.False(retries.Failed(File, "one reason").New);
+        Assert.True(retries.Failed(File, "another reason").New);
+        retries.Forget(File);
+        Assert.True(retries.Failed(File, "another reason").New);
+    }
+
+    [Fact]
+    public void AFileOpenElsewhere_IsDueAtEveryRun_AndThenWaitsFromTheStart()
+    {
+        var retries = New();
+
+        Assert.True(retries.InUse(File));
+        Assert.False(retries.InUse(File));
+        Assert.True(Assert.Single(retries.Due()).InUse);
+
+        var (retry, isNew) = retries.Failed(File, "no");
+        Assert.Equal((UploadRetries.First, true), (retry.Wait, isNew));
+    }
+
+    [Fact]
+    public void SyncNow_MakesAllDue_AndTheWaitsStartAgain()
+    {
+        var retries = New();
+        for (var i = 0; i < 5; i++)
+        {
+            retries.Failed(File, "no");
+        }
+
+        retries.MakeAllDue();
+
+        Assert.Equal([File], Due(retries));
+        Assert.Equal(UploadRetries.First, retries.Failed(File, "no").Retry.Wait);
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan time) => _now += time;
+    }
+}

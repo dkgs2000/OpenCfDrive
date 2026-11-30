@@ -147,6 +147,153 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A new file whose upload failed is sent again, once its wait is over or
+    /// on "sync now"; the user is told of it once.
+    /// </summary>
+    [SkippableFact]
+    public async Task ANewFileThatFails_IsSentAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        server.MisreportNextUpload();
+        var failed = drive.Next("Upload failed for");
+        File.WriteAllText(drive.PathOf("new.txt"), "new");
+        await failed.WaitAsync(Timeout);
+        Assert.Single(drive.Problems);
+        var line = Assert.Single((await drive.Engine.GetTransfersAsync()).Recent);
+        Assert.Equal(TransferState.Failed, line.State);
+        Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, 1, 25);
+
+        // Not before its wait is over.
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.Single(server.Uploads);
+
+        // It fails the same way: not told again.
+        server.MisreportNextUpload();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(2, server.Uploads.Count);
+        Assert.Single(drive.Problems);
+
+        var sent = drive.Next("Uploaded 'new.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("new", RcloneTestEnvironment.GetFile(env.WebDavUrl, "new.txt"));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+
+        // And that is the end of it.
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(3, server.Uploads.Count);
+
+        // Failing again later, for the same reason (as many bytes as before),
+        // is news, and waits as a first time.
+        server.MisreportNextUpload();
+        failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("new.txt"), "x");
+        await failed.WaitAsync(Timeout);
+        Assert.Equal(2, drive.Problems.Count);
+        Assert.Single(drive.Problems.Distinct());
+        line = Assert.Single((await drive.Engine.GetTransfersAsync()).Recent);
+        Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, 1, 25);
+    }
+
+    /// <summary>
+    /// An edit the server refuses, and whose old version it still has: nothing
+    /// there says so later, so it was never sent again. A day for one too
+    /// large, on "sync now", and at once when it is edited.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnEditTheServerRefuses_IsSentAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await first.WaitAsync(Timeout);
+
+        // rclone tries a refused upload more than once by itself, maybe.
+        server.RefuseUploads(1000);
+        var failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("note.txt"), "second version");
+        Assert.Contains("413", await failed.WaitAsync(Timeout));
+        var line = Assert.Single((await drive.Engine.GetTransfersAsync()).Recent);
+        Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalHours, 23.9, 24);
+        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+
+        server.RefuseUploads(0);
+        var tries = server.Uploads.Count;
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.Equal(tries, server.Uploads.Count);
+
+        var sent = drive.Next("Uploaded 'note.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+
+        // An edit goes at once, whatever it waits for.
+        server.RefuseUploads(1000);
+        failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("note.txt"), "third version");
+        await failed.WaitAsync(Timeout);
+        server.RefuseUploads(0);
+        sent = drive.Next("Uploaded 'note.txt'");
+        Edit(drive.PathOf("note.txt"), "fourth version");
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("fourth version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// A file that another program holds open waits for it: no problem is
+    /// told, nothing is asked of the server meanwhile, and it is sent once it
+    /// is closed, even if nothing is written to it then.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileOpenElsewhere_IsSentOnceItIsClosed()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        var waits = drive.Next("'open.txt' is open in another program");
+        using (var held = new FileStream(drive.PathOf("open.txt"), FileMode.Create, FileAccess.ReadWrite, FileShare.Read))
+        {
+            held.Write("held open"u8);
+            held.Flush(flushToDisk: true);
+            await waits.WaitAsync(Timeout);
+            Assert.Equal(TransferState.Waiting, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+
+            var lookups = server.Lookups("/open.txt");
+            await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+            await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+            Assert.Equal(lookups, server.Lookups("/open.txt"));
+            Assert.Empty(server.Uploads);
+        }
+
+        var sent = drive.Next("Uploaded 'open.txt'");
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("held open", RcloneTestEnvironment.GetFile(env.WebDavUrl, "open.txt"));
+        Assert.Empty(drive.Problems);
+        Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+    }
+
+    /// <summary>
     /// What the app lists: an upload on its way with how far it really is, a
     /// download, what ended (kept for the next run), and why one failed.
     /// </summary>
@@ -261,13 +408,20 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public CloudSyncEngine Engine { get; private set; } = null!;
 
+        /// <summary>What the user would be told.</summary>
+        public ConcurrentQueue<string> Problems { get; } = new();
+
         public string PathOf(string name) => Path.Combine(Root, name);
 
         public async Task StartAsync()
         {
             Directory.CreateDirectory(_folder);
             Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log);
-            Engine.ProblemReported += Log;
+            Engine.ProblemReported += message =>
+            {
+                Problems.Enqueue(message);
+                Log(message);
+            };
             var status = await Engine.InitializeAsync().WaitAsync(Timeout);
             Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
             Engine.StartWatcher();

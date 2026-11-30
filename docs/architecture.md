@@ -571,6 +571,16 @@ move exist on only some remotes, so they aren't used either.
   - An upload has no time limit. The rclone that the service starts has none
     for its answers either (`--rc-server-write-timeout 0s`; its default is an
     hour, and one you run yourself keeps that).
+  - What fails for any reason but an unreachable server is sent again
+    (`UploadRetries`), as Nextcloud does it: after 25 s, then five times as
+    long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
+    change of the file, or "sync now", sends it at once. It goes with a run as
+    any other change, so the check of the server's version comes first. The
+    user is told once for each reason. A file another program holds open is
+    asked of the disk at each run, and sent once it opens. In memory only:
+    the service looks for everything not sent when it starts.
+  - rclone's WebDAV deletes the file on the server after an upload that failed,
+    the version that was there before it included.
   - An rclone that does not read this PC's files (it runs on another PC or in a
     container) is sent the bytes with `operations/uploadfile`. It is asked once
     for a file just made in the temp folder: the address does not tell, since a

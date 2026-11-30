@@ -317,7 +317,14 @@ public sealed class MainFormLayoutTests
                         break;
                     }
 
-                    var text = new Rectangle(flyout.List.Left + (line * 3), flyout.List.Top + item.Bottom - (line * 7 / 2), line * 4, line * 3);
+                    var row = flyout.List.Rows.ElementAt(i);
+                    var retry = TransferListBox.DescribeRetry(row.Transfer, DateTimeOffset.Now) is null ? 0 : line + 1;
+                    var text = new Rectangle(flyout.List.Left + (line * 3), flyout.List.Top + item.Bottom - (line * 7 / 2) - retry, line * 4, line * 3);
+                    if (retry > 0 && !Ink(new Rectangle(text.Left, flyout.List.Top + item.Bottom - (line * 5 / 2), line * 4, line * 2)))
+                    {
+                        problems.Add($"{where}: line {i} does not say when it is tried again");
+                    }
+
                     foreach (var half in new[] { text with { Height = (line * 3) / 2 }, text with { Y = text.Y + (line * 3 / 2), Height = line * 3 / 2 } })
                     {
                         if (!Ink(half))
@@ -425,6 +432,23 @@ public sealed class MainFormLayoutTests
         {
             System.Globalization.CultureInfo.CurrentCulture = culture;
         }
+    }
+
+    [Theory]
+    [InlineData(10, "Trying again soon")]
+    [InlineData(-10, "Trying again soon")]
+    [InlineData(125, "Trying again in 3 min")]
+    [InlineData(3600, "Trying again in 1 hour")]
+    [InlineData(86400, "Trying again in 24 hours")]
+    public void AFailedFile_SaysWhenItIsTriedAgain(int seconds, string expected)
+    {
+        var now = DateTimeOffset.Now;
+        var failed = new Transfer(1, TransferKind.Upload, "a.txt", 1, TransferState.Failed, now, Problem: "no", RetryAt: now.AddSeconds(seconds));
+
+        Assert.Equal(expected, TransferListBox.DescribeRetry(failed, now));
+        Assert.Null(TransferListBox.DescribeRetry(failed with { RetryAt = null }, now));
+        Assert.Null(TransferListBox.DescribeRetry(failed with { State = TransferState.Done }, now));
+        Assert.Equal("Open in another program; it's sent once closed", TransferListBox.Describe(failed with { State = TransferState.Waiting }, now));
     }
 
     /// <summary>The menu offers what the drive's state allows, and says it on top.</summary>
@@ -686,7 +710,8 @@ public sealed class MainFormLayoutTests
                     new Transfer(100, TransferKind.Upload, "Photos/IMG_2041.jpg", 4_000_000, TransferState.Done, now.AddMinutes(-1), 4_000_000),
                     new Transfer(99, TransferKind.Download, "contract.pdf", 300_000, TransferState.Done, now.AddMinutes(-9), 300_000),
                     new Transfer(98, TransferKind.Upload, "Backups/backup.zip", 300_000_000, TransferState.Failed, now.AddHours(-2), null, null,
-                        "The server answered 413 Payload Too Large."),
+                        "The server answered 413 Payload Too Large.", now.AddHours(22)),
+                    new Transfer(120, TransferKind.Upload, "Documents/letter.docx", 40_000, TransferState.Waiting, now.AddHours(-2)),
                     .. Enumerable.Range(0, 20).Select(i => new Transfer(
                         97 - i, TransferKind.Upload, $"Documents/A folder with a long name/a file whose name is rather long as well {i}.docx",
                         20_000, TransferState.Done, now.AddHours(-3 - i), 20_000)),

@@ -1,0 +1,107 @@
+using System.Text.RegularExpressions;
+using OpenCfDrive.Core.Control;
+
+namespace OpenCfDrive.Core.CloudFiles;
+
+/// <summary>
+/// When a file or folder whose upload failed is sent again, as Nextcloud's
+/// desktop client does it (owncloudpropagator.cpp, createBlacklistEntry):
+/// after 25 s, and five times as long each time it fails again (2 min, 10 min,
+/// about 1 h and 5 h), up to a day. What the server refuses (403) at most an
+/// hour later, since it is often a firewall; what it will not take (413, 415)
+/// a day later. A change of the file is sent at once, as any change is. A file
+/// that another program holds open is asked of the disk at every run
+/// (Nextcloud's LockWatcher asks every 20 s).
+///
+/// In memory only: the service looks for everything not sent when it starts.
+/// </summary>
+public sealed partial class UploadRetries(TimeProvider? time = null)
+{
+    public static readonly TimeSpan First = TimeSpan.FromSeconds(25);
+    public static readonly TimeSpan Longest = TimeSpan.FromDays(1);
+    public static readonly TimeSpan LongestForbidden = TimeSpan.FromHours(1);
+
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, Retry> _retries = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <param name="At">When it is sent again.</param>
+    /// <param name="Reason">Why it failed, in one line.</param>
+    /// <param name="InUse">Another program holds it open: due at every run, once it opens.</param>
+    public sealed record Retry(string LocalPath, TimeSpan Wait, DateTimeOffset At, string Reason, bool InUse);
+
+    /// <summary>Its upload failed. New when it did not fail before, or for another reason: the user is told then.</summary>
+    public (Retry Retry, bool New) Failed(string localPath, string message)
+    {
+        var reason = ProblemText.Reason(message);
+        lock (_gate)
+        {
+            var before = _retries.GetValueOrDefault(localPath);
+            var wait = before is { InUse: false } ? before.Wait * 5 : First;
+            if (TooMuch().IsMatch(message))
+            {
+                wait = Longest;
+            }
+            else if (Forbidden().IsMatch(message) && wait > LongestForbidden)
+            {
+                wait = LongestForbidden;
+            }
+
+            wait = wait < First ? First : wait > Longest ? Longest : wait;
+            var retry = new Retry(localPath, wait, _time.GetUtcNow() + wait, reason, InUse: false);
+            _retries[localPath] = retry;
+            return (retry, before is null || before.InUse || before.Reason != reason);
+        }
+    }
+
+    /// <summary>Another program holds it open; true when that is new.</summary>
+    public bool InUse(string localPath)
+    {
+        lock (_gate)
+        {
+            var before = _retries.GetValueOrDefault(localPath);
+            _retries[localPath] = new Retry(localPath, TimeSpan.Zero, _time.GetUtcNow(), "", InUse: true);
+            return before is not { InUse: true };
+        }
+    }
+
+    /// <summary>It was sent, or there is nothing to send any more.</summary>
+    public void Forget(string localPath)
+    {
+        lock (_gate)
+        {
+            _retries.Remove(localPath);
+        }
+    }
+
+    /// <summary>Those to be sent again now.</summary>
+    public IReadOnlyList<Retry> Due()
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            return _retries.Values.Where(r => r.At <= now).ToList();
+        }
+    }
+
+    /// <summary>Sync now: every one is due, and waits as after its first failure if it fails again.</summary>
+    public void MakeAllDue()
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            foreach (var retry in _retries.Values.ToList())
+            {
+                _retries[retry.LocalPath] = retry with { Wait = TimeSpan.Zero, At = now };
+            }
+        }
+    }
+
+    // The status with its words, as servers and rclone give it: a number alone
+    // could be part of a file's name or a port.
+    [GeneratedRegex(@"\b413 (Payload|Request Entity|Content) Too Large|\b415 Unsupported Media Type", RegexOptions.IgnoreCase)]
+    private static partial Regex TooMuch();
+
+    [GeneratedRegex(@"\b403 Forbidden", RegexOptions.IgnoreCase)]
+    private static partial Regex Forbidden();
+}

@@ -369,7 +369,8 @@ internal sealed class TransferListBox : ListBox
     internal sealed record Row(Transfer Transfer, string? Heading)
     {
         // What a screen reader says.
-        public override string ToString() => $"{Transfer.Name}, {Describe(Transfer, DateTimeOffset.Now)}";
+        public override string ToString() =>
+            $"{Transfer.Name}, {Describe(Transfer, DateTimeOffset.Now)}{(DescribeRetry(Transfer, DateTimeOffset.Now) is { } retry ? $" {retry}." : "")}";
     }
 
     internal IEnumerable<Row> Rows => Items.Cast<Row>();
@@ -384,7 +385,8 @@ internal sealed class TransferListBox : ListBox
         }
 
         if (rows.Count == Items.Count && rows.Zip(Rows).All(p => p.First.Transfer.Id == p.Second.Transfer.Id && p.First.Heading == p.Second.Heading &&
-                                                                  p.First.Transfer.State == p.Second.Transfer.State))
+                                                                  p.First.Transfer.State == p.Second.Transfer.State &&
+                                                                  p.First.Transfer.RetryAt is null == p.Second.Transfer.RetryAt is null))
         {
             // The same lines: only those that say something else are drawn again.
             for (var i = 0; i < rows.Count; i++)
@@ -435,12 +437,28 @@ internal sealed class TransferListBox : ListBox
                 return transfer.Speed is { } speed and > 0 ? $"{sent}, {MainForm.FormatBytes((long)speed)}/s" : sent;
             case TransferState.Active:
                 return $"{(up ? "Uploading" : "Downloading")} {MainForm.FormatBytes(transfer.Size)}";
+            case TransferState.Waiting:
+                return "Open in another program; it's sent once closed";
             case TransferState.Failed:
                 return transfer.Problem is { Length: > 0 } problem ? problem : up ? "Couldn't be uploaded" : "Couldn't be downloaded";
             default:
                 var where = transfer.Folder is { Length: > 0 } folder ? $" {(up ? "to" : "from")} {folder[(folder.LastIndexOf('/') + 1)..]}" : "";
                 return $"{(up ? "Uploaded" : "Downloaded")}{where}, {When(transfer.Time, now)}";
         }
+    }
+
+    /// <summary>"Trying again in 10 min", or null when it is not.</summary>
+    internal static string? DescribeRetry(Transfer transfer, DateTimeOffset now)
+    {
+        if (transfer is not { State: TransferState.Failed, RetryAt: { } at })
+        {
+            return null;
+        }
+
+        var left = at - now;
+        return left.TotalSeconds < 60 ? "Trying again soon"
+            : left.TotalMinutes < 60 ? $"Trying again in {Math.Ceiling(left.TotalMinutes):0} min"
+            : Math.Round(left.TotalHours) <= 1 ? "Trying again in 1 hour" : $"Trying again in {Math.Round(left.TotalHours):0} hours";
     }
 
     internal static string When(DateTimeOffset time, DateTimeOffset now)
@@ -458,7 +476,8 @@ internal sealed class TransferListBox : ListBox
     {
         if (e.Index >= 0 && e.Index < Items.Count && Items[e.Index] is Row row)
         {
-            e.ItemHeight = (Font.Height * 7 / 2) + (row.Heading is null ? 0 : HeadingHeight);
+            e.ItemHeight = (Font.Height * 7 / 2) + (row.Heading is null ? 0 : HeadingHeight) +
+                           (DescribeRetry(row.Transfer, DateTimeOffset.Now) is null ? 0 : Font.Height + 1);
         }
 
         base.OnMeasureItem(e);
@@ -512,11 +531,17 @@ internal sealed class TransferListBox : ListBox
         var width = bounds.Right - left - gap;
         var line = Font.Height + 1;
         var bar = transfer is { State: TransferState.Active, Bytes: not null, Size: > 0 };
-        var top = bounds.Top + ((bounds.Height - (line * 2) - (bar ? LogicalToDeviceUnits(6) : 0)) / 2);
+        var retry = DescribeRetry(transfer, DateTimeOffset.Now);
+        var top = bounds.Top + ((bounds.Height - (line * (retry is null ? 2 : 3)) - (bar ? LogicalToDeviceUnits(6) : 0)) / 2);
         var ink = highlighted && contrast ? SystemColors.HighlightText : SystemColors.ControlText;
         var second = highlighted && contrast ? SystemColors.HighlightText : transfer.State == TransferState.Failed ? Theme.Problem : Theme.Subtle;
         TextRenderer.DrawText(g, transfer.Name, Font, new Rectangle(left, top, width, line), ink, Flags);
         TextRenderer.DrawText(g, Describe(transfer, DateTimeOffset.Now), Font, new Rectangle(left, top + line, width, line), second, Flags);
+        if (retry is not null)
+        {
+            TextRenderer.DrawText(g, retry, Font, new Rectangle(left, top + (line * 2), width, line), highlighted && contrast ? SystemColors.HighlightText : Theme.Subtle, Flags);
+        }
+
         if (bar)
         {
             var track = new Rectangle(left, top + (line * 2) + LogicalToDeviceUnits(3), width, LogicalToDeviceUnits(3));

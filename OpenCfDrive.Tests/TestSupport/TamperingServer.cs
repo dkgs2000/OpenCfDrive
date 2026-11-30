@@ -17,6 +17,8 @@ internal sealed class TamperingServer : IDisposable
     private readonly ConcurrentDictionary<string, byte> _misreported = new(StringComparer.Ordinal);
     private int _loseConnections;
     private int _misreport;
+    private int _refuse;
+    private readonly ConcurrentDictionary<string, byte> _refused = new(StringComparer.Ordinal);
     private volatile TaskCompletionSource? _hold;
 
     public TamperingServer(string target)
@@ -30,6 +32,11 @@ internal sealed class TamperingServer : IDisposable
 
     public string Url { get; }
 
+    private readonly ConcurrentQueue<string> _lookups = new();
+
+    /// <summary>How often a file was asked for by itself.</summary>
+    public int Lookups(string path) => _lookups.Count(p => p == path);
+
     /// <summary>The paths of the uploads that began, in order.</summary>
     public ConcurrentQueue<string> Uploads { get; } = new();
 
@@ -41,6 +48,13 @@ internal sealed class TamperingServer : IDisposable
 
     /// <summary>The next upload's size is misreported when rclone asks, until it deletes the file.</summary>
     public void MisreportNextUpload() => Volatile.Write(ref _misreport, 1);
+
+    /// <summary>
+    /// The next uploads are refused: too large. What was there stays, as on
+    /// storage that replaces a file whole (S3): rclone's WebDAV deletes the
+    /// file after an upload that failed, and that is not passed on.
+    /// </summary>
+    public void RefuseUploads(int count) => Volatile.Write(ref _refuse, count);
 
     /// <summary>Uploads stop half way until <see cref="Release"/>.</summary>
     public void Hold() => _hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -110,6 +124,15 @@ internal sealed class TamperingServer : IDisposable
                 }
             }
 
+            if (Interlocked.Decrement(ref _refuse) >= 0)
+            {
+                _refused[path] = 0;
+                context.Response.StatusCode = 413;
+                context.Response.StatusDescription = "Payload Too Large";
+                context.Response.Close();
+                return;
+            }
+
             // A client that left sent less than it said.
             if (body.Length < request.ContentLength64)
             {
@@ -124,7 +147,18 @@ internal sealed class TamperingServer : IDisposable
         }
         else
         {
+            if (request.HttpMethod == "PROPFIND")
+            {
+                _lookups.Enqueue(path);
+            }
+
             await request.InputStream.CopyToAsync(body).ConfigureAwait(false);
+            if (request.HttpMethod == "DELETE" && _refused.TryRemove(path, out _))
+            {
+                context.Response.StatusCode = 204;
+                context.Response.Close();
+                return;
+            }
         }
 
         using var message = new HttpRequestMessage(new HttpMethod(request.HttpMethod), _target + request.RawUrl);
