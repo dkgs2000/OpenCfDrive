@@ -20,7 +20,15 @@ public sealed class RcloneRcClientTests
     public void AsFolderRoot_EndsAFolderWithASlash(string fs, string expected) =>
         Assert.Equal(expected, RcloneRcClient.AsFolderRoot(fs));
 
-    /// <summary>A local folder (as the local-file hash sends) is left as it is.</summary>
+    /// <summary>rclone repeats the whole request in a failed call's answer; the user is shown the error.</summary>
+    [Theory]
+    [InlineData("""{"error": "a <b> \"c\"", "input": {"srcFs": "C:\\Users"}, "status": 500}""", """{"error":"a <b> \"c\""}""")]
+    [InlineData("502 Bad Gateway", "502 Bad Gateway")]
+    [InlineData("{\"input\": 1}", "{\"input\": 1}")]
+    public void ErrorOf_KeepsTheErrorOnly(string body, string expected) =>
+        Assert.Equal(expected, RcloneRcClient.ErrorOf(body));
+
+    /// <summary>A local folder is left as it is.</summary>
     [Theory]
     [InlineData(@"C:\Users\someone\OpenCfDrive")]
     [InlineData("C:/data")]

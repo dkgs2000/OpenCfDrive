@@ -414,7 +414,7 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
         $call = $Matches[1]
         $parameters = $Matches[2]   # read first: switch -Regex replaces $Matches
         switch -Regex ($call) {
-            '^operations/uploadfile$' { $activity.Uploads++ }
+            '^operations/(copyfile|uploadfile)$' { $activity.Uploads++ }
             '^(operations/movefile|operations/moveto|sync/move)$' { $activity.ServerRenames++ }
             '^(operations/deletefile|operations/rmdirs?|operations/purge|operations/delete)$' { $activity.ServerDeletes++ }
             '^operations/mkdir$' { $activity.ServerFolders++ }

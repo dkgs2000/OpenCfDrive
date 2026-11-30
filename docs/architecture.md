@@ -550,6 +550,31 @@ move exist on only some remotes, so they aren't used either.
   folder move, `sync/move`; a remote's free space, `operations/about`), it is
   named with a trailing slash (`RcloneRcClient.AsFolderRoot`), which tells
   rclone it is a folder. A local path is left as it is.
+- **A file is uploaded with rclone's copy of one file** (`operations/copyfile`),
+  which reads the file itself. Sent as a stream (`operations/uploadfile`,
+  rclone's `rcat`) rclone does not know its size: on a server that cannot take
+  a stream (plain WebDAV, Nextcloud) it first makes a temporary copy of the
+  whole file, on one that can it cannot try again after a lost connection, and
+  the file gets the time of its upload. `copyfile` does none of that, and
+  rclone's own progress (`core/stats`) says what was really sent.
+  - The file is sent whatever its size and time, without asking for the
+    server's again (the engine has just compared them), and straight to its
+    name. Until it is sent it is held open for reading, so a file that a
+    program is writing is refused and none can change it meanwhile.
+  - The folder is given as a local remote with names as they are on disk
+    (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
+    or `：` for the `?` and `:` that Windows does not allow, and does not find
+    the file.
+  - What arrived is compared with what was sent. If it differs rclone removes
+    it from the server and the upload fails. An edit of a file the server had
+    is then sent again at the next look at its folder.
+  - An upload has no time limit. The rclone that the service starts has none
+    for its answers either (`--rc-server-write-timeout 0s`; its default is an
+    hour, and one you run yourself keeps that).
+  - An rclone that does not read this PC's files (it runs on another PC or in a
+    container) is sent the bytes with `operations/uploadfile`. It is asked once
+    for a file just made in the temp folder: the address does not tell, since a
+    remote control elsewhere can be reached over `127.0.0.1` too.
 - On a plain WebDAV server each file is uploaded in one request (rclone
   uploads in chunks only to Nextcloud and ownCloud), so a proxy's request
   limit caps the file size: Cloudflare's free plan refuses more than 100 MB

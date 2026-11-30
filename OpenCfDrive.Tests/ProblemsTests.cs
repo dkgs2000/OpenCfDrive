@@ -11,7 +11,7 @@ public sealed class ProblemsTests
 {
     // rclone's remote control wraps the server's own error page, JSON-escaped.
     private const string TooLarge =
-        "Upload failed for 'C:\\Users\\someone\\OpenCfDrive\\Videos\\movie.mkv': operations/uploadfile failed (500): {\n" +
+        "Upload failed for 'C:\\Users\\someone\\OpenCfDrive\\Videos\\movie.mkv': operations/copyfile failed (500): {\n" +
         "\t\"error\": \"unchunked simple update failed: \\u003chtml\\u003e\\r\\n\\u003chead\\u003e\\u003ctitle\\u003e413 Payload Too Large\\u003c/title\\u003e\\u003c/head\\u003e\",\n" +
         "\t\"status\": 500\n}";
 
