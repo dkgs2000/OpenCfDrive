@@ -1367,6 +1367,7 @@ function Get-E2EScenarios {
             } "The service still reports activity after c33.txt reached the server." | Out-Null
         }
         New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 4; ServerFolders = 1 } -CloudOnly {
+            New-Item -ItemType Directory -Path (Get-LocalPath "c34-folder") | Out-Null
             Write-Local "c34-folder\first.txt" "first"
             Assert-RemoteText "c34-folder/first.txt" "first"
             Write-Local "c34.txt" "second"
