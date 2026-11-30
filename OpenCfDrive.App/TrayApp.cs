@@ -27,15 +27,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private readonly SingleInstance _instance;
     private readonly SynchronizationContext _ui;
     private readonly NotifyIcon _tray;
-    private readonly ContextMenuStrip _menu;
-    private readonly ToolStripMenuItem _headline;
-    private readonly ToolStripMenuItem _openFolder;
-    private readonly ToolStripMenuItem _syncNow;
-    private readonly ToolStripMenuItem _start;
-    private readonly ToolStripMenuItem _stop;
-    private readonly ToolStripMenuItem _restart;
-    private readonly ToolStripMenuItem _installUpdate;
-    private readonly ToolStripMenuItem _exit;
+    private readonly TrayMenu _menu = new();
     private readonly System.Windows.Forms.Timer _timer = new();
     private readonly ProblemNotifier _problems = new();
     private readonly WindowsNotifications _notifications = WindowsNotifications.Create();
@@ -56,28 +48,15 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     {
         _instance = instance;
 
-        _headline = new ToolStripMenuItem("OpenCfDrive") { Enabled = false };
-        _openFolder = new ToolStripMenuItem("Open the OpenCfDrive folder", null, (_, _) => OpenFolder());
-        var openWindow = new ToolStripMenuItem("Status and settings", null, (_, _) => ShowWindow())
-        {
-            Font = new Font(SystemFonts.MenuFont ?? Control.DefaultFont, FontStyle.Bold),
-        };
-        _syncNow = new ToolStripMenuItem(SyncNowText, null, async (_, _) => await SyncNowAsync());
-        _start = new ToolStripMenuItem("Start syncing", null, async (_, _) => await StartAsync());
-        _stop = new ToolStripMenuItem("Stop syncing", null, async (_, _) => await StopAsync());
-        _restart = new ToolStripMenuItem("Restart syncing", null, async (_, _) => await RestartAsync());
-        var openLog = new ToolStripMenuItem("View the log", null, (_, _) => OpenLog());
-        _installUpdate = new ToolStripMenuItem("Restart and update", null, async (_, _) => await InstallUpdateAsync()) { Visible = false };
-        _exit = new ToolStripMenuItem("Exit", null, (_, _) => Exit());
-
-        _menu = new ContextMenuStrip();
-        _menu.Items.AddRange(
-        [
-            _headline, new ToolStripSeparator(),
-            _openFolder, openWindow, new ToolStripSeparator(),
-            _syncNow, _start, _stop, _restart, new ToolStripSeparator(),
-            openLog, _installUpdate, _exit,
-        ]);
+        _menu.OpenFolder.Click += (_, _) => OpenFolder();
+        _menu.OpenWindow.Click += (_, _) => ShowWindow();
+        _menu.SyncNow.Click += async (_, _) => await SyncNowAsync();
+        _menu.Start.Click += async (_, _) => await StartAsync();
+        _menu.Stop.Click += async (_, _) => await StopAsync();
+        _menu.Restart.Click += async (_, _) => await RestartAsync();
+        _menu.OpenLog.Click += (_, _) => OpenLog();
+        _menu.InstallUpdate.Click += async (_, _) => await InstallUpdateAsync();
+        _menu.Exit.Click += (_, _) => Exit();
         _menu.Opening += (_, _) => UpdateMenu();
 
         // Creating the menu installed the UI thread's synchronization context.
@@ -337,25 +316,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
     }
 
-    private void UpdateMenu()
-    {
-        var latest = Monitor.Latest;
-        var (_, headline, _) = latest?.Summary ?? (Health.Idle, "Checking...", "");
-        _headline.Text = latest?.Settings.HasRemote == true ? $"{headline}: {latest.Settings.Remote.Value}" : headline;
-        _openFolder.Enabled = latest is not null && Directory.Exists(latest.Settings.SyncRoot.Value);
-
-        var running = latest?.Running ?? false;
-        _syncNow.Text = _checking ? CheckingText : SyncNowText;
-        _syncNow.Enabled = !_busy && !_checking && latest is { CanSyncNow: true };
-        _start.Enabled = !_busy && latest is { Running: false, SettingsProblem: null } && latest.Settings.HasRemote;
-        _stop.Enabled = !_busy && running;
-        _restart.Enabled = !_busy && running;
-        var update = Updates.Status;
-        _installUpdate.Visible = update.Stage == UpdateStage.Ready;
-        _installUpdate.Text = update.Available is { } version ? $"Restart and update to {GitHubReleases.Format(version)}" : "Restart and update";
-        _installUpdate.Enabled = !_busy;
-        _exit.Text = running ? "Exit (syncing continues)" : "Exit";
-    }
+    private void UpdateMenu() => _menu.Show(Monitor.Latest, Updates.Status, _busy, _checking);
 
     private void OnUpdateChanged(UpdateStatus status)
     {

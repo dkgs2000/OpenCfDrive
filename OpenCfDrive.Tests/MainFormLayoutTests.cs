@@ -203,6 +203,87 @@ public sealed class MainFormLayoutTests
         Assert.Equal(["Open folder", "Sync now", "Stop syncing", "Restart", "Troubleshoot"], offered);
     });
 
+    /// <summary>
+    /// The notification area icon's menu, in each of the drive's states and
+    /// on each screen scale: every line shows its whole text, below the one
+    /// before it, beside its glyph; a long remote is cut, not the menu made
+    /// as wide as it.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(States))]
+    public void TheTrayMenu_ShowsAllOfIt(string state) => Sta.Run(() =>
+    {
+        var problems = new List<string>();
+        foreach (var screen in Scales())
+        {
+            var app = Samples.App(state);
+            using var menu = new TrayMenu { Opacity = 0, AutoClose = false };
+            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            menu.Show(new Point(screen.WorkingArea.Left + 50, screen.WorkingArea.Top + 50));
+            Application.DoEvents();
+
+            var where = $"{state} at {menu.DeviceDpi} DPI";
+            var bottom = 0;
+            foreach (var item in menu.Items.Cast<ToolStripItem>().Where(i => i.Visible))
+            {
+                if (item.Bounds.Top < bottom)
+                {
+                    problems.Add($"{where}: \"{item.Text}\" starts at {item.Bounds.Top}, above the end of the line before it ({bottom})");
+                }
+
+                bottom = item.Bounds.Bottom;
+                if (!menu.ClientRectangle.Contains(item.Bounds))
+                {
+                    problems.Add($"{where}: \"{item.Text}\" at {item.Bounds} sticks out of the menu ({menu.ClientSize})");
+                }
+
+                if (item is ToolStripMenuItem)
+                {
+                    var needs = TextRenderer.MeasureText(item.Text, item.Font, Size.Empty, TextFormatFlags.NoPrefix);
+                    if (needs.Height > item.Height || needs.Width > item.ContentRectangle.Width)
+                    {
+                        problems.Add($"{where}: \"{item.Text}\" needs {needs} and has {item.ContentRectangle.Size}");
+                    }
+                }
+            }
+
+            Assert.True(menu.Width < screen.WorkingArea.Width / 2, $"{where}: the menu is {menu.Width} wide");
+            if (Pictures is { Length: > 0 })
+            {
+                Directory.CreateDirectory(Pictures);
+                using var picture = new Bitmap(menu.Width, menu.Height);
+                menu.DrawToBitmap(picture, new Rectangle(Point.Empty, menu.Size));
+                picture.Save(Path.Combine(Pictures, $"{state}-menu-{menu.DeviceDpi}.png".Replace(' ', '-')), ImageFormat.Png);
+            }
+
+            menu.Close();
+        }
+
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems.Distinct()));
+    });
+
+    /// <summary>The menu offers what the drive's state allows, and says it on top.</summary>
+    [Fact]
+    public void TheTrayMenu_OffersWhatCanBeDone() => Sta.Run(() =>
+    {
+        static (string Header, string Enabled) Menu(string state)
+        {
+            var app = Samples.App(state);
+            using var menu = new TrayMenu();
+            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            var offered = new[] { menu.SyncNow, menu.Start, menu.Stop, menu.Restart, menu.InstallUpdate }
+                .Where(i => i.Enabled && i.Available).Select(i => i.Text);
+            return (menu.Items[0].Text!, string.Join(", ", offered));
+        }
+
+        Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing"), Menu("up to date"));
+        Assert.Equal(("Offline, box:", "Sync now, Stop syncing, Restart syncing"), Menu("offline"));
+        Assert.Equal(("Up to date, box:", "Stop syncing, Restart syncing"), Menu("checking the server"));
+        Assert.Equal(("Not set up, OpenCfDrive", ""), Menu("not set up"));
+        Assert.Equal(("rclone not found, box:", "Start syncing"), Menu("rclone not found"));
+        Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing, Restart and update to 1.4.0"), Menu("update ready"));
+    });
+
     /// <summary>A screen of each scale the PC has.</summary>
     private static IEnumerable<Screen> Scales() => Screen.AllScreens.DistinctBy(Dpi);
 

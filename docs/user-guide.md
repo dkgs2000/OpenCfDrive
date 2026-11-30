@@ -118,7 +118,8 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 | Grey | Not set up yet: choose your remote in Settings. |
 
 - **Click the icon** to open the app.
-- **The icon's menu** opens the drive folder, checks the server at once
+- **The icon's menu** (right-click) says how the drive is doing, opens the
+  drive folder, checks the server at once
   (**Sync now**, described under Status below), starts, stops or restarts
   syncing, and shows the log.
 - **Closing the window** only hides it. **Exit** in the icon's menu closes the
