@@ -392,13 +392,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    /// <summary>A transfer that did not arrive: failed, or (offline, or stopped) still to come, which is no line.</summary>
-    private void EndTransfer(long transfer, Exception ex)
+    /// <summary>A download that did not arrive: failed, or (offline, or stopped) still to come, which is no line.</summary>
+    private void EndDownload(long transfer, Exception ex)
     {
-        if (ex is OperationCanceledException or FileNotFoundException or DirectoryNotFoundException ||
-            (_server is not null && ServerConnection.IsUnreachable(ex)))
+        if (ex is OperationCanceledException || (_server is not null && ServerConnection.IsUnreachable(ex)))
         {
-            // Also renamed or deleted here while it was sent: that is sent instead.
             _transfers.Drop(transfer);
         }
         else
@@ -578,7 +576,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     if (_downloads.TryRemove(path, out var transfer))
                     {
-                        EndTransfer(transfer, ex);
+                        EndDownload(transfer, ex);
                     }
                 };
 
@@ -1344,15 +1342,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (IOException ex) when (sent is not null && IsInUse(ex))
         {
-            if (_retries.InUse(sent))
-            {
-                _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
-            }
-
+            var isNew = _retries.InUse(sent);
             if (File.Exists(sent))
             {
                 _itemStates.OpenElsewhere(sent);
                 _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Waiting, null, null);
+            }
+
+            if (isNew)
+            {
+                _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
@@ -3356,9 +3355,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch
         {
-            EndTransfer(transfer, ex);
+            // What becomes of it, the step says (StepAsync): failed, waiting
+            // for a program, or no line at all.
+            _transfers.Drop(transfer);
             throw;
         }
 
