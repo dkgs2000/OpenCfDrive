@@ -463,7 +463,7 @@ function Test-RcloneHealthy {
 
 # --- backends ----------------------------------------------------------------
 
-# -Backend apache: the container Apache runs in, "" without one.
+# -Backend webdav-apache: the container Apache runs in, "" without one.
 $script:E2EContainer = ""
 
 # An Apache for Windows (OPENCFDRIVE_E2E_HTTPD, its httpd.exe; CI uses the one
@@ -559,7 +559,7 @@ public static extern int NtResumeProcess(System.IntPtr processHandle);
 # through its own rclone and an rclone remote, as it would any server.
 function Start-E2EBackend {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "apache", "remote")][string]$Backend,
+        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "webdav-apache", "remote")][string]$Backend,
         [Parameter(Mandatory = $true)][string]$RclonePath,
         [Parameter(Mandatory = $true)][string]$RcloneConf,
         [Parameter(Mandatory = $true)][string]$RemoteName,
@@ -655,7 +655,7 @@ function Start-E2EBackend {
         "webdav" { @("serve", "webdav", "`"$data`"", "--addr", "127.0.0.1:$port", "--user", "demo", "--pass", "demo") }
         "s3"     { @("serve", "s3", "`"$data`"", "--addr", "127.0.0.1:$port", "--auth-key", "e2ekey,e2esecret") }
     }
-    if ($Backend -eq "apache") {
+    if ($Backend -eq "webdav-apache") {
         if ($env:OPENCFDRIVE_E2E_HTTPD) {
             Write-E2ELog "Starting Apache for Windows ($env:OPENCFDRIVE_E2E_HTTPD)"
             Start-E2EApacheForWindows $env:OPENCFDRIVE_E2E_HTTPD $port
@@ -676,14 +676,14 @@ function Start-E2EBackend {
         throw "$Backend did not become ready at $script:E2EBackendUrl"
     }
 
-    if ($Backend -eq "apache") {
+    if ($Backend -eq "webdav-apache") {
         $version = if ($script:E2EContainer) { Invoke-Native -FilePath "docker" -Arguments @("exec", $script:E2EContainer, "httpd", "-v") -PassThruOutput }
                    else { Invoke-Native -FilePath $env:OPENCFDRIVE_E2E_HTTPD -Arguments @("-v") -PassThruOutput }
         Write-E2ELog "$($version.Output | Select-Object -First 1)"
     }
 
     switch ($Backend) {
-        { $_ -in "webdav", "apache" } {
+        { $_ -in "webdav", "webdav-apache" } {
             $configArgs = @("config", "create", $RemoteName, "webdav",
                             "url=$script:E2EBackendUrl", "user=demo", "pass=demo", "vendor=other")
             $script:E2ERemoteSpec = "${RemoteName}:"
@@ -951,7 +951,7 @@ function Stop-E2ECoverage {
 function Invoke-OpenCfDriveE2E {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("cloud", "mock")][string]$Mode,
-        [ValidateSet("webdav", "s3", "apache", "remote")][string]$Backend = "webdav",
+        [ValidateSet("webdav", "s3", "webdav-apache", "remote")][string]$Backend = "webdav",
         # -Backend remote: the rclone remote to test against, and its config.
         [string]$Remote = "",
         [string]$RcloneConfig = "",

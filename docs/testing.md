@@ -68,14 +68,14 @@ as it would any server.
 ```powershell
 .\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
 .\scripts\tests\E2E-Run.ps1 -Backend s3      # cloud mode, S3
-.\scripts\tests\E2E-Run.ps1 -Backend apache  # cloud mode, Apache in Docker
+.\scripts\tests\E2E-Run.ps1 -Backend webdav-apache  # cloud mode, Apache in Docker
 .\scripts\tests\E2E-Run-Mock.ps1             # mock mode, WebDAV (add -Backend s3 for S3)
 .\scripts\tests\E2E-Run.ps1 -Only "S0*,C11"  # only some scenarios
 ```
 
 ### Against Apache
 
-`-Backend apache` (both modes) runs against Apache's own WebDAV server instead:
+`-Backend webdav-apache` (both modes) runs against Apache's own WebDAV server instead:
 the official image, with its stock configuration and only what WebDAV and a
 login need added. It needs Docker, and the image has to be there already
 (`docker pull httpd:2.4`); a run downloads nothing. The container is paused for

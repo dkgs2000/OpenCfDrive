@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [cloud, mock]
-        backend: [webdav, s3, apache]
+        backend: [webdav, s3, webdav-apache]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -79,7 +79,7 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
           BACKEND: ${{ matrix.backend }}
-          OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
+          OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'webdav-apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
         run: |
           $script = if ($env:MODE -eq "cloud") { "E2E-Run.ps1" } else { "E2E-Run-Mock.ps1" }
           & ".\scripts\tests\$script" -Backend $env:BACKEND -TempRoot (Join-Path $env:RUNNER_TEMP "opencfdrive-e2e") -Coverage
