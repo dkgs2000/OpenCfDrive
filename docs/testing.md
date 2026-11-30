@@ -68,9 +68,23 @@ as it would any server.
 ```powershell
 .\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
 .\scripts\tests\E2E-Run.ps1 -Backend s3      # cloud mode, S3
+.\scripts\tests\E2E-Run.ps1 -Backend webdav-apache  # cloud mode, Apache in Docker
 .\scripts\tests\E2E-Run-Mock.ps1             # mock mode, WebDAV (add -Backend s3 for S3)
 .\scripts\tests\E2E-Run.ps1 -Only "S0*,C11"  # only some scenarios
 ```
+
+### Against Apache
+
+`-Backend webdav-apache` (both modes) runs against Apache's own WebDAV server instead:
+the official image, with its stock configuration and only what WebDAV and a
+login need added. It needs Docker, and the image has to be there already
+(`docker pull httpd:2.4`); a run downloads nothing. The container is paused for
+the scenarios that take the server offline, so none of them is skipped, and it
+is removed at the end. Its log is `server.log` in the run's temp folder.
+
+With `OPENCFDRIVE_E2E_HTTPD` set to the `httpd.exe` of an Apache for Windows,
+that one is run instead of the container. CI does this with the Apache its
+Windows machines come with, since they can't run Linux containers.
 
 ### Against a real server
 
@@ -290,7 +304,8 @@ Artifacts (the service log, rclone log and summary, and with `-Coverage` the
 coverage report) stay in that `%TEMP%` folder. The harness only stops rclone processes it started itself, matched by
 that folder, never another rclone running on the machine.
 
-On CI, the Test workflow runs the suite in all four combinations and keeps each
+On CI, the Test workflow runs the suite in all six combinations (cloud and mock,
+on WebDAV, S3 and Apache) and keeps each
 job's logs as an artifact (see [Development](development.md#ci-and-releases)).
 
 ## Code coverage
