@@ -9,13 +9,14 @@
 # the client-side (C##) ones all run.
 #
 #   -Backend webdav|s3   which server to run (default webdav)
+#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first)
 #   -Only "C0*"          run only these scenarios
 #   -Coverage            measure which of the service's code the run executes:
 #                        coverage.cobertura.xml in the temp root (see
 #                        docs/testing.md)
 
 param(
-    [ValidateSet("webdav", "s3")][string]$Backend = "webdav",
+    [ValidateSet("webdav", "s3", "apache")][string]$Backend = "webdav",
     [string]$Only = "",
     [string]$SyncRoot = "",
     [string]$RemoteName = "e2e",

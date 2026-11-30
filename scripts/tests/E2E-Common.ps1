@@ -463,6 +463,42 @@ function Test-RcloneHealthy {
 
 # --- backends ----------------------------------------------------------------
 
+# -Backend apache: the container Apache runs in, "" without one.
+$script:E2EContainer = ""
+
+# Apache's own image and stock configuration, with what WebDAV needs added.
+# Nothing is downloaded: the image has to be here (docker pull httpd:2.4).
+function Start-E2EApache([int]$Port) {
+    $config = Join-Path $script:E2ETempRoot "apache-dav.conf"
+    $lines = @(
+        'ServerName 127.0.0.1',
+        'LoadModule dav_module modules/mod_dav.so',
+        'LoadModule dav_fs_module modules/mod_dav_fs.so',
+        'DavLockDB /usr/local/apache2/dav-lock/lock',
+        'DocumentRoot "/usr/local/apache2/dav"',
+        'LimitRequestBody 0',
+        'LimitXMLRequestBody 0',
+        '<Directory "/usr/local/apache2/dav">',
+        '    Dav On',
+        '    Options None',
+        '    AllowOverride None',
+        '    DirectoryIndex disabled',
+        '    AuthType Basic',
+        '    AuthName "e2e"',
+        '    AuthUserFile /usr/local/apache2/dav-users',
+        '    Require valid-user',
+        '</Directory>')
+    [System.IO.File]::WriteAllText($config, ($lines -join "`n") + "`n")
+    $start = 'cd /usr/local/apache2 && mkdir -p dav dav-lock && htpasswd -bcm dav-users demo demo && chown -R www-data dav dav-lock && ' +
+             'echo Include /dav.conf >> conf/httpd.conf && exec httpd-foreground' # no double quotes: Windows PowerShell does not pass them on
+    $name = "opencfdrive-e2e-apache-$Port"
+    $run = Invoke-Native -FilePath "docker" -PassThruOutput -Arguments @(
+        "run", "-d", "--rm", "--pull", "never", "--name", $name, "-p", "127.0.0.1:${Port}:80",
+        "-v", "${config}:/dav.conf:ro", "httpd:2.4", "sh", "-c", $start)
+    if ($run.ExitCode -ne 0) { throw "Apache did not start in Docker: $($run.Output -join ' ')" }
+    $script:E2EContainer = $name
+}
+
 # Pauses and resumes the server process (see Suspend-E2EBackend).
 if (-not ("OpenCfDriveE2E.ProcessControl" -as [type])) {
     Add-Type -Namespace OpenCfDriveE2E -Name ProcessControl -MemberDefinition @'
@@ -479,7 +515,7 @@ public static extern int NtResumeProcess(System.IntPtr processHandle);
 # through its own rclone and an rclone remote, as it would any server.
 function Start-E2EBackend {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "remote")][string]$Backend,
+        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "apache", "remote")][string]$Backend,
         [Parameter(Mandatory = $true)][string]$RclonePath,
         [Parameter(Mandatory = $true)][string]$RcloneConf,
         [Parameter(Mandatory = $true)][string]$RemoteName,
@@ -575,10 +611,15 @@ function Start-E2EBackend {
         "webdav" { @("serve", "webdav", "`"$data`"", "--addr", "127.0.0.1:$port", "--user", "demo", "--pass", "demo") }
         "s3"     { @("serve", "s3", "`"$data`"", "--addr", "127.0.0.1:$port", "--auth-key", "e2ekey,e2esecret") }
     }
-    $serveArgs += @("--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
+    if ($Backend -eq "apache") {
+        Write-E2ELog "Starting Apache in Docker (httpd:2.4)"
+        Start-E2EApache $port
+    } else {
+        $serveArgs += @("--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
 
-    Write-E2ELog "Starting the $Backend server (rclone serve $Backend)"
-    $script:E2EBackendProcess = Start-Process -FilePath $RclonePath -ArgumentList $serveArgs -WindowStyle Hidden -PassThru
+        Write-E2ELog "Starting the $Backend server (rclone serve $Backend)"
+        $script:E2EBackendProcess = Start-Process -FilePath $RclonePath -ArgumentList $serveArgs -WindowStyle Hidden -PassThru
+    }
     $script:E2EBackendUrl = "http://127.0.0.1:$port/"
 
     Write-E2ELog "$Backend endpoint: $script:E2EBackendUrl"
@@ -586,8 +627,12 @@ function Start-E2EBackend {
         throw "$Backend did not become ready at $script:E2EBackendUrl"
     }
 
+    if ($script:E2EContainer) {
+        Write-E2ELog "Server: $((Invoke-Native -FilePath "docker" -Arguments @("exec", $script:E2EContainer, "httpd", "-v") -PassThruOutput).Output | Select-Object -First 1)"
+    }
+
     switch ($Backend) {
-        "webdav" {
+        { $_ -in "webdav", "apache" } {
             $configArgs = @("config", "create", $RemoteName, "webdav",
                             "url=$script:E2EBackendUrl", "user=demo", "pass=demo", "vendor=other")
             $script:E2ERemoteSpec = "${RemoteName}:"
@@ -614,6 +659,13 @@ function Start-E2EBackend {
 function Stop-E2EBackend {
     if ($null -ne $script:E2EBackendProcess -and -not $script:E2EBackendProcess.HasExited) {
         try { Stop-Process -Id $script:E2EBackendProcess.Id -Force -ErrorAction Stop } catch { }
+    }
+
+    if ($script:E2EContainer) {
+        $log = Invoke-Native -FilePath "docker" -Arguments @("logs", $script:E2EContainer) -PassThruOutput
+        [System.IO.File]::WriteAllLines((Join-Path $script:E2ETempRoot "server.log"), [string[]]@($log.Output | ForEach-Object { "$_" }))
+        Invoke-Native -FilePath "docker" -Arguments @("rm", "-f", $script:E2EContainer) | Out-Null
+        $script:E2EContainer = ""
     }
 
     # A real server: only the run's own folder goes, named from the remote's
@@ -654,11 +706,19 @@ function Get-RcloneConfigValue([string]$Config, [string]$Remote, [string]$Key) {
 # paused, so connections hang instead of being refused, while the client's
 # rclone keeps running. Only a server this run started can be paused.
 function Suspend-E2EBackend {
+    if ($script:E2EContainer) {
+        if ((Invoke-Native -FilePath "docker" -Arguments @("pause", $script:E2EContainer)) -ne 0) { throw "Apache could not be paused." }
+        return
+    }
     if ($null -eq $script:E2EBackendProcess) { throw "A real server cannot be taken offline by the test." }
     [void][OpenCfDriveE2E.ProcessControl]::NtSuspendProcess($script:E2EBackendProcess.Handle)
 }
 
 function Resume-E2EBackend {
+    if ($script:E2EContainer) {
+        if ((Invoke-Native -FilePath "docker" -Arguments @("unpause", $script:E2EContainer)) -ne 0) { throw "Apache could not be resumed." }
+        return
+    }
     [void][OpenCfDriveE2E.ProcessControl]::NtResumeProcess($script:E2EBackendProcess.Handle)
 }
 
@@ -840,7 +900,7 @@ function Stop-E2ECoverage {
 function Invoke-OpenCfDriveE2E {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("cloud", "mock")][string]$Mode,
-        [ValidateSet("webdav", "s3", "remote")][string]$Backend = "webdav",
+        [ValidateSet("webdav", "s3", "apache", "remote")][string]$Backend = "webdav",
         # -Backend remote: the rclone remote to test against, and its config.
         [string]$Remote = "",
         [string]$RcloneConfig = "",

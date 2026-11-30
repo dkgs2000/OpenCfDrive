@@ -11,6 +11,7 @@
 # on exit, so nothing of the user's own folders is touched.
 #
 #   -Backend webdav|s3   which server to run (default webdav)
+#   -Backend apache      Apache's own image in Docker (docker pull httpd:2.4 first)
 #   -Backend remote -Remote "myremote:"   a real server instead: every
 #                        scenario runs in a new folder opencfdrive-e2e-<time>
 #                        on that rclone remote, which is deleted at the end.
@@ -28,7 +29,7 @@
 #                        docs/testing.md)
 
 param(
-    [ValidateSet("webdav", "s3", "remote")][string]$Backend = "webdav",
+    [ValidateSet("webdav", "s3", "apache", "remote")][string]$Backend = "webdav",
     [string]$Remote = "",
     [string]$RcloneConfig = "",
     [switch]$RemoteAsPath,
