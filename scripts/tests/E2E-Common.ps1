@@ -192,6 +192,21 @@ function Stop-StaleProcesses {
 # sync does every 30 s, and returns once that run has finished (the service
 # answers on its control pipe only then). Mock mode never looks at the server.
 $script:E2ESyncRoot = ""
+# What the service answers one request of its control pipe, read from JSON.
+function Get-ServiceAnswer([string]$Request) {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", [System.IO.Path]::GetFileNameWithoutExtension((Get-StateDbPath $script:E2ESyncRoot)), [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(10000)
+        $writer = New-Object System.IO.StreamWriter($pipe)
+        $writer.AutoFlush = $true
+        $writer.WriteLine($Request)
+        $reader = New-Object System.IO.StreamReader($pipe)
+        return $reader.ReadLine() | ConvertFrom-Json
+    } finally {
+        $pipe.Dispose()
+    }
+}
+
 function Sync-Remote([int]$TimeoutSeconds = 120, [string]$Request = "sync") {
     if (-not $script:E2EIsCloud) { return }
     $pipeName = [System.IO.Path]::GetFileNameWithoutExtension((Get-StateDbPath $script:E2ESyncRoot))

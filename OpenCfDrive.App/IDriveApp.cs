@@ -40,6 +40,12 @@ internal interface IDriveApp
 
     void OpenFolder();
 
+    /// <summary>Shows a file of the drive in Explorer (its path in the drive, with forward slashes).</summary>
+    void ShowItem(string path);
+
+    /// <summary>Opens the app's window.</summary>
+    void ShowWindow(bool settings = false);
+
     void OpenLog();
 
     void OpenRcloneLog();

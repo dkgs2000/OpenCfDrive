@@ -195,7 +195,7 @@ Explorer does, and expects the local side to match:
 Mock mode skips these. It's a test stand-in over a plain folder, with no way
 to know when a folder is opened, so it copies the server once at startup.
 
-**Client side (`C01`–`C33`, both modes unless noted).** A local action in the
+**Client side (`C01`–`C34`, both modes unless noted).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders

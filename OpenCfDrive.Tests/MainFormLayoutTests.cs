@@ -262,6 +262,171 @@ public sealed class MainFormLayoutTests
         Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems.Distinct()));
     });
 
+    /// <summary>
+    /// The window a click on the icon opens, in each of the drive's states and
+    /// on each screen scale: whole on its screen, its buttons with all their
+    /// words, nothing over anything else, and room for at least four files.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(States))]
+    public void TheFlyout_ShowsAllOfIt(string state) => Sta.Run(() =>
+    {
+        var problems = new List<string>();
+        foreach (var screen in Scales())
+        {
+            var app = Samples.App(state);
+            using var flyout = new TrayFlyout(app) { Opacity = 0 };
+            flyout.ShowSnapshot(app.Latest!);
+            flyout.ShowTransfers(state == "not set up" ? null : state == "offline" ? TransferList.Empty : Samples.Transfers());
+            flyout.PlaceNear(new Point(screen.WorkingArea.Right - 100, screen.WorkingArea.Top + 5));
+            flyout.Show();
+            Application.DoEvents();
+
+            var where = $"{state} at {flyout.DeviceDpi} DPI";
+            if (!screen.WorkingArea.Contains(flyout.Bounds))
+            {
+                problems.Add($"{where}: {flyout.Bounds} is not within {screen.WorkingArea}");
+            }
+
+            // Each line has its words: ink beside its icon, at the height of both its texts.
+            using (var drawn = new Bitmap(flyout.Width, flyout.Height))
+            {
+                flyout.DrawToBitmap(drawn, new Rectangle(Point.Empty, flyout.Size));
+                bool Ink(Rectangle area)
+                {
+                    for (var y = area.Top; y < area.Bottom; y++)
+                    {
+                        for (var x = area.Left; x < area.Right; x++)
+                        {
+                            if (drawn.GetPixel(x, y).GetBrightness() < 0.75f)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    return false;
+                }
+
+                var line = flyout.Font.Height;
+                for (var i = 0; flyout.List.Visible && i < flyout.List.Items.Count; i++)
+                {
+                    var item = flyout.List.GetItemRectangle(i);
+                    if (item.Bottom > flyout.List.ClientSize.Height)
+                    {
+                        break;
+                    }
+
+                    var text = new Rectangle(flyout.List.Left + (line * 3), flyout.List.Top + item.Bottom - (line * 7 / 2), line * 4, line * 3);
+                    foreach (var half in new[] { text with { Height = (line * 3) / 2 }, text with { Y = text.Y + (line * 3 / 2), Height = line * 3 / 2 } })
+                    {
+                        if (!Ink(half))
+                        {
+                            problems.Add($"{where}: line {i} has nothing drawn in {half}");
+                        }
+                    }
+                }
+
+                if (!flyout.List.Visible && !Ink(Rectangle.Inflate(flyout.List.Bounds, -line * 2, -line * 2)))
+                {
+                    problems.Add($"{where}: an empty list says nothing");
+                }
+            }
+
+            var controls = flyout.Controls.Cast<Control>().Where(c => c.Visible).ToList();
+            foreach (var control in controls)
+            {
+                if (!flyout.ClientRectangle.Contains(control.Bounds))
+                {
+                    problems.Add($"{where}: {Describe(control)} at {control.Bounds} sticks out of {flyout.ClientSize}");
+                }
+
+                if (control is Button && control.Width < control.GetPreferredSize(Size.Empty).Width)
+                {
+                    problems.Add($"{where}: {Describe(control)} is {control.Width} wide, needs {control.GetPreferredSize(Size.Empty).Width}");
+                }
+
+                problems.AddRange(controls.Where(o => o != control && o.Bounds.IntersectsWith(control.Bounds)).Select(o => $"{where}: {Describe(control)} overlaps {Describe(o)}"));
+            }
+
+            if (flyout.List.Items.Count >= 4 && flyout.List.GetItemRectangle(3).Bottom > flyout.List.ClientSize.Height)
+            {
+                problems.Add($"{where}: under four files fit");
+            }
+
+            if (Pictures is { Length: > 0 })
+            {
+                Directory.CreateDirectory(Pictures);
+                using var picture = new Bitmap(flyout.Width, flyout.Height);
+                flyout.DrawToBitmap(picture, new Rectangle(Point.Empty, flyout.Size));
+                picture.Save(Path.Combine(Pictures, $"{state}-flyout-{flyout.DeviceDpi}.png".Replace(' ', '-')), ImageFormat.Png);
+            }
+        }
+
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems.Distinct()));
+    });
+
+    /// <summary>A list that only says something else keeps its place and what is chosen.</summary>
+    [Fact]
+    public void TheFlyoutsList_KeepsItsPlace_WhileAFileMovesOn() => Sta.Run(() =>
+    {
+        var app = Samples.App("syncing");
+        using var flyout = new TrayFlyout(app) { Opacity = 0 };
+        var transfers = Samples.Transfers();
+        flyout.ShowTransfers(transfers);
+        flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
+        flyout.Show();
+        Application.DoEvents();
+        flyout.List.TopIndex = 3;
+        flyout.List.SelectedIndex = 4;
+        var top = flyout.List.TopIndex;
+
+        var moved = transfers with { Active = [transfers.Active[0] with { Bytes = 80_000_000 }, .. transfers.Active.Skip(1)] };
+        flyout.ShowTransfers(moved);
+        Assert.Equal((top, 4), (flyout.List.TopIndex, flyout.List.SelectedIndex));
+        Assert.Equal(80_000_000, flyout.List.Rows.First().Transfer.Bytes);
+
+        // One that ended moves to the other part.
+        var ended = new TransferList(moved.Active.Skip(1).ToList(), [moved.Active[0] with { State = TransferState.Done }, .. moved.Recent]);
+        flyout.ShowTransfers(ended);
+        Assert.Equal(["In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Equal(ended.Active.Count + ended.Recent.Count, flyout.List.Items.Count);
+    });
+
+    [Theory]
+    [InlineData(1800, 10, 1488, 12)] // a taskbar on top: under it, at the right
+    [InlineData(1800, 1070, 1488, 576)] // at the bottom: over it
+    [InlineData(10, 1070, 12, 576)] // at the left
+    [InlineData(960, 1070, 780, 576)] // the middle of a centred taskbar
+    public void TheFlyout_StandsAtTheEdgeTheClickIsNearer(int x, int y, int left, int top) =>
+        Assert.Equal(new Point(left, top), TrayFlyout.PlaceFor(new Rectangle(0, 0, 1860, 1068), new Size(360, 480), new Point(x, y), 12));
+
+    [Theory]
+    [InlineData(TransferKind.Upload, TransferState.Done, "Photos/2026/a.jpg", null, "Uploaded to 2026, 5 min ago")]
+    [InlineData(TransferKind.Upload, TransferState.Done, "a.jpg", null, "Uploaded, 5 min ago")]
+    [InlineData(TransferKind.Download, TransferState.Done, "Photos/a.jpg", null, "Downloaded from Photos, 5 min ago")]
+    [InlineData(TransferKind.Upload, TransferState.Active, "a.jpg", null, "Uploading 2.0 MB")]
+    [InlineData(TransferKind.Upload, TransferState.Active, "a.jpg", 1048576L, "1.0 MB of 2.0 MB, 512.0 KB/s")]
+    [InlineData(TransferKind.Upload, TransferState.Failed, "a.jpg", null, "The server answered 413 Payload Too Large.")]
+    public void AFilesLine_SaysWhatBecomesOfIt(TransferKind kind, TransferState state, string path, long? bytes, string expected)
+    {
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+        try
+        {
+            var now = DateTimeOffset.Now;
+            var transfer = new Transfer(
+                1, kind, path, 2 << 20, state, now.AddMinutes(-5.5), bytes, bytes is null ? null : 512 << 10,
+                state == TransferState.Failed ? "The server answered 413 Payload Too Large." : null);
+
+            Assert.Equal(expected, TransferListBox.Describe(transfer, now));
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = culture;
+        }
+    }
+
     /// <summary>The menu offers what the drive's state allows, and says it on top.</summary>
     [Fact]
     public void TheTrayMenu_OffersWhatCanBeDone() => Sta.Run(() =>
@@ -508,6 +673,26 @@ public sealed class MainFormLayoutTests
             };
         }
 
+        public static TransferList Transfers()
+        {
+            var now = DateTimeOffset.Now;
+            return new TransferList(
+                [
+                    new Transfer(101, TransferKind.Upload, "Videos/holiday-2026.mp4", 96_000_000, TransferState.Active, now, 48_000_000, 3_200_000),
+                    new Transfer(102, TransferKind.Upload, "Budget draft.xlsx", 2_000_000, TransferState.Active, now),
+                    new Transfer(103, TransferKind.Download, "Documents/report.pdf", 8_000_000, TransferState.Active, now, 6_500_000, 1_500_000),
+                ],
+                [
+                    new Transfer(100, TransferKind.Upload, "Photos/IMG_2041.jpg", 4_000_000, TransferState.Done, now.AddMinutes(-1), 4_000_000),
+                    new Transfer(99, TransferKind.Download, "contract.pdf", 300_000, TransferState.Done, now.AddMinutes(-9), 300_000),
+                    new Transfer(98, TransferKind.Upload, "Backups/backup.zip", 300_000_000, TransferState.Failed, now.AddHours(-2), null, null,
+                        "The server answered 413 Payload Too Large."),
+                    .. Enumerable.Range(0, 20).Select(i => new Transfer(
+                        97 - i, TransferKind.Upload, $"Documents/A folder with a long name/a file whose name is rather long as well {i}.docx",
+                        20_000, TransferState.Done, now.AddHours(-3 - i), 20_000)),
+                ]);
+        }
+
         private static List<ActivityEntry> Activity(int count) => Enumerable.Range(0, count)
             .Select(i => new ActivityEntry(
                 DateTimeOffset.Now.AddMinutes(i - count),
@@ -547,6 +732,14 @@ public sealed class MainFormLayoutTests
         public Task<string?> DownloadRcloneAsync(IProgress<string> progress) => Task.FromResult<string?>(null);
 
         public void OpenFolder()
+        {
+        }
+
+        public void ShowItem(string path)
+        {
+        }
+
+        public void ShowWindow(bool settings = false)
         {
         }
 

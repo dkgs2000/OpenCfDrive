@@ -164,6 +164,12 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>Raised with the file's full local path when a download of it starts.</summary>
     public event Action<string>? DownloadStarted;
 
+    /// <summary>How far into the file a download is, and the file's size; it may come often.</summary>
+    public event Action<string, long, long>? DownloadProgress;
+
+    /// <summary>A download failed; <see cref="DownloadEnded"/> follows.</summary>
+    public event Action<string, Exception>? DownloadFailed;
+
     /// <summary>The files being downloaded now.</summary>
     public int ActiveDownloads => _hydratingPaths.Count;
 
@@ -312,7 +318,12 @@ public sealed class SyncRootConnection : IDisposable
                     _log?.Invoke($"  optional range {fetch.OptionalFileOffset}+{fetch.OptionalLength} deferred.");
                 }
 
-                TransferRange(info, remotePath, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+                TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+            }
+            catch (Exception ex)
+            {
+                DownloadFailed?.Invoke(guardKey, ex);
+                throw;
             }
             finally
             {
@@ -372,7 +383,7 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     private void TransferRange(
         CF_CALLBACK_INFO info,
-        string remotePath,
+        string remotePath, string localPath,
         long offset,
         long length,
         ref long delivered,
@@ -415,6 +426,7 @@ public sealed class SyncRootConnection : IDisposable
         void ReportProgress(long received)
         {
             var completed = offset + received;
+            DownloadProgress?.Invoke(localPath, completed, fileTotal);
             var hr = reportV1
                 ? CfApi.CfReportProviderProgress(info.ConnectionKey, info.TransferKey, fileTotal, completed)
                 : CfApi.CfReportProviderProgress2(info.ConnectionKey, info.TransferKey, requestKey, fileTotal, completed, session);

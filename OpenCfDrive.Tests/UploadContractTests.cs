@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Storage;
 using OpenCfDrive.Tests.TestSupport;
@@ -143,6 +144,53 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await drive.StartAsync();
         await sent.WaitAsync(Timeout);
         Assert.Equal(content, RcloneTestEnvironment.GetFile(env.WebDavUrl, "big.txt"));
+    }
+
+    /// <summary>
+    /// What the app lists: an upload on its way with how far it really is, a
+    /// download, what ended (kept for the next run), and why one failed.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheTransfers_SayWhatIsOnItsWay_AndWhatWasLately()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["seeded.txt"] = new byte[5000] });
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        // Held half way: rclone has sent half of it, and not all.
+        const int Size = 40_000_000;
+        server.Hold();
+        var sent = drive.Next("Uploaded 'big.bin'");
+        File.WriteAllBytes(drive.PathOf("big.bin"), new byte[Size]);
+        await server.Held.Task.WaitAsync(Timeout);
+        var active = Assert.Single((await drive.Engine.GetTransfersAsync()).Active);
+        Assert.Equal((TransferKind.Upload, "big.bin", (long)Size), (active.Kind, active.Path, active.Size));
+        Assert.NotNull(active.Bytes);
+        Assert.InRange(active.Bytes.Value, Size / 2, Size - 1);
+        server.Release();
+        await sent.WaitAsync(Timeout);
+
+        Run($"/c type \"{drive.PathOf("seeded.txt")}\" > nul");
+        server.MisreportNextUpload();
+        var failed = drive.Next("Upload failed for");
+        File.WriteAllText(drive.PathOf("wrong.txt"), "wrong");
+        await failed.WaitAsync(Timeout);
+
+        var list = await drive.Engine.GetTransfersAsync();
+        Assert.Empty(list.Active);
+        Assert.Equal(
+            [("wrong.txt", TransferKind.Upload, TransferState.Failed), ("seeded.txt", TransferKind.Download, TransferState.Done), ("big.bin", TransferKind.Upload, TransferState.Done)],
+            list.Recent.Select(t => (t.Path, t.Kind, t.State)));
+        Assert.Contains("sizes differ", list.Recent[0].Problem);
+        Assert.Equal((5000L, 5000L), (list.Recent[1].Size, list.Recent[1].Bytes));
+
+        await drive.StopAsync();
+        await drive.StartAsync();
+        Assert.Equal(["seeded.txt", "big.bin"], (await drive.Engine.GetTransfersAsync()).Recent.Select(t => t.Path).Where(p => p != "wrong.txt"));
     }
 
     /// <summary>The engine through the rclone the service starts for itself, as the installed app runs.</summary>

@@ -27,6 +27,9 @@ public static class ServiceControl
     /// </summary>
     public const string ScheduledSyncRequest = "sync-scheduled";
 
+    /// <summary>The files on their way and lately sent or downloaded (a <see cref="TransferList"/>).</summary>
+    public const string TransfersRequest = "transfers";
+
     /// <summary>A <see cref="ServicePulse"/> line now and at every change, until either side leaves.</summary>
     public const string WatchRequest = "watch";
 
@@ -96,6 +99,21 @@ public static class ServiceControl
         try
         {
             return JsonSerializer.Deserialize<ServiceStatus>(answer, Json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The drive's transfers, or null when no service answers in time, or one too old to know them.</summary>
+    public static async Task<TransferList?> GetTransfersAsync(
+        string syncRoot, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var answer = await SendAsync(PipeName(syncRoot), TransfersRequest, timeout, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return answer is not null && JsonSerializer.Deserialize<TransferList>(answer, Json) is { Active: not null, Recent: not null } list ? list : null;
         }
         catch (JsonException)
         {

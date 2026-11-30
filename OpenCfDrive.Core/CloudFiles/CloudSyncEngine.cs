@@ -287,6 +287,83 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private int _sending;
     private int _waiting;
 
+    // What is sent and downloaded, file by file, and the downloads' lines by
+    // their local path.
+    private TransferLog _transfers = new();
+    private readonly ConcurrentDictionary<string, long> _downloads = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The files on their way and lately sent or downloaded. How far uploads
+    /// are is asked of rclone here, so only while someone looks.
+    /// </summary>
+    public async Task<TransferList> GetTransfersAsync(CancellationToken cancellationToken = default)
+    {
+        var now = _transfers.Now();
+        if (_rc is not { } rc || now.Active.All(t => t.Kind != TransferKind.Upload))
+        {
+            return now;
+        }
+
+        try
+        {
+            var progress = await rc.GetUploadProgressAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var transfer in now.Active)
+            {
+                if (progress.TryGetValue(UploadGroup(transfer.Id), out var sent))
+                {
+                    _transfers.Progress(transfer.Id, Math.Min(sent.Bytes, transfer.Size), sent.Speed);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or ObjectDisposedException or OperationCanceledException)
+        {
+            // rclone is restarting, or the service stops: as it was.
+        }
+
+        return _transfers.Now();
+    }
+
+    private static string UploadGroup(long transfer) => $"opencfdrive/{transfer}";
+
+    private void KeepTransfer(Transfer ended)
+    {
+        try
+        {
+            _store.AddTransfer(ended, TransferLog.Capacity);
+        }
+        catch (Exception ex)
+        {
+            // Shown until the service stops, only not kept. Whatever it was:
+            // a file that arrived must not count as failed for its line here.
+            _log?.Invoke($"Could not keep '{ended.Path}' in the list of recent files: {ex.Message}");
+        }
+    }
+
+    /// <summary>A transfer that did not arrive: failed, or (offline, or stopped) still to come, which is no line.</summary>
+    private void EndTransfer(long transfer, Exception ex)
+    {
+        if (ex is OperationCanceledException || (_server is not null && ServerConnection.IsUnreachable(ex)))
+        {
+            _transfers.Drop(transfer);
+        }
+        else
+        {
+            _transfers.Failed(transfer, ProblemText.Reason(ex.Message));
+        }
+    }
+
+    private static long SizeOf(string localPath)
+    {
+        try
+        {
+            return new FileInfo(localPath) is { Exists: true } file ? file.Length : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
     private void OnActivityChanged() => ActivityChanged?.Invoke();
 
     private void SetSending(int steps)
@@ -365,6 +442,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
+        _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer);
 
         var support = CloudFilesCapability.Current;
         IsSimulated = _forceSimulation || !support.IsSupported;
@@ -430,14 +508,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _connection.DirectoryListed += _ => _scheduler.RequestLocalRun();
                 _connection.DownloadStarted += path =>
                 {
+                    _downloads[path] = _transfers.Begin(TransferKind.Download, RelativeOf(path), SizeOf(path));
                     OnActivityChanged();
                     TouchFolderOf(path);
+                };
+                _connection.DownloadProgress += (path, completed, total) =>
+                {
+                    if (_downloads.TryGetValue(path, out var transfer))
+                    {
+                        _transfers.Progress(transfer, completed, size: total);
+                    }
+                };
+                _connection.DownloadFailed += (path, ex) =>
+                {
+                    if (_downloads.TryRemove(path, out var transfer))
+                    {
+                        EndTransfer(transfer, ex);
+                    }
                 };
 
                 // A change that waited for a download can go now, whether it
                 // was sent or failed.
-                _connection.DownloadEnded += _ =>
+                _connection.DownloadEnded += path =>
                 {
+                    if (_connection?.IsHydrating(path) != true && _downloads.TryRemove(path, out var transfer))
+                    {
+                        _transfers.Done(transfer);
+                    }
+
                     OnActivityChanged();
                     if (!_changes.IsEmpty)
                     {
@@ -3155,7 +3253,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
 
-        await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken).ConfigureAwait(false);
+        var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+        try
+        {
+            await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            EndTransfer(transfer, ex);
+            throw;
+        }
+
+        _transfers.Done(transfer);
 
         // The store holds the server's metadata, which is what later listings
         // are compared against. Most remotes stamp their own modification

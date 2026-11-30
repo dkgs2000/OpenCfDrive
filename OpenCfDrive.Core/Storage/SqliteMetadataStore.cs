@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Core.Storage;
 
@@ -114,6 +115,21 @@ public sealed class SqliteMetadataStore
             );
         ";
         pendingTable.ExecuteNonQuery();
+
+        // The files lately sent and downloaded, for the app's list of them.
+        using var transfersTable = connection.CreateCommand();
+        transfersTable.CommandText = @"
+            CREATE TABLE IF NOT EXISTS Transfers (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Kind TEXT NOT NULL,
+                Path TEXT NOT NULL,
+                Size INTEGER NOT NULL,
+                State TEXT NOT NULL,
+                Time TEXT NOT NULL,
+                Problem TEXT
+            );
+        ";
+        transfersTable.ExecuteNonQuery();
     }
 
     private static void EnsureColumn(SqliteConnection connection, string name, string definition)
@@ -549,6 +565,49 @@ public sealed class SqliteMetadataStore
                 reader.GetString(2),
                 reader.GetString(3),
                 reader.IsDBNull(4) ? null : reader.GetString(4)));
+        }
+
+        return results;
+    }
+
+    /// <summary>Keeps a transfer that ended, in place of an earlier one of the same file, and the last <paramref name="keep"/>.</summary>
+    public void AddTransfer(Transfer transfer, int keep)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = @"
+            DELETE FROM Transfers WHERE Kind = @kind AND Path = @path COLLATE NOCASE;
+            INSERT INTO Transfers(Kind, Path, Size, State, Time, Problem) VALUES (@kind, @path, @size, @state, @time, @problem);
+            DELETE FROM Transfers WHERE Id NOT IN (SELECT Id FROM Transfers ORDER BY Id DESC LIMIT @keep);";
+        command.Parameters.AddWithValue("@kind", transfer.Kind.ToString());
+        command.Parameters.AddWithValue("@path", transfer.Path);
+        command.Parameters.AddWithValue("@size", transfer.Size);
+        command.Parameters.AddWithValue("@state", transfer.State.ToString());
+        command.Parameters.AddWithValue("@time", transfer.Time.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("@problem", transfer.Problem ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@keep", keep);
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>The transfers kept, newest first.</summary>
+    public IReadOnlyList<Transfer> GetTransfers()
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT Id, Kind, Path, Size, State, Time, Problem FROM Transfers ORDER BY Id DESC;";
+        using var reader = command.ExecuteReader();
+        var results = new List<Transfer>();
+        while (reader.Read())
+        {
+            if (Enum.TryParse<TransferKind>(reader.GetString(1), out var kind) && Enum.TryParse<TransferState>(reader.GetString(4), out var state) &&
+                DateTimeOffset.TryParse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time))
+            {
+                var size = reader.GetInt64(3);
+                results.Add(new Transfer(
+                    reader.GetInt64(0), kind, reader.GetString(2), size, state, time,
+                    Bytes: state == TransferState.Done ? size : null,
+                    Problem: reader.IsDBNull(6) ? null : reader.GetString(6)));
+            }
         }
 
         return results;

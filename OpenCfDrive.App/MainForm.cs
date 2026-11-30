@@ -435,7 +435,7 @@ internal sealed partial class MainForm : Form
             : text;
     }
 
-    private static string FormatBytes(long bytes)
+    internal static string FormatBytes(long bytes)
     {
         string[] units = ["bytes", "KB", "MB", "GB", "TB"];
         double value = bytes;

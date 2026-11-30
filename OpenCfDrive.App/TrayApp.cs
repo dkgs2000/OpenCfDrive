@@ -17,6 +17,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private static readonly TimeSpan VisibleRefresh = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan HiddenRefresh = TimeSpan.FromSeconds(15);
 
+    /// <summary>How often the files are asked for while their window is open: of the service, and by it of rclone; never of the server.</summary>
+    private static readonly TimeSpan TransfersRefresh = TimeSpan.FromSeconds(1);
+
     /// <summary>
     /// How long an offline drive is given to say that the server answers
     /// again, after a "Sync now" had it try: a little more than the service
@@ -29,6 +32,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private readonly NotifyIcon _tray;
     private readonly TrayMenu _menu = new();
     private readonly System.Windows.Forms.Timer _timer = new();
+    private readonly System.Windows.Forms.Timer _transfersTimer = new() { Interval = (int)TransfersRefresh.TotalMilliseconds };
     private readonly ProblemNotifier _problems = new();
     private readonly WindowsNotifications _notifications = WindowsNotifications.Create();
     private readonly TrayIcons _icons = new(SystemInformation.SmallIconSize);
@@ -37,6 +41,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private string? _stateTold;
     private DriveIndicator? _indicatorShown;
     private MainForm? _window;
+    private TrayFlyout? _flyout;
+    private bool _readingTransfers;
     private Action? _balloonClicked;
     private bool _watching;
     private bool _busy;
@@ -73,7 +79,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         {
             if (e.Button == MouseButtons.Left)
             {
-                ShowWindow();
+                ToggleFlyout();
             }
         };
         _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? (() => ShowWindow(settings: !(Monitor.Latest?.Settings.HasRemote ?? false))))();
@@ -99,6 +105,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _timer.Interval = (int)HiddenRefresh.TotalMilliseconds;
         _timer.Tick += async (_, _) => await RefreshAsync();
         _timer.Start();
+        _transfersTimer.Tick += async (_, _) => await RefreshTransfersAsync();
 
         _ui.Post(async _ => await StartupAsync(showWindow), null);
     }
@@ -220,6 +227,11 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                  snapshot.Status?.Activity?.Describe() is { Length: > 0 } doing)
         {
             text += "\n" + doing;
+        }
+
+        if (_flyout is { IsDisposed: false, Visible: true } flyout)
+        {
+            flyout.ShowSnapshot(snapshot);
         }
 
         // Windows takes 127 characters.
@@ -399,6 +411,99 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
 
         Exit();
+    }
+
+    /// <summary>
+    /// The click on the icon: the window of the drive's files, or away with
+    /// it. Without a remote there is nothing to show yet: the app's window,
+    /// to choose one.
+    /// </summary>
+    private void ToggleFlyout()
+    {
+        if (Monitor.Latest is { Settings.HasRemote: false })
+        {
+            ShowWindow(settings: true);
+            return;
+        }
+
+        // The press that comes before the click already took it away.
+        if (_flyout is { IsDisposed: false } before &&
+            (before.Visible || Environment.TickCount64 - before.HiddenAt < SystemInformation.DoubleClickTime))
+        {
+            before.Hide();
+            CloseFlyout();
+            return;
+        }
+
+        CloseFlyout();
+        var flyout = _flyout = new TrayFlyout(this);
+        flyout.VisibleChanged += (_, _) => _transfersTimer.Enabled = flyout.Visible;
+        if (Monitor.Latest is { } latest)
+        {
+            flyout.ShowSnapshot(latest);
+        }
+
+        flyout.PlaceNear(Cursor.Position);
+        flyout.Show();
+        flyout.Activate();
+        _ = RefreshTransfersAsync();
+    }
+
+    private void CloseFlyout()
+    {
+        _transfersTimer.Stop();
+        _flyout?.Dispose();
+        _flyout = null;
+    }
+
+    private async Task RefreshTransfersAsync()
+    {
+        if (_readingTransfers || _flyout is not { IsDisposed: false, Visible: true } flyout || Monitor.Latest is not { } latest)
+        {
+            return;
+        }
+
+        _readingTransfers = true;
+        try
+        {
+            var transfers = latest.Running
+                ? await ServiceControl.GetTransfersAsync(latest.Settings.SyncRoot.Value, TimeSpan.FromSeconds(5), _closing.Token)
+                : null;
+            if (flyout is { IsDisposed: false, Visible: true })
+            {
+                flyout.ShowTransfers(transfers);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The app is closing.
+        }
+        finally
+        {
+            _readingTransfers = false;
+        }
+    }
+
+    public void ShowItem(string path)
+    {
+        if (Monitor.Latest?.Settings.SyncRoot.Value is not { } root)
+        {
+            return;
+        }
+
+        var local = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(local) || Directory.Exists(local))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{local}\"") { UseShellExecute = false })?.Dispose();
+        }
+        else if (Path.GetDirectoryName(local) is { } folder && Directory.Exists(folder))
+        {
+            Open(folder); // renamed or deleted since
+        }
+        else
+        {
+            OpenFolder();
+        }
     }
 
     public void ShowWindow(bool settings = false)
@@ -795,6 +900,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _tray.Visible = false;
         _tray.Dispose();
         _icons.Dispose();
+        CloseFlyout();
+        _transfersTimer.Dispose();
         _menu.Dispose();
         ExitThread();
     }

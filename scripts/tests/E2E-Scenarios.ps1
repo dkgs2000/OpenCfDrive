@@ -1366,6 +1366,17 @@ function Get-E2EScenarios {
                 $pulse.State -eq "Syncing" -and $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Waiting -eq 0 -and $pulse.Activity.Downloading -eq 0
             } "The service still reports activity after c33.txt reached the server." | Out-Null
         }
+        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 4; ServerFolders = 1 } -CloudOnly {
+            Write-Local "c34-folder\first.txt" "first"
+            Assert-RemoteText "c34-folder/first.txt" "first"
+            Write-Local "c34.txt" "second"
+            Assert-RemoteText "c34.txt" "second"
+            Wait-ServicePulse { param($pulse) $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Downloading -eq 0 } "The service still reports activity." | Out-Null
+            $list = Get-ServiceAnswer "transfers"
+            $lately = @($list.Recent | Select-Object -First 2 | ForEach-Object { "$($_.Kind) $($_.Path) $($_.State) $($_.Size)" }) -join "; "
+            if ($lately -ne "Upload c34.txt Done 6; Upload c34-folder/first.txt Done 5") { throw "The service lists: $lately" }
+            if (@($list.Active).Count -ne 0) { throw "The service lists $(@($list.Active).Count) file(s) on their way." }
+        }
     )
 }
 

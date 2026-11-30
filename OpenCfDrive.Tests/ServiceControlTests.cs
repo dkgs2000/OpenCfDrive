@@ -39,6 +39,36 @@ public sealed class ServiceControlTests
     private static string UniqueRoot() => Path.Combine(Path.GetTempPath(), "opencfdrive-control", Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task GetTransfers_ReturnsTheFiles()
+    {
+        var root = UniqueRoot();
+        var now = DateTimeOffset.UtcNow;
+        var expected = new TransferList(
+            [new Transfer(3, TransferKind.Upload, "Photos/a.jpg", 100, TransferState.Active, now, 40, 10)],
+            [new Transfer(2, TransferKind.Download, "b.txt", 5, TransferState.Failed, now, Problem: "why"), new Transfer(1, TransferKind.Upload, "c.txt", 5, TransferState.Done, now, 5)]);
+        await using var server = new ServiceControlServer(
+            ServiceControl.PipeName(root), () => SampleStatus(root), () => { }, transfers: _ => Task.FromResult(expected));
+        server.Start();
+
+        var list = await ServiceControl.GetTransfersAsync(root, Timeout);
+
+        Assert.NotNull(list);
+        Assert.Equal(expected.Active, list.Active);
+        Assert.Equal(expected.Recent, list.Recent);
+    }
+
+    /// <summary>A service older than the app does not know the request.</summary>
+    [Fact]
+    public async Task GetTransfers_OfAServiceTooOld_IsNull()
+    {
+        var root = UniqueRoot();
+        await using var server = new ServiceControlServer(ServiceControl.PipeName(root), () => SampleStatus(root), () => { });
+        server.Start();
+
+        Assert.Null(await ServiceControl.GetTransfersAsync(root, Timeout));
+    }
+
+    [Fact]
     public async Task GetStatus_ReturnsWhatTheServiceReports()
     {
         var root = UniqueRoot();

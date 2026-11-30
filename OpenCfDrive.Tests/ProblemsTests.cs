@@ -31,6 +31,11 @@ public sealed class ProblemsTests
     public void Summarize_GivesTheFileAndTheServersAnswer(string message, string expected) =>
         Assert.Equal(expected, ProblemText.Summarize(message));
 
+    [Theory]
+    [InlineData(TooLarge, "The server answered 413 Payload Too Large.")]
+    [InlineData("The file is open in another program.", "The file is open in another program.")]
+    public void Reason_IsWhyAlone(string message, string expected) => Assert.Equal(expected, ProblemText.Reason(message));
+
     [Fact]
     public void Summarize_KeepsANotificationShort()
     {

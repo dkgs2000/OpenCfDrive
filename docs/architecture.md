@@ -589,6 +589,24 @@ move exist on only some remotes, so they aren't used either.
 
 ## The notification area icon
 
+A click on it opens a window of the drive's files (`TrayFlyout`), as
+OneDrive's and Nextcloud's do; a right click its menu (`TrayMenu`).
+
+The engine keeps each upload and download as it goes (`TransferLog`): those on
+their way and the last 50 that ended, which it also keeps in the state database
+(`Transfers`) for the next run. A file that only waits (offline, or the service
+stopped) is not a line; its upload is one when it is sent. A line that cannot
+be kept never fails the upload it is about.
+
+- How far a download is, the engine knows itself (what it reports to Windows).
+- How far an upload is, rclone says (`core/stats`): each `operations/copyfile`
+  has a group of its own, which names it there. An upload sent as a stream has
+  no number: rclone counts what it was given, not what it sent.
+
+The app asks for the list with the pipe's `transfers` request, and only then
+does the service ask rclone; once a second while the window is open, which asks
+the server nothing. rclone has no request that waits for progress.
+
 The icon shows the drive's state the way OneDrive's and Nextcloud's do: the
 plain icon when everything is synced, otherwise a badge in its corner
 (`TrayIcons`, drawn at the size Windows asks for). `DriveIndicators.Of`

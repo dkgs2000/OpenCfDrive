@@ -296,16 +296,18 @@ public sealed class RcloneRcClient : IDisposable
     /// Until it is sent the file is held as it is: refused while a program has
     /// it open for writing, and no program can change it meanwhile.
     /// </summary>
+    /// <param name="group">What <see cref="GetUploadProgressAsync"/> names this upload.</param>
     public async Task UploadFileAsync(
         string fs,
         string remoteDirectory,
         string localFilePath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? group = null)
     {
         await using var file = File.OpenRead(localFilePath);
         if (await SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
         {
-            await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, cancellationToken).ConfigureAwait(false);
+            await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, group, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -369,7 +371,7 @@ public sealed class RcloneRcClient : IDisposable
     private static object LocalFolder(string path) =>
         new Dictionary<string, string> { ["type"] = "local", ["encoding"] = "Raw", ["_root"] = path };
 
-    private async Task CopyFileAsync(string fs, string remoteDirectory, string localFilePath, CancellationToken cancellationToken)
+    private async Task CopyFileAsync(string fs, string remoteDirectory, string localFilePath, string? group, CancellationToken cancellationToken)
     {
         var path = Path.GetFullPath(localFilePath);
         var name = Path.GetFileName(path);
@@ -385,6 +387,7 @@ public sealed class RcloneRcClient : IDisposable
             // again, and straight to its name (not under a temporary one that
             // others would see, on SFTP and the like).
             _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true },
+            _group = group ?? "opencfdrive",
         };
 
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/copyfile")
@@ -394,6 +397,37 @@ public sealed class RcloneRcClient : IDisposable
 
         using var response = await _uploads.SendAsync(request, cancellationToken).ConfigureAwait(false);
         await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// How far each upload under way is, by its group (rclone's
+    /// <c>core/stats</c>; it asks the server nothing). Those sent as a stream
+    /// have none: rclone does not say what of it was really sent.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, (long Bytes, double Speed)>> GetUploadProgressAsync(CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/core/stats")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+        var progress = new Dictionary<string, (long, double)>(StringComparer.Ordinal);
+        if (doc.RootElement.TryGetProperty("transferring", out var transferring) && transferring.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in transferring.EnumerateArray())
+            {
+                if (item.TryGetProperty("group", out var group) && group.GetString() is { Length: > 0 } name &&
+                    item.TryGetProperty("bytes", out var bytes) && bytes.TryGetInt64(out var sent))
+                {
+                    progress[name] = (sent, item.TryGetProperty("speed", out var speed) && speed.TryGetDouble(out var rate) ? rate : 0);
+                }
+            }
+        }
+
+        return progress;
     }
 
     private async Task SendFileAsync(string fs, string remoteDirectory, Stream file, string name, CancellationToken cancellationToken)

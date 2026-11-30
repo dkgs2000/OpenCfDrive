@@ -117,7 +117,12 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 | Grey, with a pause sign | The sync service isn't running. |
 | Grey | Not set up yet: choose your remote in Settings. |
 
-- **Click the icon** to open the app.
+- **Click the icon** to see the drive's files: those being uploaded or
+  downloaded now, with how far they are, and the last 50, newest first, with
+  the reason for one that failed. Click a file to show it in Explorer. The
+  buttons below open the drive folder, check the server (**Sync now**) and open
+  the app (**Status**); the gear opens its settings. Click anywhere else, or
+  press Esc, to close it.
 - **The icon's menu** (right-click) says how the drive is doing, opens the
   drive folder, checks the server at once
   (**Sync now**, described under Status below), starts, stops or restarts
