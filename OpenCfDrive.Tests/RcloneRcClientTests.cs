@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
@@ -93,6 +94,19 @@ public sealed class RcloneRcClientTests
             listener.Stop();
             File.Delete(localFile);
         }
+    }
+
+    /// <summary>Windows asks a silent upload's other end whether it is still there, after a minute and within two.</summary>
+    [Fact]
+    public void AnUploadsConnection_IsKeptAlive()
+    {
+        using var socket = RcloneEndpoint.KeptAliveSocket();
+        int Option(SocketOptionLevel level, SocketOptionName name) => (int)socket.GetSocketOption(level, name)!;
+
+        Assert.NotEqual(0, Option(SocketOptionLevel.Socket, SocketOptionName.KeepAlive));
+        var time = Option(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime);
+        var tries = Option(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval) * Option(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount);
+        Assert.Equal((60, 60), (time, tries));
     }
 
     /// <summary>

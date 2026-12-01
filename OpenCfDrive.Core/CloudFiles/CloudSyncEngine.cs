@@ -342,8 +342,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (!File.Exists(retry.LocalPath) && !Directory.Exists(retry.LocalPath))
             {
-                _retries.Forget(retry.LocalPath);
-                _transfers.NoMoreTries(RelativeOf(retry.LocalPath));
+                // Renamed or deleted: the step that sends that knows what to do.
+                if (!_changes.IsPendingAt(retry.LocalPath))
+                {
+                    _retries.Forget(retry.LocalPath);
+                    _transfers.NoMoreTries(RelativeOf(retry.LocalPath));
+                }
             }
             else if (!_changes.HasChangeFor(retry.LocalPath) && (!retry.InUse || !IsOpenElsewhere(retry.LocalPath)))
             {
@@ -1283,10 +1287,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             ForgetNotSent(move.OldLocalPath); // sent under its new name
                         }
                     }
-                    else if (!IsSimulated && File.Exists(move.NewLocalPath) && !_placeholders.QueryState(move.NewLocalPath).IsPlaceholder)
+                    else if (File.Exists(move.NewLocalPath) &&
+                             (_retries.Has(move.OldLocalPath) || (!IsSimulated && !_placeholders.QueryState(move.NewLocalPath).IsPlaceholder)))
                     {
-                        // Renamed just as its upload finished, before it was
-                        // made a placeholder: the upload step makes it one
+                        // Its edit failed and waits under the old name. Or:
+                        // renamed just as its upload finished, before it was
+                        // made a placeholder; the upload step makes it one
                         // (and sends it only if it changed since).
                         Follow(move.NewLocalPath);
                         ForgetNotSent(move.OldLocalPath);

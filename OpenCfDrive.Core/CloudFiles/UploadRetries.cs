@@ -65,6 +65,15 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         }
     }
 
+    /// <summary>Whether it failed, or waits for a program.</summary>
+    public bool Has(string localPath)
+    {
+        lock (_gate)
+        {
+            return _retries.ContainsKey(localPath);
+        }
+    }
+
     /// <summary>It was sent, or there is nothing to send any more.</summary>
     public void Forget(string localPath)
     {

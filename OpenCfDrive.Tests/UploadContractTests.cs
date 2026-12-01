@@ -192,9 +192,18 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal(0, drive.Engine.Activity.Failing);
     }
 
-    /// <summary>An edit that failed, of a file renamed here before it is tried again: it is sent under the new name.</summary>
-    [SkippableFact]
-    public async Task AFailedEditOfAFileRenamed_IsSentUnderTheNewName()
+    /// <summary>
+    /// An edit that failed, of a file renamed here before it is tried again,
+    /// or just when it is: it is sent under the new name. One added to the
+    /// file (not a file written anew) was not sent before its next change,
+    /// and nothing in Explorer said so.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AFailedEditOfAFileRenamed_IsSentUnderTheNewName(bool added, bool due)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -209,14 +218,22 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         server.RefuseUploads(1000);
         var failed = drive.Next("Upload failed for");
-        Edit(drive.PathOf("note.txt"), "second version");
+        Run($"/c echo second version{(added ? ">>" : ">")} \"{drive.PathOf("note.txt")}\"");
         await failed.WaitAsync(Timeout);
         server.RefuseUploads(0);
 
         sent = drive.Next("Uploaded 'other.txt'");
         Run($"/c ren \"{drive.PathOf("note.txt")}\" other.txt");
+        if (due)
+        {
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
         await sent.WaitAsync(Timeout);
-        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt").Trim());
+        Assert.Equal(added ? "firstsecond version" : "second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt").Trim());
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Assert.Equal(["other.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
         Assert.DoesNotContain((await drive.Engine.GetTransfersAsync()).Recent, t => t.State == TransferState.Failed);
     }
 
@@ -433,6 +450,151 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         Assert.Equal(uploads, server.Uploads.Count);
         Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// Known, and not ours to prevent: rclone's WebDAV deletes the file on the
+    /// server after an upload that failed, the version that was there before
+    /// it included (rclone/rclone#3274). The edit is still here, and is sent
+    /// once the server takes it.
+    /// When this fails because the file is still there, rclone does it no
+    /// more: say so in docs/architecture.md, and let the test server pass on
+    /// every delete.
+    /// </summary>
+    [SkippableFact]
+    public async Task AfterARefusedUpload_RclonesWebDavDeletesTheOldVersion_AndTheEditIsSentAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl) { PassesOnDeletes = true };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.RefuseUploads(1000);
+        var failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("note.txt"), "second version");
+        await failed.WaitAsync(Timeout);
+        Assert.Equal(["/note.txt"], server.Deletes);
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+
+        server.RefuseUploads(0);
+        sent = drive.Next("Uploaded 'note.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+        Assert.Equal("second version", File.ReadAllText(drive.PathOf("note.txt")).Trim());
+        Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+    }
+
+    /// <summary>
+    /// Known: a delete that the server refuses is told and not tried again.
+    /// The file is not lost: the server keeps it, and it comes back here.
+    /// </summary>
+    [SkippableFact]
+    public async Task ADeleteTheServerRefuses_IsTold_AndTheFileComesBack()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.Refuses = "DELETE";
+        var failed = drive.Next("Delete propagation failed for 'note.txt'");
+        Run($"/c del \"{drive.PathOf("note.txt")}\"");
+        await failed.WaitAsync(Timeout);
+        server.Refuses = null;
+        Assert.Single(drive.Problems);
+        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Run($"/c type \"{drive.PathOf("note.txt")}\" > nul"); // downloads it
+        Assert.Equal("first", File.ReadAllText(drive.PathOf("note.txt")));
+    }
+
+    /// <summary>
+    /// Known: a rename that the server refuses is told and not tried again.
+    /// Nothing is lost: the file goes up under its new name, and comes back
+    /// under the old one, which the server kept.
+    /// </summary>
+    [SkippableFact]
+    public async Task ARenameTheServerRefuses_IsTold_AndTheFileIsThereUnderBothNames()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.Refuses = "MOVE";
+        sent = drive.Next("Uploaded 'other.txt'");
+        var failed = drive.Next("Rename propagation failed for 'note.txt'");
+        Run($"/c ren \"{drive.PathOf("note.txt")}\" other.txt");
+        await failed.WaitAsync(Timeout);
+        server.Refuses = null;
+        Assert.Single(drive.Problems);
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        foreach (var name in new[] { "note.txt", "other.txt" })
+        {
+            Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, name));
+            Run($"/c type \"{drive.PathOf(name)}\" > nul"); // downloads it
+            Assert.Equal("first", File.ReadAllText(drive.PathOf(name)));
+        }
+
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// Known: when the server cannot be asked right after an upload, there is
+    /// nothing to compare, and the upload counts as fine. It is told, the file
+    /// is not sent again for it, and is no conflict later.
+    /// </summary>
+    [SkippableFact]
+    public async Task AServerThatCannotBeAskedAfterAnUpload_IsTold_AndTheFileCountsAsSent()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        server.RefuseLookupsAfterNextUpload();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+        Assert.True(server.RefusedLookups > 0, "The server was not asked.");
+        Assert.Contains("Could not read server metadata for 'note.txt'", Assert.Single(drive.Problems));
+        Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+
+        server.AnswerLookups();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        sent = drive.Next("Uploaded 'note.txt'");
+        Edit(drive.PathOf("note.txt"), "second version");
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+        Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        Assert.Equal(2, server.Uploads.Count);
     }
 
     /// <summary>
