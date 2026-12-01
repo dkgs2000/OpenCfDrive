@@ -196,11 +196,12 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     /// An edit that failed, of a file renamed here before it is tried again,
     /// or just when it is: it is sent under the new name. One added to the
     /// file (not a file written anew) was not sent before its next change,
-    /// and nothing in Explorer said so.
+    /// and nothing in Explorer said so. (Due only where Cloud Files reports
+    /// the rename, before it is done: the rename of a file written anew comes
+    /// from the file watcher, maybe after the run that is asked for here.)
     /// </summary>
     [SkippableTheory]
     [InlineData(false, false)]
-    [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
     public async Task AFailedEditOfAFileRenamed_IsSentUnderTheNewName(bool added, bool due)
