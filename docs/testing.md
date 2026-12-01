@@ -69,6 +69,7 @@ as it would any server.
 .\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
 .\scripts\tests\E2E-Run.ps1 -Backend s3      # cloud mode, S3
 .\scripts\tests\E2E-Run.ps1 -Backend webdav-apache  # cloud mode, Apache in Docker
+.\scripts\tests\E2E-Run.ps1 -Backend sftp-openssh   # cloud mode, SFTP (OpenSSH) in Docker
 .\scripts\tests\E2E-Run-Mock.ps1             # mock mode, WebDAV (add -Backend s3 for S3)
 .\scripts\tests\E2E-Run.ps1 -Only "S0*,C11"  # only some scenarios
 ```
@@ -85,6 +86,23 @@ is removed at the end. Its log is `server.log` in the run's temp folder.
 With `OPENCFDRIVE_E2E_HTTPD` set to the `httpd.exe` of an Apache for Windows,
 that one is run instead of the container. CI does this with the Apache its
 Windows machines come with, since they can't run Linux containers.
+
+### Against SFTP
+
+Two backends (both modes) run against an SFTP server in Docker. A run downloads
+nothing, so the image has to be there already:
+
+- **`-Backend sftp-openssh`:** OpenSSH from Ubuntu's packages, with the
+  configuration they install and one user. Build the image once:
+  `docker build -t opencfdrive-e2e-openssh -f scripts\tests\E2E-OpenSSH.Dockerfile scripts\tests`
+- **`-Backend sftp-rclone`:** rclone's own server, `rclone serve sftp`, from its
+  official image (`docker pull rclone/rclone`).
+
+As with Apache, the container is paused for the scenarios that take the server
+offline, so none of them is skipped, and removed at the end. Over SFTP rclone
+makes a hash by reading the whole file, so the client uses none, and the
+scenarios expect none. CI doesn't run these two: its Windows machines can't run
+Linux containers.
 
 ### Against a real server
 

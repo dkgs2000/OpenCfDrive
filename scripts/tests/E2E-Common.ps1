@@ -371,7 +371,9 @@ function Invoke-ServerRclone([string[]]$Arguments) {
     if ($result.ExitCode -ne 0) {
         throw "rclone $($Arguments -join ' ') failed (exit $($result.ExitCode)): $($result.Output -join ' ')"
     }
-    return $result.Output
+    # Only what it printed, without its notices (stderr): an SFTP remote
+    # without known hosts gives one at every call.
+    return $result.Output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
 }
 
 function New-StagingDirectory {
@@ -478,7 +480,7 @@ function Test-RcloneHealthy {
 
 # --- backends ----------------------------------------------------------------
 
-# -Backend webdav-apache: the container Apache runs in, "" without one.
+# -Backend webdav-apache and sftp-*: the container the server runs in, "" without one.
 $script:E2EContainer = ""
 
 # An Apache for Windows (OPENCFDRIVE_E2E_HTTPD, its httpd.exe; CI uses the one
@@ -558,6 +560,39 @@ function Start-E2EApache([int]$Port) {
     $script:E2EContainer = $name
 }
 
+# An SFTP server in Docker. Nothing is downloaded: the image has to be here.
+#   sftp-openssh  OpenSSH from Ubuntu's packages, as they set it up, and one
+#                 user (E2E-OpenSSH.Dockerfile says how to build it).
+#   sftp-rclone   rclone's own server (docker pull rclone/rclone).
+function Start-E2ESftp([string]$Backend, [int]$Port) {
+    $name = "opencfdrive-e2e-$Backend-$Port"
+    $containerArgs = @("run", "-d", "--rm", "--pull", "never", "--name", $name)
+    if ($Backend -eq "sftp-openssh") {
+        $containerArgs += @("-p", "127.0.0.1:${Port}:22", "opencfdrive-e2e-openssh")
+    } else {
+        $containerArgs += @("-p", "127.0.0.1:${Port}:2022", "rclone/rclone:latest", "serve", "sftp", "/data",
+                            "--addr", ":2022", "--user", "demo", "--pass", "demo", "--log-level", "INFO")
+    }
+    $run = Invoke-Native -FilePath "docker" -PassThruOutput -Arguments $containerArgs
+    if ($run.ExitCode -ne 0) { throw "The SFTP server did not start in Docker: $($run.Output -join ' ')" }
+    $script:E2EContainer = $name
+}
+
+# What the server keeps, from rclone's own report of its features, judged as
+# the client does (RemoteCapabilities): hashes that rclone makes by reading
+# the whole file (SFTP) count as none.
+function Set-E2EServerFeatures {
+    $features = (Invoke-ServerRclone @("backend", "features", (Join-RemoteFolder ""))) -join "`n" | ConvertFrom-Json
+    $hashes = @($features.Hashes | Where-Object { $_ })
+    $slowHash = [bool]$features.Features.SlowHash
+    $script:E2EServerHashes = $hashes.Count -gt 0 -and -not $slowHash
+    $script:E2EServerKeepsEmptyFolders = [bool]$features.Features.CanHaveEmptyDirectories
+    # As RemoteCapabilities.ListsWithoutTimes decides it.
+    $script:E2EServerSlowTimes = [bool]$features.Features.SlowModTime -and $script:E2EServerHashes
+    $kept = if ($hashes.Count -eq 0) { "none" } elseif ($slowHash) { "none without reading files ($($hashes -join ', '))" } else { $hashes -join ', ' }
+    Write-E2ELog "Server: $($features.Name) ($($features.Root)); hashes: $kept; empty folders: $script:E2EServerKeepsEmptyFolders; slow times: $script:E2EServerSlowTimes"
+}
+
 # Pauses and resumes the server process (see Suspend-E2EBackend).
 if (-not ("OpenCfDriveE2E.ProcessControl" -as [type])) {
     Add-Type -Namespace OpenCfDriveE2E -Name ProcessControl -MemberDefinition @'
@@ -574,7 +609,7 @@ public static extern int NtResumeProcess(System.IntPtr processHandle);
 # through its own rclone and an rclone remote, as it would any server.
 function Start-E2EBackend {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "webdav-apache", "remote")][string]$Backend,
+        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend,
         [Parameter(Mandatory = $true)][string]$RclonePath,
         [Parameter(Mandatory = $true)][string]$RcloneConf,
         [Parameter(Mandatory = $true)][string]$RemoteName,
@@ -654,18 +689,42 @@ function Start-E2EBackend {
             $script:E2ERemoteSpec = "e2echunker:"
         }
 
-        $features = (Invoke-ServerRclone @("backend", "features", (Join-RemoteFolder ""))) -join "`n" | ConvertFrom-Json
-        $script:E2EServerHashes = @($features.Hashes).Count -gt 0
-        $script:E2EServerKeepsEmptyFolders = [bool]$features.Features.CanHaveEmptyDirectories
-        # As RemoteCapabilities.ListsWithoutTimes decides it.
-        $script:E2EServerSlowTimes = [bool]$features.Features.SlowModTime -and $script:E2EServerHashes
-        Write-E2ELog "Server: $($features.Name) ($($features.Root)); hashes: $(if ($script:E2EServerHashes) { @($features.Hashes) -join ', ' } else { 'none' }); empty folders: $script:E2EServerKeepsEmptyFolders; slow times: $script:E2EServerSlowTimes"
+        Set-E2EServerFeatures
+        return
+    }
+
+    $port = Get-FreeTcpPort
+    if ($Backend -like "sftp-*") {
+        Write-E2ELog "Starting the $Backend server in Docker"
+        Start-E2ESftp $Backend $port
+        $script:E2EBackendUrl = "sftp://127.0.0.1:$port/"
+        Write-E2ELog "$Backend endpoint: $script:E2EBackendUrl"
+
+        # known_hosts_file=none: the server is this run's own, and rclone would
+        # otherwise say at every call that it did not check the host's key.
+        $configExit = Invoke-Native -FilePath $RclonePath -Arguments @(
+            "config", "create", $RemoteName, "sftp", "host=127.0.0.1", "port=$port", "user=demo", "pass=demo",
+            "known_hosts_file=none", "--config", $RcloneConf)
+        if ($configExit -ne 0) { throw "rclone config create failed for $Backend (exit $configExit)" }
+        $script:E2ERemoteSpec = "${RemoteName}:"
+
+        # Ready once rclone can log in and list, not only connect: OpenSSH
+        # counts connections that never log in against their sender.
+        $ready = Wait-ForCondition {
+            (Invoke-Native -FilePath $RclonePath -Arguments @(
+                "--config", $RcloneConf, "lsf", "${RemoteName}:", "--retries", "1", "--low-level-retries", "1", "--contimeout", "5s")) -eq 0
+        } -TimeoutSeconds 60
+        if (-not $ready) { throw "$Backend did not become ready at $script:E2EBackendUrl" }
+
+        $command = if ($Backend -eq "sftp-openssh") { @("ssh", "-V") } else { @("rclone", "version") }
+        $version = Invoke-Native -FilePath "docker" -Arguments (@("exec", $script:E2EContainer) + $command) -PassThruOutput
+        Write-E2ELog "$($version.Output | Select-Object -First 1)"
+        Set-E2EServerFeatures
         return
     }
 
     $data = Join-Path $script:E2ETempRoot "server-data"
     New-Item -ItemType Directory -Path $data -Force | Out-Null
-    $port = Get-FreeTcpPort
     $serveArgs = switch ($Backend) {
         "webdav" { @("serve", "webdav", "`"$data`"", "--addr", "127.0.0.1:$port", "--user", "demo", "--pass", "demo") }
         "s3"     { @("serve", "s3", "`"$data`"", "--addr", "127.0.0.1:$port", "--auth-key", "e2ekey,e2esecret") }
@@ -773,7 +832,7 @@ function Get-RcloneConfigValue([string]$Config, [string]$Remote, [string]$Key) {
 # rclone keeps running. Only a server this run started can be paused.
 function Suspend-E2EBackend {
     if ($script:E2EContainer) {
-        if ((Invoke-Native -FilePath "docker" -Arguments @("pause", $script:E2EContainer)) -ne 0) { throw "Apache could not be paused." }
+        if ((Invoke-Native -FilePath "docker" -Arguments @("pause", $script:E2EContainer)) -ne 0) { throw "The container of the server could not be paused." }
         return
     }
     if ($null -eq $script:E2EBackendProcess) { throw "A real server cannot be taken offline by the test." }
@@ -782,7 +841,7 @@ function Suspend-E2EBackend {
 
 function Resume-E2EBackend {
     if ($script:E2EContainer) {
-        if ((Invoke-Native -FilePath "docker" -Arguments @("unpause", $script:E2EContainer)) -ne 0) { throw "Apache could not be resumed." }
+        if ((Invoke-Native -FilePath "docker" -Arguments @("unpause", $script:E2EContainer)) -ne 0) { throw "The container of the server could not be resumed." }
         return
     }
     [void][OpenCfDriveE2E.ProcessControl]::NtResumeProcess($script:E2EBackendProcess.Handle)
@@ -966,7 +1025,7 @@ function Stop-E2ECoverage {
 function Invoke-OpenCfDriveE2E {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("cloud", "mock")][string]$Mode,
-        [ValidateSet("webdav", "s3", "webdav-apache", "remote")][string]$Backend = "webdav",
+        [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend = "webdav",
         # -Backend remote: the rclone remote to test against, and its config.
         [string]$Remote = "",
         [string]$RcloneConfig = "",
