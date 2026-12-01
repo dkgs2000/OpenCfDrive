@@ -287,6 +287,159 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private int _sending;
     private int _waiting;
 
+    // What is sent and downloaded, file by file, and the downloads' lines by
+    // their local path.
+    private TransferLog _transfers = new();
+    private readonly ConcurrentDictionary<string, long> _downloads = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The files on their way and lately sent or downloaded. How far uploads
+    /// are is asked of rclone here, so only while someone looks.
+    /// </summary>
+    public async Task<TransferList> GetTransfersAsync(CancellationToken cancellationToken = default)
+    {
+        var now = _transfers.Now();
+        if (_rc is not { } rc || now.Active.All(t => t.Kind != TransferKind.Upload))
+        {
+            return now;
+        }
+
+        try
+        {
+            var progress = await rc.GetUploadProgressAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var transfer in now.Active)
+            {
+                if (progress.TryGetValue(UploadGroup(transfer.Id), out var sent))
+                {
+                    _transfers.Progress(transfer.Id, Math.Min(sent.Bytes, transfer.Size), sent.Speed);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or ObjectDisposedException or OperationCanceledException)
+        {
+            // rclone is restarting, or the service stops: as it was.
+        }
+
+        return _transfers.Now();
+    }
+
+    // What failed to be sent, and when it is tried again.
+    private readonly UploadRetries _retries = new();
+
+    /// <summary>
+    /// What failed before and is due goes with this run as any other change,
+    /// so what the server has meanwhile is looked at first. One that another
+    /// program holds open only once it opens: that asks the disk alone.
+    /// </summary>
+    private void QueueRetries()
+    {
+        if (_server is { IsOnline: false })
+        {
+            return;
+        }
+
+        foreach (var retry in _retries.Due())
+        {
+            if (!File.Exists(retry.LocalPath) && !Directory.Exists(retry.LocalPath))
+            {
+                _retries.Forget(retry.LocalPath);
+                _transfers.NoMoreTries(RelativeOf(retry.LocalPath));
+            }
+            else if (!_changes.HasChangeFor(retry.LocalPath) && (!retry.InUse || !IsOpenElsewhere(retry.LocalPath)))
+            {
+                _changes.Changed(retry.LocalPath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A file or folder is gone from here for good: what of it was not sent is
+    /// not to be sent any more.
+    /// </summary>
+    private void ForgetNotSent(string localPath)
+    {
+        _retries.ForgetUnder(localPath);
+        _transfers.RemoveNotSent(path => LocalChanges.IsAtOrUnder(LocalPathOf(path), localPath));
+    }
+
+    /// <summary>A program holds the file so that it cannot be sent (as <see cref="RcloneRcClient.UploadFileAsync"/> opens it).</summary>
+    private static bool IsOpenElsewhere(string localPath)
+    {
+        try
+        {
+            using var file = File.OpenRead(localPath);
+            return false;
+        }
+        catch (IOException ex)
+        {
+            return IsInUse(ex);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsInUse(Exception ex)
+    {
+        const int SharingViolation = 32;
+        const int LockViolation = 33;
+        return ex is IOException && (ex.HResult & 0xFFFF) is SharingViolation or LockViolation;
+    }
+
+    private static string UploadGroup(long transfer) => $"opencfdrive/{transfer}";
+
+    private void KeepTransfer(Transfer ended)
+    {
+        try
+        {
+            _store.AddTransfer(ended, TransferLog.Capacity);
+        }
+        catch (Exception ex)
+        {
+            // Shown until the service stops, only not kept. Whatever it was:
+            // a file that arrived must not count as failed for its line here.
+            _log?.Invoke($"Could not keep '{ended.Path}' in the list of recent files: {ex.Message}");
+        }
+    }
+
+    private void RemoveTransfer(Transfer gone)
+    {
+        try
+        {
+            _store.RemoveTransfer(gone);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Could not take '{gone.Path}' out of the list of recent files: {ex.Message}");
+        }
+    }
+
+    /// <summary>A download that did not arrive: failed, or (offline, or stopped) still to come, which is no line.</summary>
+    private void EndDownload(long transfer, Exception ex)
+    {
+        if (ex is OperationCanceledException || (_server is not null && ServerConnection.IsUnreachable(ex)))
+        {
+            _transfers.Drop(transfer);
+        }
+        else
+        {
+            _transfers.Failed(transfer, ProblemText.Reason(ex.Message));
+        }
+    }
+
+    private static long SizeOf(string localPath)
+    {
+        try
+        {
+            return new FileInfo(localPath) is { Exists: true } file ? file.Length : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
     private void OnActivityChanged() => ActivityChanged?.Invoke();
 
     private void SetSending(int steps)
@@ -365,6 +518,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
+        _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
 
         var support = CloudFilesCapability.Current;
         IsSimulated = _forceSimulation || !support.IsSupported;
@@ -430,14 +584,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _connection.DirectoryListed += _ => _scheduler.RequestLocalRun();
                 _connection.DownloadStarted += path =>
                 {
+                    _downloads[path] = _transfers.Begin(TransferKind.Download, RelativeOf(path), SizeOf(path));
                     OnActivityChanged();
                     TouchFolderOf(path);
+                };
+                _connection.DownloadProgress += (path, completed, total, received) =>
+                {
+                    if (_downloads.TryGetValue(path, out var transfer))
+                    {
+                        _transfers.Progress(transfer, completed, size: total, received: received);
+                    }
+                };
+                _connection.DownloadFailed += (path, ex) =>
+                {
+                    if (_downloads.TryRemove(path, out var transfer))
+                    {
+                        EndDownload(transfer, ex);
+                    }
                 };
 
                 // A change that waited for a download can go now, whether it
                 // was sent or failed.
-                _connection.DownloadEnded += _ =>
+                _connection.DownloadEnded += path =>
                 {
+                    if (_connection?.IsHydrating(path) != true && _downloads.TryRemove(path, out var transfer))
+                    {
+                        _transfers.Done(transfer);
+                    }
+
                     OnActivityChanged();
                     if (!_changes.IsEmpty)
                     {
@@ -483,6 +657,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
 
                 _log?.Invoke(_capabilities.Describe(_remote));
+
+                if (!await _rc.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
+                }
 
                 // Another kind of hash than last time (the remote was set up
                 // again): the ones kept say nothing about the new kind.
@@ -935,6 +1114,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public Task SyncNowAsync()
     {
         _pollSchedule.MakeAllDue();
+        _retries.MakeAllDue();
         return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
     }
 
@@ -976,6 +1156,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
+        QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var directory in _pendingDiffs.Keys.ToList())
@@ -1097,6 +1278,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     if (!await RenameRemoteAsync(move.RemotePath, move.NewLocalPath, move.Source).ConfigureAwait(false))
                     {
                         Follow(move.NewLocalPath);
+                        if (File.Exists(move.NewLocalPath))
+                        {
+                            ForgetNotSent(move.OldLocalPath); // sent under its new name
+                        }
                     }
                     else if (!IsSimulated && File.Exists(move.NewLocalPath) && !_placeholders.QueryState(move.NewLocalPath).IsPlaceholder)
                     {
@@ -1104,6 +1289,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         // made a placeholder: the upload step makes it one
                         // (and sends it only if it changed since).
                         Follow(move.NewLocalPath);
+                        ForgetNotSent(move.OldLocalPath);
                     }
                 }).ConfigureAwait(false);
             }
@@ -1112,6 +1298,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var remotePath = delete.IsDirectory ? delete.RemotePath.TrimEnd('/') + "/" : delete.RemotePath;
+                ForgetNotSent(delete.LocalPath);
                 await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", () => HandleRemoteDeleteAsync(remotePath)).ConfigureAwait(false);
             }
 
@@ -1124,7 +1311,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         Follow(inside);
                     }
-                }).ConfigureAwait(false);
+                }, folder.LocalPath).ConfigureAwait(false);
             }
 
             using var slots = new SemaphoreSlim(ParallelUploads);
@@ -1137,7 +1324,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         try
                         {
-                            await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
+                            await SendFileAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException && !File.Exists(upload.LocalPath))
                         {
@@ -1145,7 +1332,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             // change was recorded, and the next run sends it.
                             _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed or deleted here while it was sent; the next run sends that change.");
                         }
-                    }).ConfigureAwait(false);
+                    }, upload.LocalPath).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1164,22 +1351,90 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    /// <summary>How often a file that was lost on its way is sent again at once.</summary>
+    private const int Resends = 2;
+
+    /// <summary>
+    /// Sends a file, again at once if it was lost on its way (the connection
+    /// broke, and the server said nothing). Each time as from the start, so
+    /// what the server has meanwhile is looked at first, which rclone's own
+    /// tries do not do. What fails after that waits (<see cref="UploadRetries"/>).
+    /// </summary>
+    private async Task SendFileAsync(string localPath, CancellationToken cancellationToken)
+    {
+        for (var resends = 0; ; resends++)
+        {
+            try
+            {
+                await UploadAsync(localPath, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (UploadFailedException ex) when (!ex.Answered && resends < Resends)
+            {
+                _log?.Invoke($"'{RelativeOf(localPath)}' was lost on its way and is sent again: {ex.Message}");
+            }
+        }
+    }
+
     /// <summary>
     /// One step of the plan; its changes are done with once it has run, or
     /// failed for any reason but an unreachable server. A failure is shown on
     /// the file (except while offline, when it is still waiting to upload).
     /// </summary>
-    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, Func<Task> step)
+    /// <param name="sent">The file or folder the step sends: tried again later if it fails.</param>
+    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, Func<Task> step, string? sent = null)
     {
         try
         {
             await step().ConfigureAwait(false);
+            if (sent is not null)
+            {
+                _retries.Forget(sent);
+                _transfers.RemoveNotSent(path => LocalChanges.Same(LocalPathOf(path), sent));
+            }
+
             ClearStates(from);
+        }
+        catch (IOException ex) when (sent is not null && IsInUse(ex))
+        {
+            var isNew = _retries.InUse(sent);
+            if (File.Exists(sent))
+            {
+                _itemStates.OpenElsewhere(sent);
+                _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Waiting, null, null);
+            }
+
+            if (isNew)
+            {
+                _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
         {
-            ReportProblem($"{failure}: {ex.Message}");
-            foreach (var localPath in ChangedPaths(from))
+            // Told once; a later try that fails the same way is only logged.
+            var told = false;
+            if (sent is not null)
+            {
+                var (retry, isNew) = _retries.Failed(sent, ex.Message);
+                told = !isNew;
+                if (File.Exists(sent))
+                {
+                    _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Failed, retry.Reason, retry.At);
+                }
+
+                _log?.Invoke($"'{RelativeOf(sent)}' is tried again in {retry.Wait}.");
+            }
+
+            if (told)
+            {
+                _log?.Invoke($"{failure}, again: {ex.Message}");
+            }
+            else
+            {
+                ReportProblem($"{failure}: {ex.Message}");
+            }
+
+            foreach (var localPath in ChangedPaths(from).Append(sent ?? "").Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 if (File.Exists(localPath) || Directory.Exists(localPath))
                 {
@@ -1960,30 +2215,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
+    /// <summary>Whether a local file surely holds the server's content (<see cref="HasServerContentAsync"/>).</summary>
+    private async Task<bool> IsServerContentAsync(string localPath, string? serverHash) =>
+        await HasServerContentAsync(localPath, serverHash).ConfigureAwait(false) == true;
+
     /// <summary>
     /// Whether a local file holds the server's content: its hash, of the
-    /// type the remote keeps, made by rclone, equals the server's. False when
+    /// type the remote keeps, made by rclone, equals the server's. Null when
     /// the remote keeps no hash or this version has none, and for a file not
     /// all here, which reading would download.
     /// </summary>
-    private async Task<bool> IsServerContentAsync(string localPath, string? serverHash)
+    private async Task<bool?> HasServerContentAsync(string localPath, string? serverHash)
     {
         if (_capabilities.HashType is not { } hashType || serverHash is null ||
             (!IsSimulated && (File.GetAttributes(localPath) & RecallOnDataAccessAttribute) != 0))
         {
-            return false;
+            return null;
         }
 
         try
         {
             _rc ??= new RcloneRcClient(_rclone);
             var local = await _rc.HashLocalFileAsync(localPath, hashType).ConfigureAwait(false);
-            return local is not null && FileVersions.SameHash($"{hashType}:{local}", serverHash) == true;
+            return local is null ? null : FileVersions.SameHash($"{hashType}:{local}", serverHash);
         }
-        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException or TaskCanceledException)
         {
             _log?.Invoke($"Could not hash '{RelativeOf(localPath)}' to compare it with the server's: {ex.Message}");
-            return false;
+            return null;
         }
     }
 
@@ -2080,7 +2339,123 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    private async Task<(long? Size, DateTimeOffset? ModifiedUtc, string? Hash)> GetServerMetadataAsync(
+    /// <summary>
+    /// What is wrong with what the server has after an upload, or null: the
+    /// size or, where the server keeps one, the hash is not the file's. A file
+    /// written here since it was sent cannot be compared; that is a change of
+    /// its own, sent next.
+    /// </summary>
+    private async Task<string?> FindWhatArrivedWrongAsync(string localPath, (long Length, DateTime WriteUtc) sent, CloudItem? arrived)
+    {
+        if (arrived is null)
+        {
+            return "The server took the file, but does not have it.";
+        }
+
+        // (A size below zero: the server has none to say, as for a Google document.)
+        var wrong = arrived.Size >= 0 && arrived.Size != sent.Length
+            ? $"What the server has is not what was sent: {arrived.Size} bytes instead of {sent.Length}."
+            : await HasServerContentAsync(localPath, arrived.Hash).ConfigureAwait(false) == false
+                ? "What the server has is not what was sent: as many bytes, but others."
+                : null;
+        return CloudPlaceholderService.LocalVersion(localPath) == sent ? wrong : null;
+    }
+
+    /// <summary>
+    /// Whether what the server has after an upload that arrived wrong is
+    /// surely from that upload, and no version that another PC put there
+    /// since: it has the file's own time, where the server keeps times, or
+    /// else is the beginning of the file. And nobody else writes a file under
+    /// a conflict copy's name.
+    /// </summary>
+    private async Task<bool> IsOwnUploadAsync(
+        string localPath, string relative, (long Length, DateTime WriteUtc) sent, CloudItem arrived, CancellationToken cancellationToken)
+    {
+        if (ConflictCopies.IsConflictCopy(Path.GetFileName(localPath)))
+        {
+            return true;
+        }
+
+        if (_capabilities.KeepsFileTimes)
+        {
+            return arrived.ModifiedTime is { } time && (time.UtcDateTime - sent.WriteUtc).Duration() < _capabilities.TimeTolerance;
+        }
+
+        return arrived.Size >= 0 && arrived.Size < sent.Length &&
+               await IsBeginningOfAsync(localPath, relative, arrived.Size, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether the server's file of that size is the beginning of the local
+    /// one: its first and last megabyte are compared, so that a large one is
+    /// not downloaded for it.
+    /// </summary>
+    private async Task<bool> IsBeginningOfAsync(string localPath, string relative, long size, CancellationToken cancellationToken)
+    {
+        const int Part = 1024 * 1024;
+        if (_serve is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var local = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            foreach (var offset in new[] { 0, Math.Max(0, size - Part) }.Distinct())
+            {
+                var here = new byte[(int)Math.Min(Part, size - offset)];
+                var there = new byte[here.Length];
+                if (here.Length == 0)
+                {
+                    continue;
+                }
+
+                await using var server = await _serve.OpenRangeAsync(relative, offset, there.Length, cancellationToken).ConfigureAwait(false);
+                local.Position = offset;
+                if (await server.ReadAtLeastAsync(there, there.Length, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false) < there.Length ||
+                    await local.ReadAtLeastAsync(here, here.Length, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false) < here.Length ||
+                    !here.AsSpan().SequenceEqual(there))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException)
+        {
+            _log?.Invoke($"Could not compare '{relative}' with the server's: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// An upload that arrived wrong: the version of the server's that this
+    /// client knows is the one it left there, so the file is sent over it
+    /// again, and the version is not taken for someone else's change. The
+    /// file stays as it was last in sync, so it still has a change to send.
+    /// </summary>
+    private void RememberOwnUpload(string localPath, string relative, FileRecord? record, PlaceholderState state, CloudItem arrived)
+    {
+        var synced = record?.SyncedLocalState ?? (Size: -1, WriteUtc: DateTime.UnixEpoch); // never in sync: no file is like it
+        _store.UpsertFile(
+            remotePath: relative,
+            localPath: localPath,
+            fileIdentity: relative,
+            fileId: state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
+            isPlaceholder: state.IsPlaceholder,
+            isDirectory: false,
+            size: arrived.Size,
+            modifiedUtc: arrived.ModifiedTime,
+            inSync: false,
+            localSize: synced.Size,
+            localWriteUtc: synced.WriteUtc,
+            hash: arrived.Hash);
+        _localChangeAt[relative] = DateTimeOffset.UtcNow;
+    }
+
+    /// <summary>What the server has at a path after an upload; not looked when it could not be asked.</summary>
+    private async Task<(bool Looked, CloudItem? Item)> GetServerMetadataAsync(
         string relative,
         CancellationToken cancellationToken)
     {
@@ -2089,12 +2464,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // One lookup of the file, not a listing of its whole folder.
             _rc ??= new RcloneRcClient(_rclone);
             var item = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
-            return item is { IsDirectory: false } ? (item.Size, item.ModifiedTime, item.Hash) : (null, null, null);
+            return (true, item is { IsDirectory: false } ? item : null);
         }
         catch (Exception ex)
         {
             ReportProblem($"Could not read server metadata for '{relative}': {ex.Message}");
-            return (null, null, null);
+            return (false, null);
         }
     }
 
@@ -3004,6 +3379,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        // What was not sent before, and need not be now.
+        _transfers.RemoveNotSent(path => LocalPathOf(path) is var local && !(File.Exists(local) && HasUnsyncedLocalChanges(local)));
+
         if (files + folders > 0)
         {
             _log?.Invoke($"Changes made while OpenCfDrive was not running: {files} file(s) and {folders} folder(s) are sent to the server.");
@@ -3150,16 +3528,41 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
 
-        await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken).ConfigureAwait(false);
+        // What the server has then is its metadata for the store, which is
+        // what later listings are compared against, and it must be what was
+        // sent. If it is not, nothing is taken from the server: the file only
+        // counts as not sent, and goes again later.
+        CloudItem? arrived;
+        var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+        try
+        {
+            await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
+            (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
+            if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
+            {
+                if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))
+                {
+                    RememberOwnUpload(localPath, relative, record, state, arrived);
+                }
 
-        // The store holds the server's metadata, which is what later listings
-        // are compared against. Most remotes stamp their own modification
-        // time on upload, so the local one would read as a server-side change.
-        // The file's own size and time as sent are kept beside it: what an
-        // edit is told by from now on. Taken before the upload, so a write
-        // during it still counts as an edit.
-        var (serverSize, serverTime, serverHash) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
+                throw new InvalidOperationException(wrong);
+            }
+        }
+        catch
+        {
+            // What becomes of it, the step says (StepAsync): failed, waiting
+            // for a program, or no line at all.
+            _transfers.Drop(transfer);
+            throw;
+        }
 
+        _transfers.Done(transfer);
+
+        // Most remotes stamp their own modification time on upload, so the
+        // local one would read as a server-side change. The file's own size
+        // and time as sent are kept beside the server's: what an edit is told
+        // by from now on. Taken before the upload, so a write during it still
+        // counts as an edit.
         _store.UpsertFile(
             remotePath: relative,
             localPath: localPath,
@@ -3167,12 +3570,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             fileId: state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
             isPlaceholder: true,
             isDirectory: false,
-            size: serverSize ?? sent.Length,
-            modifiedUtc: serverTime ?? new DateTimeOffset(sent.WriteUtc, TimeSpan.Zero),
+            size: arrived?.Size ?? sent.Length,
+            modifiedUtc: arrived?.ModifiedTime ?? new DateTimeOffset(sent.WriteUtc, TimeSpan.Zero),
             inSync: true,
             localSize: sent.Length,
             localWriteUtc: sent.WriteUtc,
-            hash: serverHash);
+            hash: arrived?.Hash);
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
         RememberSyncedState(localPath);
         ClearState(localPath);

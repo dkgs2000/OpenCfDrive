@@ -414,7 +414,7 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
         $call = $Matches[1]
         $parameters = $Matches[2]   # read first: switch -Regex replaces $Matches
         switch -Regex ($call) {
-            '^operations/uploadfile$' { $activity.Uploads++ }
+            '^operations/(copyfile|uploadfile)$' { $activity.Uploads++ }
             '^(operations/movefile|operations/moveto|sync/move)$' { $activity.ServerRenames++ }
             '^(operations/deletefile|operations/rmdirs?|operations/purge|operations/delete)$' { $activity.ServerDeletes++ }
             '^operations/mkdir$' { $activity.ServerFolders++ }
@@ -455,6 +455,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
     foreach ($key in @($Activity.Counts.Keys)) {
         if ($key -in @("Listings", "Lookups") -and -not $Budget.ContainsKey($key)) { continue }
         $allowed = if ($Budget.ContainsKey($key)) { $Budget[$key] } else { 0 }
+        # Each upload's hash is compared with the server's.
+        if ($key -eq "LocalHashes" -and (Test-ServerHasHashes)) { $allowed += $Activity.Counts.Uploads }
         if ($Activity.Counts[$key] -gt $allowed) { $over += "$key $($Activity.Counts[$key]) > $allowed" }
     }
     if ($over.Count -gt 0) {
@@ -1365,6 +1367,18 @@ function Get-E2EScenarios {
                 param($pulse)
                 $pulse.State -eq "Syncing" -and $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Waiting -eq 0 -and $pulse.Activity.Downloading -eq 0
             } "The service still reports activity after c33.txt reached the server." | Out-Null
+        }
+        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 4; ServerFolders = 1 } -CloudOnly {
+            New-Item -ItemType Directory -Path (Get-LocalPath "c34-folder") | Out-Null
+            Write-Local "c34-folder\first.txt" "first"
+            Assert-RemoteText "c34-folder/first.txt" "first"
+            Write-Local "c34.txt" "second"
+            Assert-RemoteText "c34.txt" "second"
+            Wait-ServicePulse { param($pulse) $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Downloading -eq 0 } "The service still reports activity." | Out-Null
+            $list = Get-ServiceAnswer "transfers"
+            $lately = @($list.Recent | Select-Object -First 2 | ForEach-Object { "$($_.Kind) $($_.Path) $($_.State) $($_.Size)" }) -join "; "
+            if ($lately -ne "Upload c34.txt Done 6; Upload c34-folder/first.txt Done 5") { throw "The service lists: $lately" }
+            if (@($list.Active).Count -ne 0) { throw "The service lists $(@($list.Active).Count) file(s) on their way." }
         }
     )
 }

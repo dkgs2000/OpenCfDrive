@@ -394,7 +394,7 @@ internal sealed partial class MainForm : Form
 
     private Label Heading(string text) => Theme.Heading(text, _headingFont);
 
-    private static Color ColorOf(Health health) => health switch
+    internal static Color ColorOf(Health health) => health switch
     {
         Health.Good => Theme.Good,
         Health.Busy => Theme.Busy,
@@ -435,7 +435,7 @@ internal sealed partial class MainForm : Form
             : text;
     }
 
-    private static string FormatBytes(long bytes)
+    internal static string FormatBytes(long bytes)
     {
         string[] units = ["bytes", "KB", "MB", "GB", "TB"];
         double value = bytes;

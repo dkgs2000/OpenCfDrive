@@ -550,6 +550,64 @@ move exist on only some remotes, so they aren't used either.
   folder move, `sync/move`; a remote's free space, `operations/about`), it is
   named with a trailing slash (`RcloneRcClient.AsFolderRoot`), which tells
   rclone it is a folder. A local path is left as it is.
+- **A file is uploaded with rclone's copy of one file** (`operations/copyfile`),
+  which reads the file itself. Sent as a stream (`operations/uploadfile`,
+  rclone's `rcat`) rclone does not know its size: on a server that cannot take
+  a stream (plain WebDAV, Nextcloud) it first makes a temporary copy of the
+  whole file, and the file gets the time of its upload. `copyfile` does none of
+  that, and rclone's own progress (`core/stats`) says what was really sent.
+  - The file is sent whatever its size and time, without asking for the
+    server's again (the engine has just compared them), and straight to its
+    name. Until it is sent it is held open for reading, so a file that a
+    program is writing is refused and none can change it meanwhile.
+  - The folder is given as a local remote with names as they are on disk
+    (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
+    or `：` for the `?` and `:` that Windows does not allow, and does not find
+    the file.
+  - What arrived is compared with what was sent: the size, and the hash where
+    the server keeps one. The engine does that, not rclone (`IgnoreSize`,
+    `IgnoreChecksum`), whose own check deletes the file from the server if it
+    differs, even if another PC has put its version there since the upload. If
+    it differs the upload has failed and is sent again later (below); nothing
+    is deleted. What is there is written over only where it surely is from
+    that upload: it has the file's own time where the server keeps times, or
+    else is the beginning of the file (its first and last megabyte are
+    compared), or the file is a conflict copy. Then the server's version goes
+    into the store as the one known, so the retry is no conflict, not after a
+    restart either. Anything else may be another PC's, and is a conflict as
+    any other: it keeps the name, and this PC's is kept and sent as a conflict
+    copy. So on a server that changes the files it takes and keeps no times,
+    each edit becomes a conflict copy. A size or hash the server does not say
+    is not compared, nor anything if it cannot be asked just then.
+  - An upload has no time limit. The rclone that the service starts has none
+    for its answers either (`--rc-server-write-timeout 0s`; its default is an
+    hour, and one you run yourself keeps that). But rclone must be there:
+    during an upload it is asked once a minute (`rc/noop`), and after five
+    answers missed in a row the upload is given up and the drive is offline.
+    The connection is kept alive, so one whose other end is gone fails.
+  - rclone tries once (`LowLevelRetries` 1). What was lost on its way (an error
+    that quotes no answer of the server's) is sent again at once, twice at
+    most, by the engine: from the start, so the check of the server's version
+    comes first each time. rclone's own tries would go over whatever another
+    PC has put there meanwhile.
+  - What fails for any reason but an unreachable server is sent again
+    (`UploadRetries`), as Nextcloud does it: after 25 s, then five times as
+    long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
+    change of the file, or "sync now", sends it at once. It goes with a run as
+    any other change, so the check of the server's version comes first. The
+    user is told once for each reason. What is deleted here, or needs no
+    upload after all, is no longer listed. A file in a folder renamed
+    meanwhile is not tried again before the next start, and stays listed as
+    failed. A file another program holds open is
+    asked of the disk at each run, and sent once it opens. In memory only:
+    the service looks for everything not sent when it starts.
+  - rclone's WebDAV deletes the file on the server after an upload that failed,
+    the version that was there before it included.
+  - An rclone that does not read this PC's files (it runs on another PC or in a
+    container) is sent the bytes with `operations/uploadfile`. It is asked,
+    until it says, for a file just made in the temp folder: the address does
+    not tell, since a remote control elsewhere can be reached over `127.0.0.1`
+    too.
 - On a plain WebDAV server each file is uploaded in one request (rclone
   uploads in chunks only to Nextcloud and ownCloud), so a proxy's request
   limit caps the file size: Cloudflare's free plan refuses more than 100 MB
@@ -563,6 +621,24 @@ move exist on only some remotes, so they aren't used either.
   when the drive goes offline or its state turns into a problem.
 
 ## The notification area icon
+
+A click on it opens a window of the drive's files (`TrayFlyout`), as
+OneDrive's and Nextcloud's do; a right click its menu (`TrayMenu`).
+
+The engine keeps each upload and download as it goes (`TransferLog`): those on
+their way and the last 50 that ended, which it also keeps in the state database
+(`Transfers`) for the next run. A file that only waits (offline, or the service
+stopped) is not a line; its upload is one when it is sent. A line that cannot
+be kept never fails the upload it is about.
+
+- How far a download is, the engine knows itself (what it reports to Windows).
+- How far an upload is, rclone says (`core/stats`): each `operations/copyfile`
+  has a group of its own, which names it there. An upload sent as a stream has
+  no number: rclone counts what it was given, not what it sent.
+
+The app asks for the list with the pipe's `transfers` request, and only then
+does the service ask rclone; once a second while the window is open, which asks
+the server nothing. rclone has no request that waits for progress.
 
 The icon shows the drive's state the way OneDrive's and Nextcloud's do: the
 plain icon when everything is synced, otherwise a badge in its corner

@@ -17,6 +17,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private static readonly TimeSpan VisibleRefresh = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan HiddenRefresh = TimeSpan.FromSeconds(15);
 
+    /// <summary>How often the files are asked for while their window is open: of the service, and by it of rclone; never of the server.</summary>
+    private static readonly TimeSpan TransfersRefresh = TimeSpan.FromSeconds(1);
+
     /// <summary>
     /// How long an offline drive is given to say that the server answers
     /// again, after a "Sync now" had it try: a little more than the service
@@ -27,16 +30,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private readonly SingleInstance _instance;
     private readonly SynchronizationContext _ui;
     private readonly NotifyIcon _tray;
-    private readonly ContextMenuStrip _menu;
-    private readonly ToolStripMenuItem _headline;
-    private readonly ToolStripMenuItem _openFolder;
-    private readonly ToolStripMenuItem _syncNow;
-    private readonly ToolStripMenuItem _start;
-    private readonly ToolStripMenuItem _stop;
-    private readonly ToolStripMenuItem _restart;
-    private readonly ToolStripMenuItem _installUpdate;
-    private readonly ToolStripMenuItem _exit;
+    private readonly TrayMenu _menu = new();
     private readonly System.Windows.Forms.Timer _timer = new();
+    private readonly System.Windows.Forms.Timer _transfersTimer = new() { Interval = (int)TransfersRefresh.TotalMilliseconds };
     private readonly ProblemNotifier _problems = new();
     private readonly WindowsNotifications _notifications = WindowsNotifications.Create();
     private readonly TrayIcons _icons = new(SystemInformation.SmallIconSize);
@@ -45,6 +41,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private string? _stateTold;
     private DriveIndicator? _indicatorShown;
     private MainForm? _window;
+    private TrayFlyout? _flyout;
+    private bool _readingTransfers;
     private Action? _balloonClicked;
     private bool _watching;
     private bool _busy;
@@ -56,28 +54,15 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     {
         _instance = instance;
 
-        _headline = new ToolStripMenuItem("OpenCfDrive") { Enabled = false };
-        _openFolder = new ToolStripMenuItem("Open the OpenCfDrive folder", null, (_, _) => OpenFolder());
-        var openWindow = new ToolStripMenuItem("Status and settings", null, (_, _) => ShowWindow())
-        {
-            Font = new Font(SystemFonts.MenuFont ?? Control.DefaultFont, FontStyle.Bold),
-        };
-        _syncNow = new ToolStripMenuItem(SyncNowText, null, async (_, _) => await SyncNowAsync());
-        _start = new ToolStripMenuItem("Start syncing", null, async (_, _) => await StartAsync());
-        _stop = new ToolStripMenuItem("Stop syncing", null, async (_, _) => await StopAsync());
-        _restart = new ToolStripMenuItem("Restart syncing", null, async (_, _) => await RestartAsync());
-        var openLog = new ToolStripMenuItem("View the log", null, (_, _) => OpenLog());
-        _installUpdate = new ToolStripMenuItem("Restart and update", null, async (_, _) => await InstallUpdateAsync()) { Visible = false };
-        _exit = new ToolStripMenuItem("Exit", null, (_, _) => Exit());
-
-        _menu = new ContextMenuStrip();
-        _menu.Items.AddRange(
-        [
-            _headline, new ToolStripSeparator(),
-            _openFolder, openWindow, new ToolStripSeparator(),
-            _syncNow, _start, _stop, _restart, new ToolStripSeparator(),
-            openLog, _installUpdate, _exit,
-        ]);
+        _menu.OpenFolder.Click += (_, _) => OpenFolder();
+        _menu.OpenWindow.Click += (_, _) => ShowWindow();
+        _menu.SyncNow.Click += async (_, _) => await SyncNowAsync();
+        _menu.Start.Click += async (_, _) => await StartAsync();
+        _menu.Stop.Click += async (_, _) => await StopAsync();
+        _menu.Restart.Click += async (_, _) => await RestartAsync();
+        _menu.OpenLog.Click += (_, _) => OpenLog();
+        _menu.InstallUpdate.Click += async (_, _) => await InstallUpdateAsync();
+        _menu.Exit.Click += (_, _) => Exit();
         _menu.Opening += (_, _) => UpdateMenu();
 
         // Creating the menu installed the UI thread's synchronization context.
@@ -94,7 +79,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         {
             if (e.Button == MouseButtons.Left)
             {
-                ShowWindow();
+                ToggleFlyout();
             }
         };
         _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? (() => ShowWindow(settings: !(Monitor.Latest?.Settings.HasRemote ?? false))))();
@@ -120,6 +105,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _timer.Interval = (int)HiddenRefresh.TotalMilliseconds;
         _timer.Tick += async (_, _) => await RefreshAsync();
         _timer.Start();
+        _transfersTimer.Tick += async (_, _) => await RefreshTransfersAsync();
 
         _ui.Post(async _ => await StartupAsync(showWindow), null);
     }
@@ -243,6 +229,11 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             text += "\n" + doing;
         }
 
+        if (_flyout is { IsDisposed: false, Visible: true } flyout)
+        {
+            flyout.ShowSnapshot(snapshot);
+        }
+
         // Windows takes 127 characters.
         _tray.Text = text.Length <= 127 ? text : text[..126] + "…";
     }
@@ -337,25 +328,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
     }
 
-    private void UpdateMenu()
-    {
-        var latest = Monitor.Latest;
-        var (_, headline, _) = latest?.Summary ?? (Health.Idle, "Checking...", "");
-        _headline.Text = latest?.Settings.HasRemote == true ? $"{headline}: {latest.Settings.Remote.Value}" : headline;
-        _openFolder.Enabled = latest is not null && Directory.Exists(latest.Settings.SyncRoot.Value);
-
-        var running = latest?.Running ?? false;
-        _syncNow.Text = _checking ? CheckingText : SyncNowText;
-        _syncNow.Enabled = !_busy && !_checking && latest is { CanSyncNow: true };
-        _start.Enabled = !_busy && latest is { Running: false, SettingsProblem: null } && latest.Settings.HasRemote;
-        _stop.Enabled = !_busy && running;
-        _restart.Enabled = !_busy && running;
-        var update = Updates.Status;
-        _installUpdate.Visible = update.Stage == UpdateStage.Ready;
-        _installUpdate.Text = update.Available is { } version ? $"Restart and update to {GitHubReleases.Format(version)}" : "Restart and update";
-        _installUpdate.Enabled = !_busy;
-        _exit.Text = running ? "Exit (syncing continues)" : "Exit";
-    }
+    private void UpdateMenu() => _menu.Show(Monitor.Latest, Updates.Status, _busy, _checking);
 
     private void OnUpdateChanged(UpdateStatus status)
     {
@@ -438,6 +411,99 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
 
         Exit();
+    }
+
+    /// <summary>
+    /// The click on the icon: the window of the drive's files, or away with
+    /// it. Without a remote there is nothing to show yet: the app's window,
+    /// to choose one.
+    /// </summary>
+    private void ToggleFlyout()
+    {
+        if (Monitor.Latest is { Settings.HasRemote: false })
+        {
+            ShowWindow(settings: true);
+            return;
+        }
+
+        // The press that comes before the click already took it away.
+        if (_flyout is { IsDisposed: false } before &&
+            (before.Visible || Environment.TickCount64 - before.HiddenAt < SystemInformation.DoubleClickTime))
+        {
+            before.Hide();
+            CloseFlyout();
+            return;
+        }
+
+        CloseFlyout();
+        var flyout = _flyout = new TrayFlyout(this);
+        flyout.VisibleChanged += (_, _) => _transfersTimer.Enabled = flyout.Visible;
+        if (Monitor.Latest is { } latest)
+        {
+            flyout.ShowSnapshot(latest);
+        }
+
+        flyout.PlaceNear(Cursor.Position);
+        flyout.Show();
+        flyout.Activate();
+        _ = RefreshTransfersAsync();
+    }
+
+    private void CloseFlyout()
+    {
+        _transfersTimer.Stop();
+        _flyout?.Dispose();
+        _flyout = null;
+    }
+
+    private async Task RefreshTransfersAsync()
+    {
+        if (_readingTransfers || _flyout is not { IsDisposed: false, Visible: true } flyout || Monitor.Latest is not { } latest)
+        {
+            return;
+        }
+
+        _readingTransfers = true;
+        try
+        {
+            var transfers = latest.Running
+                ? await ServiceControl.GetTransfersAsync(latest.Settings.SyncRoot.Value, TimeSpan.FromSeconds(5), _closing.Token)
+                : null;
+            if (flyout is { IsDisposed: false, Visible: true })
+            {
+                flyout.ShowTransfers(transfers);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The app is closing.
+        }
+        finally
+        {
+            _readingTransfers = false;
+        }
+    }
+
+    public void ShowItem(string path)
+    {
+        if (Monitor.Latest?.Settings.SyncRoot.Value is not { } root)
+        {
+            return;
+        }
+
+        var local = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(local) || Directory.Exists(local))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{local}\"") { UseShellExecute = false })?.Dispose();
+        }
+        else if (Path.GetDirectoryName(local) is { } folder && Directory.Exists(folder))
+        {
+            Open(folder); // renamed or deleted since
+        }
+        else
+        {
+            OpenFolder();
+        }
     }
 
     public void ShowWindow(bool settings = false)
@@ -834,6 +900,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _tray.Visible = false;
         _tray.Dispose();
         _icons.Dispose();
+        CloseFlyout();
+        _transfersTimer.Dispose();
         _menu.Dispose();
         ExitThread();
     }

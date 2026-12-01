@@ -97,7 +97,8 @@ public sealed class SyncWorker(
             message => logger.LogInformation("{Message}", message),
             syncNow: () => _engine?.SyncNowAsync() ?? Task.CompletedTask,
             pulse: BuildPulse,
-            scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask);
+            scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
+            transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty));
         _control.Start();
 
         var endpoint = await ConnectRcloneAsync(settings, stoppingToken).ConfigureAwait(false);

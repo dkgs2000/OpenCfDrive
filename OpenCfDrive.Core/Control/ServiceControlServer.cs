@@ -22,6 +22,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
     private readonly Func<Task>? _syncNow;
     private readonly Func<Task>? _scheduledSync;
     private readonly Func<ServicePulse>? _pulse;
+    private readonly Func<CancellationToken, Task<TransferList>>? _transfers;
     private readonly List<SemaphoreSlim> _watchers = [];
     private readonly CancellationTokenSource _stopping = new();
     private Task? _loop;
@@ -29,6 +30,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
     /// <param name="syncNow">A sync run with the server; the request is answered when it has finished.</param>
     /// <param name="pulse">What a watching app is sent, at once and after each <see cref="NotifyChanged"/>.</param>
     /// <param name="scheduledSync">A sync run as the interval starts one; answered when it has finished.</param>
+    /// <param name="transfers">The files on their way and lately sent or downloaded.</param>
     public ServiceControlServer(
         string pipeName,
         Func<ServiceStatus> getStatus,
@@ -36,7 +38,8 @@ public sealed class ServiceControlServer : IAsyncDisposable
         Action<string>? log = null,
         Func<Task>? syncNow = null,
         Func<ServicePulse>? pulse = null,
-        Func<Task>? scheduledSync = null)
+        Func<Task>? scheduledSync = null,
+        Func<CancellationToken, Task<TransferList>>? transfers = null)
     {
         _pipeName = pipeName;
         _getStatus = getStatus;
@@ -45,6 +48,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
         _syncNow = syncNow;
         _scheduledSync = scheduledSync;
         _pulse = pulse;
+        _transfers = transfers;
     }
 
     public void Start() => _loop ??= Task.Run(AcceptLoopAsync);
@@ -128,6 +132,10 @@ public sealed class ServiceControlServer : IAsyncDisposable
             else if (string.Equals(request, ServiceControl.StatusRequest, StringComparison.OrdinalIgnoreCase))
             {
                 answer = JsonSerializer.Serialize(_getStatus(), ServiceControl.Json);
+            }
+            else if (string.Equals(request, ServiceControl.TransfersRequest, StringComparison.OrdinalIgnoreCase) && _transfers is not null)
+            {
+                answer = JsonSerializer.Serialize(await _transfers(timeout.Token).ConfigureAwait(false), ServiceControl.Json);
             }
             else if (SyncFor(request) is { } sync)
             {

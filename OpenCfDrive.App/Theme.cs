@@ -67,6 +67,14 @@ internal static class Theme
     public const string InfoGlyph = "";
     public const string RepairGlyph = "";
 
+    public const string FolderGlyph = "\uE838";
+    public const string PlayGlyph = "\uE768";
+    public const string StopGlyph = "\uE71A";
+    public const string RestartGlyph = "\uE72C";
+    public const string DocumentGlyph = "\uE8A5";
+    public const string DownloadGlyph = "\uE896";
+    public const string CloseGlyph = "\uE711";
+
     public static Label Heading(string text, Font font) => new()
     {
         Text = text,

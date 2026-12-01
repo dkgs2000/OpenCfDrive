@@ -117,8 +117,17 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 | Grey, with a pause sign | The sync service isn't running. |
 | Grey | Not set up yet: choose your remote in Settings. |
 
-- **Click the icon** to open the app.
-- **The icon's menu** opens the drive folder, checks the server at once
+- **Click the icon** to see the drive's files: those being uploaded or
+  downloaded now, with how far they are, and the last 50, newest first, with
+  the reason for one that failed and when it's tried again: after about 25
+  seconds, then 2 minutes, 10 minutes, 1 hour, 5 hours and a day. One the
+  server finds too large is tried again after a day. Changing the file, or
+  **Sync now**, tries it right away. Click a file to show it in Explorer. The
+  buttons below open the drive folder, check the server (**Sync now**) and open
+  the app (**Status**); the gear opens its settings. Click anywhere else, or
+  press Esc, to close it.
+- **The icon's menu** (right-click) says how the drive is doing, opens the
+  drive folder, checks the server at once
   (**Sync now**, described under Status below), starts, stops or restarts
   syncing, and shows the log.
 - **Closing the window** only hides it. **Exit** in the icon's menu closes the
@@ -129,7 +138,8 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   couldn't be synced (with the server's answer, for example "413 Payload Too
   Large" from a server that refuses big uploads), a download that failed, and
   the drive going offline or stopping. Several at once come as one. A file
-  that keeps failing isn't announced again for 30 minutes. Click the
+  that keeps failing is tried again by itself, less and less often, and
+  announced again only when it fails for another reason. Click the
   notification to open the app, whose Recent activity has the details.
 
 The window has four pages, listed on its left. The drive's state icon and
@@ -383,6 +393,8 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   - **Conflict copy** - the file is a conflict copy kept beside a server
     version that changed at the same time. It stays marked, also after it is
     uploaded, until you rename or delete it.
+  - **Open in another program** - the file can't be read while that program has
+    it open; it's uploaded once it's closed
   - **Couldn't sync** - the last sync attempt for the file failed; the reason
     is shown, and the state clears on the next success for that file.
 - **No cloud badge on file icons.** OpenCfDrive shows the online/offline state

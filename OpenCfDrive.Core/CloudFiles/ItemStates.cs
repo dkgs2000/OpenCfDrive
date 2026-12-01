@@ -13,6 +13,10 @@ internal sealed record ItemState(string Value, string IconResource, bool Failure
     public static ItemState WaitingToUpload { get; } =
         new("Waiting to upload", StockIcon("shell32.dll", 238));
 
+    /// <summary>It waits too, but for a program to let go of it.</summary>
+    public static ItemState OpenElsewhere { get; } =
+        new("Open in another program", StockIcon("shell32.dll", 238));
+
     public static ItemState ConflictCopy { get; } =
         new("Conflict copy", StockIcon("imageres.dll", 79));
 
@@ -78,6 +82,9 @@ public sealed class ItemStates : IDisposable
         // ordinary upload.
         Set(localPath, IsConflictCopy(localPath) ? ItemState.ConflictCopy : ItemState.WaitingToUpload);
     }
+
+    /// <summary>The file has a local change, and another program holds it open: it is sent once that is closed.</summary>
+    public void OpenElsewhere(string localPath) => Set(localPath, ItemState.OpenElsewhere);
 
     /// <summary>The file was kept as a conflict copy of a server version.</summary>
     public void ConflictCopy(string localPath) => Set(localPath, ItemState.ConflictCopy);

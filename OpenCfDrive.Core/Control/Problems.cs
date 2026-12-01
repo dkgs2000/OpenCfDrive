@@ -121,6 +121,16 @@ public static partial class ProblemText
 {
     private const int MaxLength = 220;
 
+    /// <summary>Only why: what the server said, else the message itself.</summary>
+    public static string Reason(string message)
+    {
+        var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">");
+        var said = HtmlTitle().Match(text) is { Success: true } title
+            ? title.Groups[1].Value.Trim()
+            : RcloneError().Match(text) is { Success: true } error ? error.Groups[1].Value.Trim() : null;
+        return said is null ? Summarize(message) : $"The server answered {said}.";
+    }
+
     public static string Summarize(string message)
     {
         var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">").Replace("\\n", "\n").Replace("\\r", "\r");
@@ -148,7 +158,7 @@ public static partial class ProblemText
     [GeneratedRegex(@"^\[\d{2}:\d{2}:\d{2}(\.\d+)?\]\s*")]
     private static partial Regex Timestamp();
 
-    // rclone's remote control wrapping the server's answer: ": operations/uploadfile failed (500)".
+    // rclone's remote control wrapping the server's answer: ": operations/copyfile failed (500)".
     [GeneratedRegex(@":\s*[a-z]+/[a-z]+ failed \(\d{3}\)")]
     private static partial Regex RcWrapper();
 
