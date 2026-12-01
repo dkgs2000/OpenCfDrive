@@ -409,6 +409,10 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     }
     $lines = New-Object System.Collections.Generic.List[string]
 
+    # Files the server failed to take (rclone serve s3 does, now and then, of
+    # many at once) and the client sent again: no more than needed.
+    $resends = ([regex]::Matches($ServiceLog, "was lost on its way and is sent again")).Count
+
     foreach ($line in ($RcloneLog -split "`r?`n")) {
         if ($line -notmatch 'rc: "([^"]+)": with parameters (.*)$') { continue }
         $call = $Matches[1]
@@ -438,7 +442,7 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
         }
         $lines.Add($text)
     }
-    return [pscustomobject]@{ Counts = $activity; Lines = $lines }
+    return [pscustomobject]@{ Counts = $activity; Lines = $lines; Resends = $resends }
 }
 
 function Format-Activity($Counts) {
@@ -455,6 +459,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
     foreach ($key in @($Activity.Counts.Keys)) {
         if ($key -in @("Listings", "Lookups") -and -not $Budget.ContainsKey($key)) { continue }
         $allowed = if ($Budget.ContainsKey($key)) { $Budget[$key] } else { 0 }
+        # One sent again is looked up first.
+        if ($key -in @("Uploads", "Lookups")) { $allowed += $Activity.Resends }
         # Each upload's hash is compared with the server's.
         if ($key -eq "LocalHashes" -and (Test-ServerHasHashes)) { $allowed += $Activity.Counts.Uploads }
         if ($Activity.Counts[$key] -gt $allowed) { $over += "$key $($Activity.Counts[$key]) > $allowed" }
