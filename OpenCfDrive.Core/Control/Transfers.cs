@@ -65,14 +65,18 @@ public sealed class TransferLog
     private readonly object _gate = new();
     private readonly List<Transfer> _active = [];
     private readonly List<Transfer> _recent = [];
+    private readonly Dictionary<long, long> _received = [];
     private readonly Action<Transfer>? _ended;
+    private readonly Action<Transfer>? _removed;
     private readonly TimeProvider _time;
     private long _lastId;
 
     /// <param name="earlier">What ended before this run, newest first.</param>
     /// <param name="ended">Told each one that ends, to keep it.</param>
-    public TransferLog(IEnumerable<Transfer>? earlier = null, Action<Transfer>? ended = null, TimeProvider? time = null)
+    /// <param name="removed">Told each one that is no longer to be kept.</param>
+    public TransferLog(IEnumerable<Transfer>? earlier = null, Action<Transfer>? ended = null, TimeProvider? time = null, Action<Transfer>? removed = null)
     {
+        _removed = removed;
         _recent.AddRange((earlier ?? []).Take(Capacity));
         _lastId = _recent.Count == 0 ? 0 : _recent.Max(t => t.Id);
         _ended = ended;
@@ -96,7 +100,9 @@ public sealed class TransferLog
         }
     }
 
-    public void Progress(long id, long bytes, double? speed = null, long? size = null)
+    /// <param name="bytes">How much of the file is there.</param>
+    /// <param name="received">How much of it came since the last time, where that tells the speed: a download may start anywhere in the file.</param>
+    public void Progress(long id, long bytes, double? speed = null, long? size = null, long received = 0)
     {
         lock (_gate)
         {
@@ -104,10 +110,11 @@ public sealed class TransferLog
             if (at >= 0)
             {
                 var elapsed = (_time.GetUtcNow() - _active[at].Time).TotalSeconds;
+                var sofar = _received[id] = _received.GetValueOrDefault(id) + received;
                 _active[at] = _active[at] with
                 {
                     Bytes = bytes,
-                    Speed = speed ?? (elapsed > 0.5 ? bytes / elapsed : null),
+                    Speed = speed ?? (elapsed > 0.5 ? sofar / elapsed : null),
                     Size = size ?? _active[at].Size,
                 };
             }
@@ -140,12 +147,46 @@ public sealed class TransferLog
         _ended?.Invoke(line);
     }
 
+    /// <summary>
+    /// What was not sent is no longer to be: it was deleted here, or there was
+    /// nothing to send after all.
+    /// </summary>
+    /// <param name="what">Told each path, in the drive, of an upload that failed or waits.</param>
+    public void RemoveNotSent(Func<string, bool> what)
+    {
+        List<Transfer> gone;
+        lock (_gate)
+        {
+            gone = _recent.Where(t => IsNotSent(t) && what(t.Path)).ToList();
+            _recent.RemoveAll(gone.Contains);
+        }
+
+        gone.ForEach(t => _removed?.Invoke(t));
+    }
+
+    /// <summary>It is not sent again by itself: no more than why it failed is said.</summary>
+    public void NoMoreTries(string path)
+    {
+        lock (_gate)
+        {
+            var at = _recent.FindIndex(t => IsNotSent(t) && Same(t, TransferKind.Upload, path));
+            if (at >= 0)
+            {
+                _recent[at] = _recent[at] with { RetryAt = null };
+            }
+        }
+    }
+
+    private static bool IsNotSent(Transfer transfer) =>
+        transfer is { Kind: TransferKind.Upload, State: TransferState.Failed or TransferState.Waiting };
+
     /// <summary>Nothing to tell: it waits (offline), or there was nothing to send after all.</summary>
     public void Drop(long id)
     {
         lock (_gate)
         {
             _active.RemoveAll(t => t.Id == id);
+            _received.Remove(id);
         }
     }
 
@@ -170,6 +211,7 @@ public sealed class TransferLog
 
             var was = _active[at];
             _active.RemoveAt(at);
+            _received.Remove(id);
             ended = was with
             {
                 State = state,

@@ -33,10 +33,11 @@ public sealed record ListingOptions(string? HashType = null, bool WithTimes = tr
 ///    (<see cref="LocalFolder"/>); with rclone's usual encoding for Windows a
 ///    name with a full-width ？ or ： is "object not found".
 /// </summary>
-public sealed class RcloneRcClient : IDisposable
+public sealed partial class RcloneRcClient : IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly HttpClient _uploads;
+    private readonly TimeSpan _aliveInterval;
     private readonly string _rcUrl;
     private bool? _seesLocalFiles;
 
@@ -46,7 +47,7 @@ public sealed class RcloneRcClient : IDisposable
     }
 
     public RcloneRcClient(RcloneEndpoint endpoint)
-        : this(endpoint, TimeSpan.FromMinutes(10))
+        : this(endpoint, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1))
     {
     }
 
@@ -55,11 +56,13 @@ public sealed class RcloneRcClient : IDisposable
     /// on its way, rclone answers only then, and it gives up by itself on a
     /// server that takes nothing any more (its --timeout).
     /// </param>
-    internal RcloneRcClient(RcloneEndpoint endpoint, TimeSpan requestTimeout)
+    /// <param name="aliveInterval">How often rclone is asked, during an upload, whether it is still there; it has as long to answer.</param>
+    internal RcloneRcClient(RcloneEndpoint endpoint, TimeSpan requestTimeout, TimeSpan aliveInterval)
     {
+        _aliveInterval = aliveInterval;
         _rcUrl = endpoint.BaseUrl;
         _httpClient = endpoint.CreateHttpClient(requestTimeout);
-        _uploads = endpoint.CreateHttpClient(Timeout.InfiniteTimeSpan);
+        _uploads = endpoint.CreatePatientHttpClient();
     }
 
     public string RcUrl => _rcUrl;
@@ -321,7 +324,8 @@ public sealed class RcloneRcClient : IDisposable
     /// Whether this rclone reads the files of this PC: one that runs on
     /// another PC (or in a container) is reached the same way, over 127.0.0.1
     /// too, and the same path there can be another file. So it is asked for a
-    /// file just made here, under a name nothing else has. Asked once.
+    /// file just made here, under a name nothing else has. Asked until it
+    /// says: an error may only be of the moment.
     /// </summary>
     public async Task<bool> SeesLocalFilesAsync(CancellationToken cancellationToken = default)
     {
@@ -354,9 +358,7 @@ public sealed class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            // It has no such folder, or no such kind of path.
-            _seesLocalFiles = false;
-            return false;
+            return false; // it did not say: sent through it, and asked again for the next
         }
 
         using var doc = JsonDocument.Parse(body);
@@ -388,8 +390,10 @@ public sealed class RcloneRcClient : IDisposable
             // whatever its size and time, without asking for the server's
             // again, and straight to its name (not under a temporary one that
             // others would see, on SFTP and the like). And without rclone's
-            // check of what arrived (IgnoreSize, IgnoreChecksum).
-            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true, IgnoreSize = true, IgnoreChecksum = true },
+            // check of what arrived (IgnoreSize, IgnoreChecksum). Once
+            // (LowLevelRetries): sent again by itself it would go over
+            // whatever another PC has put there meanwhile.
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
             _group = group ?? "opencfdrive",
         };
 
@@ -398,8 +402,61 @@ public sealed class RcloneRcClient : IDisposable
             Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
         };
 
-        using var response = await _uploads.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
         await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>How many times in a row rclone may not say that it is there.</summary>
+    private const int MissedAnswers = 5;
+
+    /// <summary>
+    /// An upload's request, for as long as it takes, but only while rclone is
+    /// there: an rclone that hangs, or whose PC is gone, never answers, and
+    /// nothing else would be synced again.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendWhileAliveAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var interval = new PeriodicTimer(_aliveInterval);
+        var upload = _uploads.SendAsync(request, gone.Token);
+        var missed = 0;
+        while (true)
+        {
+            var tick = interval.WaitForNextTickAsync(CancellationToken.None).AsTask();
+            if (await Task.WhenAny(upload, tick).ConfigureAwait(false) == upload)
+            {
+                return await upload.ConfigureAwait(false);
+            }
+
+            missed = await IsAliveAsync(cancellationToken).ConfigureAwait(false) ? 0 : missed + 1;
+            if (missed == MissedAnswers && !upload.IsCompleted)
+            {
+                await gone.CancelAsync().ConfigureAwait(false);
+                await upload.ContinueWith(_ => { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).ConfigureAwait(false);
+                throw new HttpRequestException("rclone does not answer any more");
+            }
+        }
+    }
+
+    private async Task<bool> IsAliveAsync(CancellationToken cancellationToken)
+    {
+        using var inTime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        inTime.CancelAfter(_aliveInterval);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/rc/noop")
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        try
+        {
+            // Whatever it answers, it is there.
+            using var response = await _httpClient.SendAsync(request, inTime.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -441,7 +498,8 @@ public sealed class RcloneRcClient : IDisposable
         fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         form.Add(fileContent, "file", name);
 
-        using var response = await _uploads.PostAsync(url, form, cancellationToken).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = form };
+        using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
         await ThrowIfFailedAsync(response, "operations/uploadfile", cancellationToken).ConfigureAwait(false);
     }
 
@@ -450,9 +508,14 @@ public sealed class RcloneRcClient : IDisposable
         if (!response.IsSuccessStatusCode)
         {
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+            var error = ErrorOf(body);
+            throw new UploadFailedException($"{command} failed ({(int)response.StatusCode}): {error}", answered: StatusLine().IsMatch(error));
         }
     }
+
+    // A server's answer as rclone quotes it: "413 Request Entity Too Large".
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b[45]\d\d [A-Z][a-z]")]
+    private static partial System.Text.RegularExpressions.Regex StatusLine();
 
     /// <summary>
     /// rclone's answer to a failed call with only its error: it repeats the
@@ -689,4 +752,11 @@ public sealed class RcloneRcClient : IDisposable
         _httpClient.Dispose();
         _uploads.Dispose();
     }
+}
+
+/// <summary>An upload that rclone could not make.</summary>
+/// <param name="answered">The server answered, and did not take it; else it was lost on its way.</param>
+public sealed class UploadFailedException(string message, bool answered) : InvalidOperationException(message)
+{
+    public bool Answered { get; } = answered;
 }

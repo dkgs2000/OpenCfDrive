@@ -74,6 +74,18 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         }
     }
 
+    /// <summary>The file was deleted here, or the folder it was in.</summary>
+    public void ForgetUnder(string localPath)
+    {
+        lock (_gate)
+        {
+            foreach (var path in _retries.Keys.Where(p => LocalChanges.IsAtOrUnder(p, localPath)).ToList())
+            {
+                _retries.Remove(path);
+            }
+        }
+    }
+
     /// <summary>Those to be sent again now.</summary>
     public IReadOnlyList<Retry> Due()
     {

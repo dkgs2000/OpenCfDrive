@@ -327,7 +327,7 @@ public class RcloneContractTests
 
         try
         {
-            using var rc = new RcloneRcClient(new RcloneEndpoint(url), TimeSpan.FromSeconds(1));
+            using var rc = new RcloneRcClient(new RcloneEndpoint(url), TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1));
             var upload = rc.UploadFileAsync("e2e:", "folder", localFile);
             Assert.Contains("the-bytes", await arrived.Task.WaitAsync(TimeSpan.FromSeconds(30)));
 
