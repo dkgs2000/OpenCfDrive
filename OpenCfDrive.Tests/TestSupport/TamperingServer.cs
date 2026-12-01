@@ -47,7 +47,11 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>Completes when a held upload is half way.</summary>
     public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>The next uploads lose their connection half way.</summary>
+    /// <summary>
+    /// The next uploads lose their connection half way. What is there stays,
+    /// as with <see cref="RefuseUploads"/>; with <see cref="ReplaceNextUpload"/>
+    /// another PC's version is put there then.
+    /// </summary>
     public void LoseConnections(int count) => Volatile.Write(ref _loseConnections, count);
 
     /// <summary>The paths of the deletes asked for, in order.</summary>
@@ -128,6 +132,8 @@ internal sealed class TamperingServer : IDisposable
 
                 if (lose)
                 {
+                    _refused[path] = 0;
+                    await PutReplacementAsync(request).ConfigureAwait(false);
                     context.Response.Abort();
                     return;
                 }
@@ -231,13 +237,9 @@ internal sealed class TamperingServer : IDisposable
             bytes = System.Text.Encoding.UTF8.GetBytes(new Regex(@"(<\w+:prop>)").Replace(
                 text, $"$1<checksums xmlns=\"http://owncloud.org/ns\"><checksum>{sum}</checksum></checksums>", 1));
         }
-        else if (request.HttpMethod == "PUT" && Interlocked.Exchange(ref _replacement, null) is { } replacement)
+        else if (request.HttpMethod == "PUT")
         {
-            using var other = new HttpRequestMessage(HttpMethod.Put, _target + request.RawUrl) { Content = new ByteArrayContent(replacement) };
-            other.Headers.TryAddWithoutValidation("Authorization", request.Headers["Authorization"]);
-            other.Headers.TryAddWithoutValidation("X-OC-Mtime", "1000000000"); // in 2001
-            using var put = await _http.SendAsync(other).ConfigureAwait(false);
-            put.EnsureSuccessStatusCode();
+            await PutReplacementAsync(request).ConfigureAwait(false);
         }
 
         context.Response.StatusCode = (int)answer.StatusCode;
@@ -256,6 +258,20 @@ internal sealed class TamperingServer : IDisposable
         }
 
         context.Response.Close();
+    }
+
+    private async Task PutReplacementAsync(HttpListenerRequest request)
+    {
+        if (Interlocked.Exchange(ref _replacement, null) is not { } replacement)
+        {
+            return;
+        }
+
+        using var other = new HttpRequestMessage(HttpMethod.Put, _target + request.RawUrl) { Content = new ByteArrayContent(replacement) };
+        other.Headers.TryAddWithoutValidation("Authorization", request.Headers["Authorization"]);
+        other.Headers.TryAddWithoutValidation("X-OC-Mtime", "1000000000"); // in 2001
+        using var put = await _http.SendAsync(other).ConfigureAwait(false);
+        put.EnsureSuccessStatusCode();
     }
 
     public void Dispose()

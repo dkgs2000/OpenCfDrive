@@ -343,12 +343,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (!File.Exists(retry.LocalPath) && !Directory.Exists(retry.LocalPath))
             {
                 _retries.Forget(retry.LocalPath);
+                _transfers.NoMoreTries(RelativeOf(retry.LocalPath));
             }
-            else if (!retry.InUse || !IsOpenElsewhere(retry.LocalPath))
+            else if (!_changes.HasChangeFor(retry.LocalPath) && (!retry.InUse || !IsOpenElsewhere(retry.LocalPath)))
             {
                 _changes.Changed(retry.LocalPath);
             }
         }
+    }
+
+    /// <summary>
+    /// A file or folder is gone from here for good: what of it was not sent is
+    /// not to be sent any more.
+    /// </summary>
+    private void ForgetNotSent(string localPath)
+    {
+        _retries.ForgetUnder(localPath);
+        _transfers.RemoveNotSent(path => LocalChanges.IsAtOrUnder(LocalPathOf(path), localPath));
     }
 
     /// <summary>A program holds the file so that it cannot be sent (as <see cref="RcloneRcClient.UploadFileAsync"/> opens it).</summary>
@@ -389,6 +400,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Shown until the service stops, only not kept. Whatever it was:
             // a file that arrived must not count as failed for its line here.
             _log?.Invoke($"Could not keep '{ended.Path}' in the list of recent files: {ex.Message}");
+        }
+    }
+
+    private void RemoveTransfer(Transfer gone)
+    {
+        try
+        {
+            _store.RemoveTransfer(gone);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Could not take '{gone.Path}' out of the list of recent files: {ex.Message}");
         }
     }
 
@@ -495,7 +518,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
-        _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer);
+        _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
 
         var support = CloudFilesCapability.Current;
         IsSimulated = _forceSimulation || !support.IsSupported;
@@ -565,11 +588,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     OnActivityChanged();
                     TouchFolderOf(path);
                 };
-                _connection.DownloadProgress += (path, completed, total) =>
+                _connection.DownloadProgress += (path, completed, total, received) =>
                 {
                     if (_downloads.TryGetValue(path, out var transfer))
                     {
-                        _transfers.Progress(transfer, completed, size: total);
+                        _transfers.Progress(transfer, completed, size: total, received: received);
                     }
                 };
                 _connection.DownloadFailed += (path, ex) =>
@@ -1255,6 +1278,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     if (!await RenameRemoteAsync(move.RemotePath, move.NewLocalPath, move.Source).ConfigureAwait(false))
                     {
                         Follow(move.NewLocalPath);
+                        if (File.Exists(move.NewLocalPath))
+                        {
+                            ForgetNotSent(move.OldLocalPath); // sent under its new name
+                        }
                     }
                     else if (!IsSimulated && File.Exists(move.NewLocalPath) && !_placeholders.QueryState(move.NewLocalPath).IsPlaceholder)
                     {
@@ -1262,6 +1289,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         // made a placeholder: the upload step makes it one
                         // (and sends it only if it changed since).
                         Follow(move.NewLocalPath);
+                        ForgetNotSent(move.OldLocalPath);
                     }
                 }).ConfigureAwait(false);
             }
@@ -1270,6 +1298,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var remotePath = delete.IsDirectory ? delete.RemotePath.TrimEnd('/') + "/" : delete.RemotePath;
+                ForgetNotSent(delete.LocalPath);
                 await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", () => HandleRemoteDeleteAsync(remotePath)).ConfigureAwait(false);
             }
 
@@ -1295,7 +1324,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         try
                         {
-                            await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
+                            await SendFileAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException && !File.Exists(upload.LocalPath))
                         {
@@ -1322,6 +1351,31 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    /// <summary>How often a file that was lost on its way is sent again at once.</summary>
+    private const int Resends = 2;
+
+    /// <summary>
+    /// Sends a file, again at once if it was lost on its way (the connection
+    /// broke, and the server said nothing). Each time as from the start, so
+    /// what the server has meanwhile is looked at first, which rclone's own
+    /// tries do not do. What fails after that waits (<see cref="UploadRetries"/>).
+    /// </summary>
+    private async Task SendFileAsync(string localPath, CancellationToken cancellationToken)
+    {
+        for (var resends = 0; ; resends++)
+        {
+            try
+            {
+                await UploadAsync(localPath, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (UploadFailedException ex) when (!ex.Answered && resends < Resends)
+            {
+                _log?.Invoke($"'{RelativeOf(localPath)}' was lost on its way and is sent again: {ex.Message}");
+            }
+        }
+    }
+
     /// <summary>
     /// One step of the plan; its changes are done with once it has run, or
     /// failed for any reason but an unreachable server. A failure is shown on
@@ -1336,6 +1390,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (sent is not null)
             {
                 _retries.Forget(sent);
+                _transfers.RemoveNotSent(path => LocalChanges.Same(LocalPathOf(path), sent));
             }
 
             ClearStates(from);
@@ -3323,6 +3378,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 files++;
             }
         }
+
+        // What was not sent before, and need not be now.
+        _transfers.RemoveNotSent(path => LocalPathOf(path) is var local && !(File.Exists(local) && HasUnsyncedLocalChanges(local)));
 
         if (files + folders > 0)
         {

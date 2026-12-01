@@ -589,6 +589,17 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
+    /// <summary>No longer keeps a transfer.</summary>
+    public void RemoveTransfer(Transfer transfer)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM Transfers WHERE Kind = @kind AND Path = @path COLLATE NOCASE;";
+        command.Parameters.AddWithValue("@kind", transfer.Kind.ToString());
+        command.Parameters.AddWithValue("@path", transfer.Path);
+        command.ExecuteNonQuery();
+    }
+
     /// <summary>The transfers kept, newest first.</summary>
     public IReadOnlyList<Transfer> GetTransfers()
     {

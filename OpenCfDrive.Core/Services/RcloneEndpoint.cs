@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 
 namespace OpenCfDrive.Core.Services;
@@ -21,6 +22,39 @@ public sealed record RcloneEndpoint(string Url, string? User = null, string? Pas
     public HttpClient CreateHttpClient(TimeSpan timeout)
     {
         var client = new HttpClient { Timeout = timeout };
+        client.DefaultRequestHeaders.Authorization = Authorization;
+        return client;
+    }
+
+    /// <summary>
+    /// An HTTP client for requests that may take as long as they take. Windows
+    /// asks the other end of a silent connection whether it is still there, so
+    /// one that is gone fails the request instead of leaving it to wait.
+    /// </summary>
+    public HttpClient CreatePatientHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            ConnectCallback = async (context, cancellationToken) =>
+            {
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 60);
+                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 10);
+                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 6);
+                    await socket.ConnectAsync(context.DnsEndPoint, cancellationToken).ConfigureAwait(false);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            },
+        };
+        var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         client.DefaultRequestHeaders.Authorization = Authorization;
         return client;
     }

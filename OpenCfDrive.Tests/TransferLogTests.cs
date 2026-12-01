@@ -40,6 +40,67 @@ public sealed class TransferLogTests
         Assert.Equal((TransferState.Failed, "The server answered 403 Forbidden.", 10L), (failed.State, failed.Problem, failed.Bytes));
     }
 
+    /// <summary>A download may start anywhere in the file: its speed is of what came, not of how far into the file that is.</summary>
+    [Fact]
+    public void ADownloadsSpeed_IsOfWhatCame()
+    {
+        var clock = new Clock();
+        var log = new TransferLog(time: clock);
+        var id = log.Begin(TransferKind.Download, "big.bin", 2_000_000);
+        log.Progress(id, 1_900_000, received: 0);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        log.Progress(id, 1_940_000, received: 40_000);
+        log.Progress(id, 20_000, received: 20_000); // another part
+
+        var active = Assert.Single(log.Now().Active);
+        Assert.Equal((20_000L, 30_000d), (active.Bytes, active.Speed));
+    }
+
+    /// <summary>What is no longer to be sent is no line, nor one after a restart; what was sent or downloaded stays.</summary>
+    [Fact]
+    public void WhatIsNotToBeSentAnyMore_LeavesNoLine()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "opencfdrive-db", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        var store = new SqliteMetadataStore(Path.Combine(folder, "state.db"));
+        store.Initialize();
+        var log = new TransferLog(store.GetTransfers(), t => store.AddTransfer(t, 50), removed: store.RemoveTransfer);
+        log.NotSent("Photos/failed.jpg", 1, TransferState.Failed, "why", DateTimeOffset.UtcNow);
+        log.NotSent("Photos/waits.jpg", 1, TransferState.Waiting, null, null);
+        log.NotSent("other.txt", 1, TransferState.Failed, "why", null);
+        log.Done(log.Begin(TransferKind.Upload, "Photos/sent.jpg", 1));
+        log.Failed(log.Begin(TransferKind.Download, "Photos/down.jpg", 1), "why");
+
+        log.RemoveNotSent(path => path.StartsWith("Photos/", StringComparison.Ordinal));
+
+        string[] left = ["down.jpg", "sent.jpg", "other.txt"];
+        Assert.Equal(left, log.Now().Recent.Select(t => t.Name));
+        Assert.Equal(left, new TransferLog(store.GetTransfers()).Now().Recent.Select(t => t.Name));
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        Directory.Delete(folder, recursive: true);
+    }
+
+    [Fact]
+    public void AFileNotTriedAgain_StillSaysWhyItFailed()
+    {
+        var log = new TransferLog();
+        log.NotSent("a.txt", 1, TransferState.Failed, "why", DateTimeOffset.UtcNow);
+
+        log.NoMoreTries("A.txt");
+
+        var line = Assert.Single(log.Now().Recent);
+        Assert.Equal((TransferState.Failed, "why", null), (line.State, line.Problem, line.RetryAt));
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan time) => _now += time;
+    }
+
     /// <summary>Offline, or stopped: it is still to come, which is no line.</summary>
     [Fact]
     public void ADroppedFile_LeavesNoLine()

@@ -164,8 +164,8 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>Raised with the file's full local path when a download of it starts.</summary>
     public event Action<string>? DownloadStarted;
 
-    /// <summary>How far into the file a download is, and the file's size; it may come often.</summary>
-    public event Action<string, long, long>? DownloadProgress;
+    /// <summary>How far into the file a download is, the file's size, and the bytes that came since the last time; it may come often.</summary>
+    public event Action<string, long, long, long>? DownloadProgress;
 
     /// <summary>A download failed; <see cref="DownloadEnded"/> follows.</summary>
     public event Action<string, Exception>? DownloadFailed;
@@ -426,7 +426,8 @@ public sealed class SyncRootConnection : IDisposable
         void ReportProgress(long received)
         {
             var completed = offset + received;
-            DownloadProgress?.Invoke(localPath, completed, fileTotal);
+            DownloadProgress?.Invoke(localPath, completed, fileTotal, received - progressReported);
+            progressReported = received;
             var hr = reportV1
                 ? CfApi.CfReportProviderProgress(info.ConnectionKey, info.TransferKey, fileTotal, completed)
                 : CfApi.CfReportProviderProgress2(info.ConnectionKey, info.TransferKey, requestKey, fileTotal, completed, session);
@@ -483,7 +484,6 @@ public sealed class SyncRootConnection : IDisposable
                         clock.ElapsedMilliseconds - lastReportMs >= ProgressReportInterval.TotalMilliseconds)
                     {
                         ReportProgress(received);
-                        progressReported = received;
                         lastReportMs = clock.ElapsedMilliseconds;
                     }
                 }

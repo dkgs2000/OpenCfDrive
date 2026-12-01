@@ -554,9 +554,8 @@ move exist on only some remotes, so they aren't used either.
   which reads the file itself. Sent as a stream (`operations/uploadfile`,
   rclone's `rcat`) rclone does not know its size: on a server that cannot take
   a stream (plain WebDAV, Nextcloud) it first makes a temporary copy of the
-  whole file, on one that can it cannot try again after a lost connection, and
-  the file gets the time of its upload. `copyfile` does none of that, and
-  rclone's own progress (`core/stats`) says what was really sent.
+  whole file, and the file gets the time of its upload. `copyfile` does none of
+  that, and rclone's own progress (`core/stats`) says what was really sent.
   - The file is sent whatever its size and time, without asking for the
     server's again (the engine has just compared them), and straight to its
     name. Until it is sent it is held open for reading, so a file that a
@@ -582,21 +581,33 @@ move exist on only some remotes, so they aren't used either.
     is not compared, nor anything if it cannot be asked just then.
   - An upload has no time limit. The rclone that the service starts has none
     for its answers either (`--rc-server-write-timeout 0s`; its default is an
-    hour, and one you run yourself keeps that).
+    hour, and one you run yourself keeps that). But rclone must be there:
+    during an upload it is asked once a minute (`rc/noop`), and after five
+    answers missed in a row the upload is given up and the drive is offline.
+    The connection is kept alive, so one whose other end is gone fails.
+  - rclone tries once (`LowLevelRetries` 1). What was lost on its way (an error
+    that quotes no answer of the server's) is sent again at once, twice at
+    most, by the engine: from the start, so the check of the server's version
+    comes first each time. rclone's own tries would go over whatever another
+    PC has put there meanwhile.
   - What fails for any reason but an unreachable server is sent again
     (`UploadRetries`), as Nextcloud does it: after 25 s, then five times as
     long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
     change of the file, or "sync now", sends it at once. It goes with a run as
     any other change, so the check of the server's version comes first. The
-    user is told once for each reason. A file another program holds open is
+    user is told once for each reason. What is deleted here, or needs no
+    upload after all, is no longer listed. A file in a folder renamed
+    meanwhile is not tried again before the next start, and stays listed as
+    failed. A file another program holds open is
     asked of the disk at each run, and sent once it opens. In memory only:
     the service looks for everything not sent when it starts.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
     the version that was there before it included.
   - An rclone that does not read this PC's files (it runs on another PC or in a
-    container) is sent the bytes with `operations/uploadfile`. It is asked once
-    for a file just made in the temp folder: the address does not tell, since a
-    remote control elsewhere can be reached over `127.0.0.1` too.
+    container) is sent the bytes with `operations/uploadfile`. It is asked,
+    until it says, for a file just made in the temp folder: the address does
+    not tell, since a remote control elsewhere can be reached over `127.0.0.1`
+    too.
 - On a plain WebDAV server each file is uploaded in one request (rclone
   uploads in chunks only to Nextcloud and ownCloud), so a proxy's request
   limit caps the file size: Cloudflare's free plan refuses more than 100 MB
