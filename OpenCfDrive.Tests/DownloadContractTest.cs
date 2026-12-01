@@ -182,8 +182,18 @@ public class DownloadContractTest(ITestOutputHelper output)
                         directory.Length == 0 ? [new PlaceholderEntry(name, false, size, now, identity)] : [],
                         Listed: true)),
                 prepareDownload: prepareDownload);
-            Assert.True(Connection.Connect(SyncRoot), "CfConnectSyncRoot failed.");
-            Assert.True(new CloudPlaceholderService().EnableOnDemandPopulation(SyncRoot));
+            try
+            {
+                Assert.True(Connection.Connect(SyncRoot), "CfConnectSyncRoot failed.");
+                Assert.True(new CloudPlaceholderService().EnableOnDemandPopulation(SyncRoot), "On-demand population could not be enabled.");
+            }
+            catch
+            {
+                // Left connected, Windows goes on calling a connection that
+                // nothing holds any more: that ends the whole test run.
+                Dispose();
+                throw;
+            }
         }
 
         public string SyncRoot { get; }
