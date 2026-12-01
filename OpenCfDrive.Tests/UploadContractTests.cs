@@ -64,35 +64,57 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// What arrived is not what was sent: rclone removes it from the server
-    /// and says so. Left there, it would look like a change someone made.
+    /// Whatever rclone finds on the server after an upload, it deletes
+    /// nothing: its own check would, whoever wrote what is there.
     /// </summary>
     [SkippableFact]
-    public async Task AnUploadThatArrivesWrong_IsRemovedFromTheServer_AndFails()
+    public async Task AnUploadThatArrivesWrong_IsNotDeletedByRclone()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         using var env = RcloneTestEnvironment.Start();
-        using var server = new TamperingServer(env.WebDavUrl);
+        using var server = new TamperingServer(env.WebDavUrl) { SaysChecksums = true };
         await AddRemoteAsync(env.RcUrl, "probe", server.Url);
         var file = MakeFile(env.TempRoot, "wrong.bin", 5000);
+        using var rc = new RcloneRcClient(env.RcUrl);
 
         server.MisreportNextUpload();
-        using var rc = new RcloneRcClient(env.RcUrl);
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout));
+        await rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout);
+        server.KeepOfNextUpload(bytes => bytes[..100]);
+        await rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout);
+        Assert.Equal(new string('x', 100), RcloneTestEnvironment.GetFile(env.WebDavUrl, "wrong.bin"));
 
-        Assert.Contains("sizes differ", failure.Message);
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "wrong.bin"));
+        // As many bytes, but others: rclone would tell by the server's hash.
+        server.KeepOfNextUpload(bytes => [.. bytes.Select(_ => (byte)'y')]);
+        await rc.UploadFileAsync("probe:", "", file).WaitAsync(Timeout);
+        var item = await rc.StatAsync("probe:", "wrong.bin", new ListingOptions("sha1"));
+        Assert.Equal("sha1:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes(new string('y', 5000)))), item?.Hash);
+
+        Assert.Empty(server.Deletes);
+        Assert.Equal(new string('y', 5000), RcloneTestEnvironment.GetFile(env.WebDavUrl, "wrong.bin"));
     }
 
-    /// <summary>An edit whose upload arrived wrong is still here, and is sent again.</summary>
-    [SkippableFact]
-    public async Task AnEditThatArrivesWrong_IsSentAgain()
+    /// <summary>
+    /// An edit that arrived wrong (cut off; changed by the server, longer or
+    /// in as many bytes): what the server has stays there, the edit stays
+    /// here, and it is sent again over that, which is no conflict. The looks
+    /// at the server meanwhile take nothing from it, nor does a restart.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("owncloud", "cut", false)]
+    [InlineData("owncloud", "longer", false)]
+    [InlineData("owncloud", "other bytes", false)]
+    [InlineData("owncloud", "nothing", false)]
+    [InlineData("owncloud", "cut", true)]
+    [InlineData("other", "cut", false)]
+    [InlineData("other", "nothing", false)]
+    [InlineData("other", "cut", true)]
+    public async Task AnEditThatArrivesWrong_IsSentAgain(string vendor, string how, bool restart)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
         using var env = RcloneTestEnvironment.Start();
-        using var server = new TamperingServer(env.WebDavUrl);
-        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        using var server = new TamperingServer(env.WebDavUrl) { SaysChecksums = how == "other bytes" };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url, vendor);
         await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
         await drive.StartAsync();
 
@@ -100,20 +122,134 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await first.WaitAsync(Timeout);
 
-        server.MisreportNextUpload();
+        server.KeepOfNextUpload(bytes => how switch
+        {
+            "cut" => bytes[..6],
+            "longer" => [.. bytes, .. "and more"u8],
+            "other bytes" => [.. bytes.Select(_ => (byte)'y')],
+            _ => [],
+        });
         var failed = drive.Next("Upload failed for");
         Edit(drive.PathOf("note.txt"), "second version");
-        Assert.Contains("sizes differ", await failed.WaitAsync(Timeout));
+        Assert.Contains("is not what was sent", await failed.WaitAsync(Timeout));
+        var left = RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt");
+        Assert.Equal(how switch { "cut" => "second", "longer" => "second version\r\nand more", "nothing" => "", _ => new string('y', 16) }, left);
 
-        // The next look at the server finds the file gone; what is here is
-        // newer than what the server had, so it goes up again.
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.Equal(left, RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        Assert.Equal("second version", File.ReadAllText(drive.PathOf("note.txt")).Trim());
+        Assert.Equal(2, server.Uploads.Count);
+
         var again = drive.Next("Uploaded 'note.txt'");
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await again.WaitAsync(Timeout);
+        if (restart)
+        {
+            await drive.StopAsync();
+            await drive.StartAsync();
+        }
+        else
+        {
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
 
+        await again.WaitAsync(Timeout);
         Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
         Assert.Equal("second version", File.ReadAllText(drive.PathOf("note.txt")).Trim());
         Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        Assert.Empty(server.Deletes);
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+
+        // And that is the end of it.
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(3, server.Uploads.Count);
+    }
+
+    /// <summary>
+    /// Another PC's version lands between the upload and the look at what
+    /// arrived: it stays on the server under the name, and this PC's is kept
+    /// and sent as a conflict copy, as for any conflict. rclone's own check
+    /// deleted the other PC's. Found by the retry, or by a look at the folder
+    /// before it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("owncloud", true, true)]
+    [InlineData("owncloud", true, false)]
+    [InlineData("owncloud", false, true)]
+    [InlineData("other", true, true)]
+    [InlineData("other", true, false)]
+    [InlineData("other", false, true)]
+    public async Task AnotherPcsVersionThatLandsRightAfter_IsKept(string vendor, bool edit, bool retry)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url, vendor);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        if (edit)
+        {
+            var first = drive.Next("Uploaded 'note.txt'");
+            File.WriteAllText(drive.PathOf("note.txt"), "first");
+            await first.WaitAsync(Timeout);
+        }
+
+        server.ReplaceNextUpload("another PC's");
+        var failed = drive.Next("Upload failed for");
+        Edit(drive.PathOf("note.txt"), "this PC's edit");
+        await failed.WaitAsync(Timeout);
+        Assert.Equal("another PC's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+
+        var copySent = drive.Next("Uploaded 'note (conflicted copy");
+        await (retry ? drive.Engine.SyncNowAsync() : drive.Engine.ScheduledSyncAsync()).WaitAsync(Timeout);
+        await copySent.WaitAsync(Timeout);
+
+        Assert.Equal("another PC's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        var copy = Assert.Single(Directory.GetFiles(drive.Root).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.Equal("this PC's edit", RcloneTestEnvironment.GetFile(env.WebDavUrl, copy).Trim());
+        Run($"/c type \"{drive.PathOf("note.txt")}\" > nul"); // downloads it
+        Assert.Equal("another PC's", File.ReadAllText(drive.PathOf("note.txt")));
+        Assert.Empty(server.Deletes);
+
+        // Nothing is left to send.
+        var uploads = server.Uploads.Count;
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(uploads, server.Uploads.Count);
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// A server that changes every file it takes, and keeps no times: the
+    /// conflict copy that the first edit becomes is only sent again, and does
+    /// not become a conflict copy of its own.
+    /// </summary>
+    [SkippableFact]
+    public async Task AServerThatChangesEveryFile_MakesOneConflictCopy()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url, "other");
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        server.KeepOfNextUpload(bytes => [.. "stamped "u8, .. bytes]);
+        var failed = drive.Next("Upload failed for");
+        File.WriteAllText(drive.PathOf("note.txt"), "new");
+        await failed.WaitAsync(Timeout);
+
+        server.KeepOfNextUpload(bytes => [.. "stamped "u8, .. bytes]);
+        failed = drive.Next("Upload failed for");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Contains("(conflicted copy", await failed.WaitAsync(Timeout));
+
+        var sent = drive.Next("Uploaded 'note (conflicted copy");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        var copy = Assert.Single(Directory.GetFiles(drive.Root).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.Equal("new", RcloneTestEnvironment.GetFile(env.WebDavUrl, copy));
+        Assert.Equal("stamped new", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        Assert.Empty(server.Deletes);
     }
 
     /// <summary>
@@ -332,7 +468,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal(
             [("wrong.txt", TransferKind.Upload, TransferState.Failed), ("seeded.txt", TransferKind.Download, TransferState.Done), ("big.bin", TransferKind.Upload, TransferState.Done)],
             list.Recent.Select(t => (t.Path, t.Kind, t.State)));
-        Assert.Contains("sizes differ", list.Recent[0].Problem);
+        Assert.Equal("What the server has is not what was sent: 1 bytes instead of 5.", list.Recent[0].Problem);
         Assert.Equal((5000L, 5000L), (list.Recent[1].Size, list.Recent[1].Bytes));
 
         await drive.StopAsync();
@@ -383,15 +519,15 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         return path;
     }
 
-    /// <summary>A WebDAV remote that takes streams and keeps times (ownCloud's kind), unlike the environment's own.</summary>
-    private static async Task AddRemoteAsync(string rcUrl, string name, string url)
+    /// <summary>A WebDAV remote that takes streams and keeps times (ownCloud's kind), unlike the environment's own; or a plain one ("other").</summary>
+    private static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
     {
         using var client = new HttpClient();
         var json = System.Text.Json.JsonSerializer.Serialize(new
         {
             name,
             type = "webdav",
-            parameters = new { url, vendor = "owncloud", user = "demo", pass = "demo" },
+            parameters = new { url, vendor, user = "demo", pass = "demo" },
             opt = new { obscure = true },
         });
         using var response = await client.PostAsync($"{rcUrl}/config/create", new StringContent(json, Encoding.UTF8, "application/json"));

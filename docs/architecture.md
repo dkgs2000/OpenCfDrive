@@ -565,9 +565,21 @@ move exist on only some remotes, so they aren't used either.
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find
     the file.
-  - What arrived is compared with what was sent. If it differs rclone removes
-    it from the server and the upload fails. An edit of a file the server had
-    is then sent again at the next look at its folder.
+  - What arrived is compared with what was sent: the size, and the hash where
+    the server keeps one. The engine does that, not rclone (`IgnoreSize`,
+    `IgnoreChecksum`), whose own check deletes the file from the server if it
+    differs, even if another PC has put its version there since the upload. If
+    it differs the upload has failed and is sent again later (below); nothing
+    is deleted. What is there is written over only where it surely is from
+    that upload: it has the file's own time where the server keeps times, or
+    else is the beginning of the file (its first and last megabyte are
+    compared), or the file is a conflict copy. Then the server's version goes
+    into the store as the one known, so the retry is no conflict, not after a
+    restart either. Anything else may be another PC's, and is a conflict as
+    any other: it keeps the name, and this PC's is kept and sent as a conflict
+    copy. So on a server that changes the files it takes and keeps no times,
+    each edit becomes a conflict copy. A size or hash the server does not say
+    is not compared, nor anything if it cannot be asked just then.
   - An upload has no time limit. The rclone that the service starts has none
     for its answers either (`--rc-server-write-timeout 0s`; its default is an
     hour, and one you run yourself keeps that).

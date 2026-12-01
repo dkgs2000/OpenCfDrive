@@ -7,7 +7,8 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// <summary>
 /// Stands between rclone and a WebDAV server and passes everything on, except
 /// what a test asks it to do to an upload (PUT): lose the connection half way,
-/// hold it half way, or misreport the size of what arrived.
+/// hold it half way, refuse it, keep something else of it, misreport its size,
+/// or put another PC's version in its place.
 /// </summary>
 internal sealed class TamperingServer : IDisposable
 {
@@ -16,7 +17,10 @@ internal sealed class TamperingServer : IDisposable
     private readonly string _target;
     private readonly ConcurrentDictionary<string, byte> _misreported = new(StringComparer.Ordinal);
     private int _loseConnections;
+    private readonly ConcurrentDictionary<string, string> _sums = new(StringComparer.Ordinal);
     private int _misreport;
+    private Func<byte[], byte[]>? _keep;
+    private byte[]? _replacement;
     private int _refuse;
     private readonly ConcurrentDictionary<string, byte> _refused = new(StringComparer.Ordinal);
     private volatile TaskCompletionSource? _hold;
@@ -46,8 +50,20 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>The next uploads lose their connection half way.</summary>
     public void LoseConnections(int count) => Volatile.Write(ref _loseConnections, count);
 
-    /// <summary>The next upload's size is misreported when rclone asks, until it deletes the file.</summary>
+    /// <summary>The paths of the deletes asked for, in order.</summary>
+    public ConcurrentQueue<string> Deletes { get; } = new();
+
+    /// <summary>Says a SHA-1 and an MD5 of what it keeps of each upload, as ownCloud does: the engine asks for the first, rclone's own check compares the second.</summary>
+    public bool SaysChecksums { get; set; }
+
+    /// <summary>The next upload's size is misreported when rclone asks, until the file is sent again or deleted.</summary>
     public void MisreportNextUpload() => Volatile.Write(ref _misreport, 1);
+
+    /// <summary>Takes the next upload, and keeps this of it.</summary>
+    public void KeepOfNextUpload(Func<byte[], byte[]> keep) => Volatile.Write(ref _keep, keep);
+
+    /// <summary>Right after the next upload, before it is answered, another PC puts its own version there.</summary>
+    public void ReplaceNextUpload(string content) => Volatile.Write(ref _replacement, System.Text.Encoding.UTF8.GetBytes(content));
 
     /// <summary>
     /// The next uploads are refused: too large. What was there stays, as on
@@ -140,9 +156,21 @@ internal sealed class TamperingServer : IDisposable
                 return;
             }
 
+            _misreported.TryRemove(path, out _);
             if (Interlocked.Exchange(ref _misreport, 0) == 1)
             {
                 _misreported[path] = 0;
+            }
+
+            if (Interlocked.Exchange(ref _keep, null) is { } keep)
+            {
+                body = new MemoryStream(keep(body.ToArray()));
+            }
+
+            if (SaysChecksums)
+            {
+                var kept = body.ToArray();
+                _sums[path] = $"SHA1:{Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(kept))} MD5:{Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(kept))}";
             }
         }
         else
@@ -150,6 +178,11 @@ internal sealed class TamperingServer : IDisposable
             if (request.HttpMethod == "PROPFIND")
             {
                 _lookups.Enqueue(path);
+            }
+
+            if (request.HttpMethod == "DELETE")
+            {
+                Deletes.Enqueue(path);
             }
 
             await request.InputStream.CopyToAsync(body).ConfigureAwait(false);
@@ -191,6 +224,20 @@ internal sealed class TamperingServer : IDisposable
         {
             var text = System.Text.Encoding.UTF8.GetString(bytes);
             bytes = System.Text.Encoding.UTF8.GetBytes(Regex.Replace(text, @"(getcontentlength>)\d+(<)", "${1}1${2}"));
+        }
+        else if (request.HttpMethod == "PROPFIND" && _sums.TryGetValue(path, out var sum))
+        {
+            var text = System.Text.Encoding.UTF8.GetString(bytes);
+            bytes = System.Text.Encoding.UTF8.GetBytes(new Regex(@"(<\w+:prop>)").Replace(
+                text, $"$1<checksums xmlns=\"http://owncloud.org/ns\"><checksum>{sum}</checksum></checksums>", 1));
+        }
+        else if (request.HttpMethod == "PUT" && Interlocked.Exchange(ref _replacement, null) is { } replacement)
+        {
+            using var other = new HttpRequestMessage(HttpMethod.Put, _target + request.RawUrl) { Content = new ByteArrayContent(replacement) };
+            other.Headers.TryAddWithoutValidation("Authorization", request.Headers["Authorization"]);
+            other.Headers.TryAddWithoutValidation("X-OC-Mtime", "1000000000"); // in 2001
+            using var put = await _http.SendAsync(other).ConfigureAwait(false);
+            put.EnsureSuccessStatusCode();
         }
 
         context.Response.StatusCode = (int)answer.StatusCode;

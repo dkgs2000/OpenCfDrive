@@ -455,6 +455,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
     foreach ($key in @($Activity.Counts.Keys)) {
         if ($key -in @("Listings", "Lookups") -and -not $Budget.ContainsKey($key)) { continue }
         $allowed = if ($Budget.ContainsKey($key)) { $Budget[$key] } else { 0 }
+        # Each upload's hash is compared with the server's.
+        if ($key -eq "LocalHashes" -and (Test-ServerHasHashes)) { $allowed += $Activity.Counts.Uploads }
         if ($Activity.Counts[$key] -gt $allowed) { $over += "$key $($Activity.Counts[$key]) > $allowed" }
     }
     if ($over.Count -gt 0) {

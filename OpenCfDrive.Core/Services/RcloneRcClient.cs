@@ -295,6 +295,8 @@ public sealed class RcloneRcClient : IDisposable
     /// rclone on another PC is sent the bytes instead (<c>operations/uploadfile</c>).
     /// Until it is sent the file is held as it is: refused while a program has
     /// it open for writing, and no program can change it meanwhile.
+    /// What arrived is the caller's to compare: rclone's own check deletes the
+    /// file from the server if it differs, whoever wrote what is there.
     /// </summary>
     /// <param name="group">What <see cref="GetUploadProgressAsync"/> names this upload.</param>
     public async Task UploadFileAsync(
@@ -385,8 +387,9 @@ public sealed class RcloneRcClient : IDisposable
             // The caller has compared the file with the server's: it is sent
             // whatever its size and time, without asking for the server's
             // again, and straight to its name (not under a temporary one that
-            // others would see, on SFTP and the like).
-            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true },
+            // others would see, on SFTP and the like). And without rclone's
+            // check of what arrived (IgnoreSize, IgnoreChecksum).
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true, IgnoreSize = true, IgnoreChecksum = true },
             _group = group ?? "opencfdrive",
         };
 
