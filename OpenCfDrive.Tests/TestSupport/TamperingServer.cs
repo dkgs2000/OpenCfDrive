@@ -8,7 +8,7 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// Stands between rclone and a WebDAV server and passes everything on, except
 /// what a test asks it to do to an upload (PUT): lose the connection half way,
 /// hold it half way, refuse it, keep something else of it, misreport its size,
-/// or put another PC's version in its place.
+/// or put another PC's version in its place; and to refuse other requests.
 /// </summary>
 internal sealed class TamperingServer : IDisposable
 {
@@ -54,6 +54,30 @@ internal sealed class TamperingServer : IDisposable
     /// </summary>
     public void LoseConnections(int count) => Volatile.Write(ref _loseConnections, count);
 
+    /// <summary>
+    /// The delete that rclone's WebDAV sends after an upload that failed is
+    /// passed on, as by a real server. Otherwise what was there stays.
+    /// </summary>
+    public bool PassesOnDeletes { get; set; }
+
+    /// <summary>Requests of this kind (MOVE, DELETE) are refused; null for none.</summary>
+    public string? Refuses { get; set; }
+
+    /// <summary>
+    /// After the next upload, a file asked for by itself is refused, once
+    /// rclone has had the one answer that ends its upload.
+    /// </summary>
+    public void RefuseLookupsAfterNextUpload() => Volatile.Write(ref _refuseLookups, 1);
+
+    /// <summary>Lookups are answered again.</summary>
+    public void AnswerLookups() => Volatile.Write(ref _refuseLookups, 0);
+
+    /// <summary>How many lookups were refused.</summary>
+    public int RefusedLookups => Volatile.Read(ref _refusedLookups);
+
+    private int _refuseLookups; // 1: after the next upload; 2: after the next lookup; 3: now
+    private int _refusedLookups;
+
     /// <summary>The paths of the deletes asked for, in order.</summary>
     public ConcurrentQueue<string> Deletes { get; } = new();
 
@@ -73,6 +97,7 @@ internal sealed class TamperingServer : IDisposable
     /// The next uploads are refused: too large. What was there stays, as on
     /// storage that replaces a file whole (S3): rclone's WebDAV deletes the
     /// file after an upload that failed, and that is not passed on.
+    /// Unless it <see cref="PassesOnDeletes"/>.
     /// </summary>
     public void RefuseUploads(int count) => Volatile.Write(ref _refuse, count);
 
@@ -186,13 +211,32 @@ internal sealed class TamperingServer : IDisposable
                 _lookups.Enqueue(path);
             }
 
+            var refusedLookup = request.HttpMethod == "PROPFIND" && Volatile.Read(ref _refuseLookups) == 3;
+            if (refusedLookup || request.HttpMethod == Refuses)
+            {
+                if (refusedLookup)
+                {
+                    Interlocked.Increment(ref _refusedLookups);
+                }
+
+                context.Response.StatusCode = 403;
+                context.Response.StatusDescription = "Forbidden";
+                context.Response.Close();
+                return;
+            }
+
+            if (request.HttpMethod == "PROPFIND")
+            {
+                Interlocked.CompareExchange(ref _refuseLookups, 3, 2);
+            }
+
             if (request.HttpMethod == "DELETE")
             {
                 Deletes.Enqueue(path);
             }
 
             await request.InputStream.CopyToAsync(body).ConfigureAwait(false);
-            if (request.HttpMethod == "DELETE" && _refused.TryRemove(path, out _))
+            if (request.HttpMethod == "DELETE" && _refused.TryRemove(path, out _) && !PassesOnDeletes)
             {
                 context.Response.StatusCode = 204;
                 context.Response.Close();
@@ -239,6 +283,7 @@ internal sealed class TamperingServer : IDisposable
         }
         else if (request.HttpMethod == "PUT")
         {
+            Interlocked.CompareExchange(ref _refuseLookups, 2, 1);
             await PutReplacementAsync(request).ConfigureAwait(false);
         }
 

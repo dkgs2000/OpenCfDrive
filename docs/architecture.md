@@ -596,13 +596,16 @@ move exist on only some remotes, so they aren't used either.
     change of the file, or "sync now", sends it at once. It goes with a run as
     any other change, so the check of the server's version comes first. The
     user is told once for each reason. What is deleted here, or needs no
-    upload after all, is no longer listed. A file in a folder renamed
-    meanwhile is not tried again before the next start, and stays listed as
-    failed. A file another program holds open is
-    asked of the disk at each run, and sent once it opens. In memory only:
-    the service looks for everything not sent when it starts.
+    upload after all, is no longer listed. A file renamed meanwhile is sent
+    under its new name; one in a folder renamed meanwhile is not tried again
+    before the next start, and stays listed as failed. A rename or a delete
+    that fails is told and not tried again: the file is then there under both
+    names, or comes back. A file another program holds open is asked of the
+    disk at each run, and sent once it opens. In memory only: the service
+    looks for everything not sent when it starts.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
-    the version that was there before it included.
+    the version that was there before it included (rclone/rclone#3274). A
+    test expects it, and fails with an rclone that does it no more.
   - An rclone that does not read this PC's files (it runs on another PC or in a
     container) is sent the bytes with `operations/uploadfile`. It is asked,
     until it says, for a file just made in the temp folder: the address does
