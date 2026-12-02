@@ -197,9 +197,14 @@ which the build restores from NuGet. It produces:
 - `OpenCfDrive-<version>-x64-setup.exe`, a bootstrapper that installs the MSI.
 
 Both install per user into `%LOCALAPPDATA%\Programs\OpenCfDrive`, with no
-administrator rights. On uninstall, the MSI closes the app, stops the service,
-unregisters the drive, and runs the app's `--uninstall`. On an upgrade it only
-closes the app and stops the service, so the registration stays.
+administrator rights. On an upgrade or uninstall, the MSI first closes the
+installed app and stops its service, with their own `--quit` and `--stop`,
+before Windows Installer looks for files in use, so it never asks to close
+them. On uninstall it then unregisters the drive and runs the app's
+`--uninstall`; an upgrade keeps the registration. After an upgrade the app
+starts again: with its window when the MSI runs with its full interface, and
+otherwise (the setup .exe, a silent install, the app's own update) in the
+background, as at sign-in.
 
 `assets\logo.svg` is the source of the icons. After changing it, run
 `.\scripts\assets\Build-Icon.ps1`, which renders it with Microsoft Edge.

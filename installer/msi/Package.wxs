@@ -78,9 +78,32 @@
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="UnregisterOpenCfDrive" FileRef="ServiceExe" ExeCommand="--stop --unregister"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
+    <!--
+      The same two, run by this package from the copy that is installed, before
+      InstallValidate: that is where Windows Installer asks the user to close
+      programs whose files are in use, and the actions above only run later,
+      when the old version is removed. Every released version knows both
+      options. The app goes first, so it does not start the service again.
+    -->
+    <CustomAction Id="QuitInstalledApp" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]OpenCfDrive.exe&quot; --quit"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="StopInstalledService" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]OpenCfDrive.Service.exe&quot; --stop"
+                  Execute="immediate" Return="ignore" />
     <!-- After an interactive install or upgrade the app opens, to set up the drive. -->
     <CustomAction Id="LaunchApp" FileRef="AppExe" ExeCommand="" Return="asyncNoWait" />
+    <!--
+      After any other upgrade (the setup .exe, which runs this package without
+      its interface, a /passive or silent install, the app's own update) the
+      app starts in the background, as at sign-in, so the drive syncs again.
+    -->
+    <CustomAction Id="StartAppInBackground" FileRef="AppExe" ExeCommand="--background" Return="asyncNoWait" />
     <InstallExecuteSequence>
+      <Custom Action="QuitInstalledApp" Before="StopInstalledService"
+              Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="StopInstalledService" Before="InstallValidate"
+              Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
       <Custom Action="QuitApp" Before="StopOpenCfDrive"
               Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
       <Custom Action="UninstallApp" After="UnregisterOpenCfDrive"
@@ -91,6 +114,8 @@
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="LaunchApp" After="InstallFinalize"
               Condition="NOT REMOVE AND UILevel &gt;= 4" />
+      <Custom Action="StartAppInBackground" After="InstallFinalize"
+              Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE AND UILevel &lt; 4" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

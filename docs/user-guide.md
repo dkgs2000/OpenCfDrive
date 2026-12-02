@@ -37,6 +37,10 @@ Both install for your user only, into `%LOCALAPPDATA%\Programs\OpenCfDrive`.
 They need no administrator rights, add an **OpenCfDrive** entry to the Start
 Menu, and include .NET.
 
+To update by hand, run a newer installer over the one you have. You don't need
+to close OpenCfDrive first. The installer closes it, and afterwards starts it
+again, so the drive goes on syncing.
+
 The installers aren't code-signed yet, so Windows SmartScreen may warn before
 running them. Choose **More info → Run anyway**.
 

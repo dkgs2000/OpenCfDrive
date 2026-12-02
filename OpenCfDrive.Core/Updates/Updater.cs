@@ -190,7 +190,8 @@ public sealed class Updater : IDisposable
     /// Installs and then starts <paramref name="relaunch"/> again, from a
     /// PowerShell that outlives the app (Nextcloud's slotStartInstaller):
     /// the installer closes the running app and replaces its files, and a
-    /// setup run without its full interface does not open the app afterwards.
+    /// setup run without its full interface only starts the app in the
+    /// background afterwards (older ones not at all), so this opens its window.
     /// /passive shows only a progress bar; | Out-Null makes PowerShell wait
     /// for the setup, a Windows program, to finish.
     /// </summary>
