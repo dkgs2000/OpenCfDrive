@@ -65,6 +65,15 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         }
     }
 
+    /// <summary>When a file whose upload failed is sent again; null when it is not to be (or it waits for a program).</summary>
+    public DateTimeOffset? NextTry(string localPath)
+    {
+        lock (_gate)
+        {
+            return _retries.GetValueOrDefault(localPath) is { InUse: false } retry ? retry.At : null;
+        }
+    }
+
     /// <summary>Whether it failed, or waits for a program.</summary>
     public bool Has(string localPath)
     {

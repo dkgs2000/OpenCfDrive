@@ -33,6 +33,8 @@ internal sealed class TrayFlyout : Form
     private DriveIndicator _indicator = DriveIndicator.NotSetUp;
     private Bitmap? _picture;
     private Point _near;
+    private TransferList? _transfers;
+    private IReadOnlyList<NotSyncedItem> _notSynced = [];
 
     public TrayFlyout(IDriveApp app)
     {
@@ -67,11 +69,24 @@ internal sealed class TrayFlyout : Form
         var (health, headline, detail) = snapshot.Summary;
         (_headline, _color) = (headline, SystemInformation.HighContrast ? SystemColors.WindowText : MainForm.ColorOf(health));
 
-        // What it does now says more than that it is connected.
-        _detail = snapshot.Status?.Activity?.Describe() is { Length: > 0 } doing ? doing : health == Health.Good ? snapshot.Remote : detail;
+        // The drive's own problem first. Then what it does now, which says
+        // more than that it is connected. Files that could not be synced are
+        // listed first: the headline counts them.
+        var activity = snapshot.Status?.Activity;
+        var notSynced = snapshot.Status?.NotSynced ?? [];
+        _detail = health == Health.Problem ? detail
+            : activity is { Busy: false, Waiting: 0, Failing: > 0 } && notSynced.Count > 0 && snapshot.Status!.State == ServiceState.Syncing ? SeeBelow
+            : activity?.Describe() is { Length: > 0 } doing ? doing
+            : health == Health.Good ? snapshot.Remote : detail;
         if (_app.Checking)
         {
             _detail = TrayApp.CheckingText;
+        }
+
+        if (!notSynced.SequenceEqual(_notSynced))
+        {
+            _notSynced = notSynced;
+            ShowList();
         }
 
         if (snapshot.Indicator != _indicator)
@@ -87,11 +102,20 @@ internal sealed class TrayFlyout : Form
         Invalidate();
     }
 
+    /// <summary>What the header says under a count of files not synced: they are listed.</summary>
+    internal const string SeeBelow = "See below what went wrong.";
+
     /// <summary>The files; null when the service does not say.</summary>
     public void ShowTransfers(TransferList? transfers)
     {
-        _list.ShowTransfers(transfers);
-        _nothing.Text = transfers is null ? "The files you add or open show here while the sync service runs." : "The files you add or open show here.";
+        _transfers = transfers;
+        ShowList();
+    }
+
+    private void ShowList()
+    {
+        _list.ShowTransfers(_transfers, _notSynced);
+        _nothing.Text = _transfers is null ? "The files you add or open show here while the sync service runs." : "The files you add or open show here.";
 
         // Not read back from the list: a control in a hidden window says it is not visible.
         var any = _list.Items.Count > 0;
@@ -343,8 +367,8 @@ internal sealed class GlyphButton : Button
 }
 
 /// <summary>
-/// The files on their way and lately sent or downloaded. A list box
-/// underneath, so the arrow keys, the wheel and screen readers work as in any
+/// The files that could not be synced, those on their way, and those lately
+/// sent or downloaded. A list box underneath, so the arrow keys, the wheel and screen readers work as in any
 /// list; each line is drawn in memory first, so one that changes every second
 /// does not flicker.
 /// </summary>
@@ -352,6 +376,7 @@ internal sealed class TransferListBox : ListBox
 {
     private readonly FileIcons _icons = new();
     private int _hot = -1;
+    private int _measuredWidth = -1;
 
     public TransferListBox()
     {
@@ -365,34 +390,48 @@ internal sealed class TransferListBox : ListBox
     /// <summary>A line was clicked, or Enter pressed on it.</summary>
     public event Action<Transfer>? Chosen;
 
+    /// <summary>The lines were measured anew (others, another width or scale): see <see cref="HeightOfLines"/>.</summary>
+    public event Action? Measured;
+
     /// <summary>A line of the list, and the heading above the first of each part.</summary>
-    internal sealed record Row(Transfer Transfer, string? Heading)
+    /// <param name="NotSynced">A file or folder that could not be synced: its folder is said too.</param>
+    internal sealed record Row(Transfer Transfer, string? Heading, bool NotSynced = false)
     {
         // What a screen reader says.
         public override string ToString() =>
-            $"{Transfer.Name}, {Describe(Transfer, DateTimeOffset.Now)}{(DescribeRetry(Transfer, DateTimeOffset.Now) is { } retry ? $" {retry}." : "")}";
+            $"{Transfer.Name}, {Describe(Transfer, DateTimeOffset.Now)}{(NoteOf(this, DateTimeOffset.Now) is { } note ? $" {note}." : "")}";
     }
 
     internal IEnumerable<Row> Rows => Items.Cast<Row>();
 
-    public void ShowTransfers(TransferList? transfers)
+    /// <param name="notSynced">
+    /// The files and folders that could not be synced, newest first: shown
+    /// first, as failed lines, and not again among the recent ones.
+    /// </param>
+    /// <param name="headings">A heading above each part; without, where the list has one of its own.</param>
+    public void ShowTransfers(TransferList? transfers, IReadOnlyList<NotSyncedItem>? notSynced = null, bool headings = true)
     {
         var rows = new List<Row>();
+        var failing = notSynced ?? [];
+        var heading = failing.Count >= NotSyncedItem.Most ? $"Not synced: the latest {failing.Count}" : "Not synced";
+        rows.AddRange(failing.Select((item, i) => new Row(AsTransfer(item, i), headings && i == 0 ? heading : null, NotSynced: true)));
         if (transfers is not null)
         {
+            var listed = failing.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var recent = transfers.Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path)));
             rows.AddRange(transfers.Active.Select((t, i) => new Row(t, i == 0 ? "In progress" : null)));
-            rows.AddRange(transfers.Recent.Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
+            rows.AddRange(recent.Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
         }
 
         if (rows.Count == Items.Count && rows.Zip(Rows).All(p => p.First.Transfer.Id == p.Second.Transfer.Id && p.First.Heading == p.Second.Heading &&
                                                                   p.First.Transfer.State == p.Second.Transfer.State &&
-                                                                  p.First.Transfer.RetryAt is null == p.Second.Transfer.RetryAt is null))
+                                                                  HeightOf(p.First) == HeightOf(p.Second)))
         {
             // The same lines: only those that say something else are drawn again.
             for (var i = 0; i < rows.Count; i++)
             {
                 var before = (Row)Items[i]!;
-                if (before.Transfer != rows[i].Transfer)
+                if (before != rows[i])
                 {
                     SetQuietly(i, rows[i]);
                 }
@@ -405,6 +444,7 @@ internal sealed class TransferListBox : ListBox
 
         var top = TopIndex;
         BeginUpdate();
+        _measuredWidth = Width;
         Items.Clear();
         Items.AddRange([.. rows]);
         if (rows.Count > 0)
@@ -414,17 +454,28 @@ internal sealed class TransferListBox : ListBox
 
         EndUpdate();
         Invalidate();
+        Measured?.Invoke();
     }
 
-    /// <summary>Each line's height again, for another scale.</summary>
+    /// <summary>Each line's height again, for another scale or width.</summary>
     public void Remeasure()
     {
         var rows = Rows.ToArray();
         BeginUpdate();
+        _measuredWidth = Width;
         Items.Clear();
         Items.AddRange(rows);
         EndUpdate();
+        Measured?.Invoke();
     }
+
+    /// <summary>
+    /// A file or folder that could not be synced, as a line of the list: one
+    /// that failed, with what went wrong. Numbered below zero, apart from the
+    /// files on their way.
+    /// </summary>
+    internal static Transfer AsTransfer(NotSyncedItem item, int index) =>
+        new(-1 - index, TransferKind.Upload, item.Path, 0, TransferState.Failed, item.Time, Problem: item.Problem, RetryAt: item.RetryAt);
 
     /// <summary>"Uploaded to Photos, 1 min ago", "46.0 MB of 92.0 MB, 3.1 MB/s", or why it failed.</summary>
     internal static string Describe(Transfer transfer, DateTimeOffset now)
@@ -447,15 +498,36 @@ internal sealed class TransferListBox : ListBox
         }
     }
 
-    /// <summary>"Trying again in 10 min", or null when it is not.</summary>
-    internal static string? DescribeRetry(Transfer transfer, DateTimeOffset now)
+    /// <summary>
+    /// The line under what became of it, or null for none: when one that
+    /// failed is tried again, and for a file not synced, its folder:
+    /// "In Documents\Work · Trying again in 10 min".
+    /// </summary>
+    internal static string? NoteOf(Row row, DateTimeOffset now)
     {
-        if (transfer is not { State: TransferState.Failed, RetryAt: { } at })
+        var retry = DescribeRetry(row.Transfer, now);
+        if (!row.NotSynced || row.Transfer.Folder is not { Length: > 0 } folder)
+        {
+            return retry;
+        }
+
+        var where = $"In {folder.Replace('/', '\\')}";
+        return retry is null ? where : $"{where} · {retry}";
+    }
+
+    /// <summary>"Trying again in 10 min", or null when it is not.</summary>
+    internal static string? DescribeRetry(Transfer transfer, DateTimeOffset now) =>
+        transfer.State == TransferState.Failed ? DescribeRetry(transfer.RetryAt, now) : null;
+
+    /// <summary>"Trying again in 10 min" for a try at <paramref name="at"/>, or null for none.</summary>
+    internal static string? DescribeRetry(DateTimeOffset? at, DateTimeOffset now)
+    {
+        if (at is null)
         {
             return null;
         }
 
-        var left = at - now;
+        var left = at.Value - now;
         return left.TotalSeconds < 60 ? "Trying again soon"
             : left.TotalMinutes < 60 ? $"Trying again in {Math.Ceiling(left.TotalMinutes):0} min"
             : Math.Round(left.TotalHours) <= 1 ? "Trying again in 1 hour" : $"Trying again in {Math.Round(left.TotalHours):0} hours";
@@ -472,12 +544,79 @@ internal sealed class TransferListBox : ListBox
 
     private int HeadingHeight => Font.Height * 2;
 
+    /// <summary>A problem takes up to this many lines; a longer one ends in "...". Four files still fit.</summary>
+    private const int MostProblemLines = 2;
+
+    private const TextFormatFlags ProblemFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis |
+                                                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+    private int Gap => Font.Height * 3 / 4;
+
+    private int IconSize => LogicalToDeviceUnits(20);
+
+    /// <summary>How wide the words of a line are: beside the icon, to the edge less a gap.</summary>
+    private int TextWidth => ClientSize.Width - (Gap * 3) - IconSize;
+
+    /// <summary>
+    /// The lines what became of the file takes: one, but what went wrong
+    /// with one that failed is said whole, on up to <see cref="MostProblemLines"/>.
+    /// </summary>
+    internal int DescriptionLines(Transfer transfer)
+    {
+        if (transfer.State != TransferState.Failed || TextWidth <= 0)
+        {
+            return 1;
+        }
+
+        // In lines as Windows draws them, which may be a pixel higher than the font.
+        var area = new Size(TextWidth, int.MaxValue);
+        var needs = TextRenderer.MeasureText(Describe(transfer, DateTimeOffset.Now), Font, area, ProblemFlags).Height;
+        var line = Math.Max(1, TextRenderer.MeasureText("X", Font, area, ProblemFlags).Height);
+        return Math.Clamp((needs + (line / 2)) / line, 1, MostProblemLines);
+    }
+
+    /// <summary>How much higher than a plain file's a line is: a heading, a problem on more lines, a note under it.</summary>
+    internal int ExtraHeight(Row row) =>
+        (row.Heading is null ? 0 : HeadingHeight) +
+        ((DescriptionLines(row.Transfer) - 1 + (NoteOf(row, DateTimeOffset.Now) is null ? 0 : 1)) * (Font.Height + 1));
+
+    private int HeightOf(Row row) => (Font.Height * 7 / 2) + ExtraHeight(row);
+
+    /// <summary>How high the first <paramref name="count"/> lines are, at the width the list has.</summary>
+    internal int HeightOfLines(int count) => Rows.Take(count).Sum(HeightOf);
+
+    /// <summary>Wider or narrower, a problem may take another number of lines.</summary>
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (Items.Count > 0 && Width != _measuredWidth && IsHandleCreated)
+        {
+            Remeasure();
+        }
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        if (Items.Count > 0 && IsHandleCreated)
+        {
+            Remeasure();
+        }
+    }
+
+    /// <summary>Windows measures the lines as it gets them: at the width the list has now.</summary>
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        _measuredWidth = Width;
+        Measured?.Invoke();
+    }
+
     protected override void OnMeasureItem(MeasureItemEventArgs e)
     {
         if (e.Index >= 0 && e.Index < Items.Count && Items[e.Index] is Row row)
         {
-            e.ItemHeight = (Font.Height * 7 / 2) + (row.Heading is null ? 0 : HeadingHeight) +
-                           (DescribeRetry(row.Transfer, DateTimeOffset.Now) is null ? 0 : Font.Height + 1);
+            e.ItemHeight = HeightOf(row);
         }
 
         base.OnMeasureItem(e);
@@ -503,7 +642,7 @@ internal sealed class TransferListBox : ListBox
         }
 
         // Drawn in memory, where the line starts at the top: the text must keep to that.
-        var gap = Font.Height * 3 / 4;
+        var gap = Gap;
         const TextFormatFlags Flags = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
                                       TextFormatFlags.PreserveGraphicsTranslateTransform | TextFormatFlags.PreserveGraphicsClipping;
         if (row.Heading is { } heading)
@@ -524,22 +663,26 @@ internal sealed class TransferListBox : ListBox
         }
 
         var transfer = row.Transfer;
-        var icon = _icons.For(transfer.Name, LogicalToDeviceUnits(20));
+        var icon = _icons.For(transfer.Name, IconSize);
         g.DrawImage(icon, new Rectangle(bounds.Left + gap, bounds.Top + ((bounds.Height - icon.Height) / 2), icon.Width, icon.Height));
 
         var left = bounds.Left + (gap * 2) + icon.Width;
         var width = bounds.Right - left - gap;
         var line = Font.Height + 1;
         var bar = transfer is { State: TransferState.Active, Bytes: not null, Size: > 0 };
-        var retry = DescribeRetry(transfer, DateTimeOffset.Now);
-        var top = bounds.Top + ((bounds.Height - (line * (retry is null ? 2 : 3)) - (bar ? LogicalToDeviceUnits(6) : 0)) / 2);
+        var retry = NoteOf(row, DateTimeOffset.Now);
+        var lines = DescriptionLines(transfer);
+        var top = bounds.Top + ((bounds.Height - (line * (1 + lines + (retry is null ? 0 : 1))) - (bar ? LogicalToDeviceUnits(6) : 0)) / 2);
         var ink = highlighted && contrast ? SystemColors.HighlightText : SystemColors.ControlText;
         var second = highlighted && contrast ? SystemColors.HighlightText : transfer.State == TransferState.Failed ? Theme.Problem : Theme.Subtle;
         TextRenderer.DrawText(g, transfer.Name, Font, new Rectangle(left, top, width, line), ink, Flags);
-        TextRenderer.DrawText(g, Describe(transfer, DateTimeOffset.Now), Font, new Rectangle(left, top + line, width, line), second, Flags);
+        var described = new Rectangle(left, top + line, width, line * lines);
+        TextRenderer.DrawText(
+            g, Describe(transfer, DateTimeOffset.Now), Font, described, second,
+            lines > 1 ? ProblemFlags | TextFormatFlags.PreserveGraphicsTranslateTransform | TextFormatFlags.PreserveGraphicsClipping : Flags);
         if (retry is not null)
         {
-            TextRenderer.DrawText(g, retry, Font, new Rectangle(left, top + (line * 2), width, line), highlighted && contrast ? SystemColors.HighlightText : Theme.Subtle, Flags);
+            TextRenderer.DrawText(g, retry, Font, new Rectangle(left, described.Bottom, width, line), highlighted && contrast ? SystemColors.HighlightText : Theme.Subtle, Flags);
         }
 
         if (bar)

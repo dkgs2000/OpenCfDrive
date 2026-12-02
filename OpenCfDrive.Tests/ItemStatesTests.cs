@@ -209,4 +209,47 @@ public class ItemStatesTests
             Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>
+    /// The files counted as not synced are listed for the app, newest first,
+    /// each with what went wrong the last time, until they sync or are gone.
+    /// </summary>
+    [Fact]
+    public void FilesThatCouldNotSync_AreListed_WithWhatWentWrong()
+    {
+        var folder = Directory.CreateTempSubdirectory("opencfdrive-failing").FullName;
+        try
+        {
+            var a = Path.Combine(folder, "a.txt");
+            var b = Path.Combine(folder, "b.txt");
+            var c = Path.Combine(folder, "c.txt");
+            foreach (var file in new[] { a, b, c })
+            {
+                File.WriteAllText(file, "x");
+            }
+
+            using var states = new ItemStates(new RecordingWriter(), enabled: false);
+            states.CouldNotSync(a, "<html>413</html>", "Upload failed. The server answered 413 Payload Too Large.");
+            states.CouldNotSync(b, "refused");
+            states.CouldNotSync(c, "locked", "Renaming it on the server failed. Locked.");
+            Assert.Equal(
+                [(c, "Renaming it on the server failed. Locked."), (b, "refused"), (a, "Upload failed. The server answered 413 Payload Too Large.")],
+                states.NotSynced(10).Select(i => (i.LocalPath, i.Problem)));
+            Assert.Equal([c, b], states.NotSynced(2).Select(i => i.LocalPath));
+
+            // Failing again, it says why this time, and comes first.
+            states.CouldNotSync(a, "<html>507</html>", "Upload failed. The server answered 507 Insufficient Storage.");
+            var first = states.NotSynced(10)[0];
+            Assert.Equal((a, "Upload failed. The server answered 507 Insufficient Storage."), (first.LocalPath, first.Problem));
+            Assert.InRange(first.Time, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
+
+            states.Clear(b);
+            File.Delete(c);
+            Assert.Equal([a], states.NotSynced(10).Select(i => i.LocalPath));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
 }

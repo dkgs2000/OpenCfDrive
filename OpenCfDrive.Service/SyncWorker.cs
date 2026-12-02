@@ -300,7 +300,8 @@ public sealed class SyncWorker(
             _engine?.Activity ?? SyncActivity.None,
             revision,
             _engine?.FoldersKeptCurrent ?? 0,
-            _engine?.FoldersDueWithin(TimeSpan.FromMinutes(1)) ?? 0);
+            _engine?.FoldersDueWithin(TimeSpan.FromMinutes(1)) ?? 0,
+            _engine?.NotSynced() ?? []);
     }
 
     private static string Version =>

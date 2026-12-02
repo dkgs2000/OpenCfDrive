@@ -56,6 +56,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         _menu.OpenFolder.Click += (_, _) => OpenFolder();
         _menu.OpenWindow.Click += (_, _) => ShowWindow();
+        _menu.NotSynced.Click += (_, _) => ShowStatus();
         _menu.SyncNow.Click += async (_, _) => await SyncNowAsync();
         _menu.Start.Click += async (_, _) => await StartAsync();
         _menu.Stop.Click += async (_, _) => await StopAsync();
@@ -180,8 +181,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     public async Task RefreshAsync(bool probeRclone = false)
     {
+        // The files that could not be synced come with the status: read as
+        // often while the window at the icon shows them.
         var visible = _window is { Visible: true };
-        _timer.Interval = (int)(visible ? VisibleRefresh : HiddenRefresh).TotalMilliseconds;
+        _timer.Interval = (int)(visible || _flyout is { IsDisposed: false, Visible: true } ? VisibleRefresh : HiddenRefresh).TotalMilliseconds;
         try
         {
             await Monitor.RefreshAsync(
@@ -222,6 +225,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         if (_checking)
         {
             text += "\n" + CheckingText;
+        }
+        else if (indicator == DriveIndicator.Warning && snapshot.Status?.NotSynced is { Count: > 0 })
+        {
+            text += "\nClick to see which, and what went wrong.";
         }
         else if (indicator is DriveIndicator.Syncing or DriveIndicator.Offline or DriveIndicator.Warning &&
                  snapshot.Status?.Activity?.Describe() is { Length: > 0 } doing)
@@ -276,9 +283,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     }
 
     /// <summary>
-    /// A change the service told: the icon follows at once. A new state, or
-    /// a new sync problem, also reads the whole status, which says more
-    /// (and notifies the user).
+    /// A change the service told: the icon follows at once. A new state, a
+    /// new sync problem, or another number of files not synced also reads the
+    /// whole status, which says more (which files, and why) and notifies the
+    /// user.
     /// </summary>
     private void OnPulse(ServicePulse pulse)
     {
@@ -290,7 +298,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         var before = Monitor.Latest?.Status;
         Monitor.Apply(pulse);
         if (before is not null && before.ProcessId == pulse.ProcessId &&
-            (pulse.State != before.State || pulse.ProblemsReported != before.ProblemsReported))
+            (pulse.State != before.State || pulse.ProblemsReported != before.ProblemsReported ||
+             pulse.Activity.Failing != (before.Activity?.Failing ?? 0)))
         {
             _ = RefreshAsync();
         }
@@ -300,7 +309,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// Tells the user about every failure: the drive itself in trouble or
     /// offline (once per new state), and each file or folder that could not
     /// be synced (see <see cref="ProblemNotifier"/>). Clicking opens the
-    /// window, whose activity list has the details.
+    /// Status page, which lists the files not synced and the activity.
     /// </summary>
     private void NotifyProblems(DriveSnapshot snapshot)
     {
@@ -318,13 +327,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         else if (headline != _stateTold)
         {
             _stateTold = headline;
-            ShowBalloon($"OpenCfDrive: {headline}", detail, ToolTipIcon.Warning, () => ShowWindow());
+            ShowBalloon($"OpenCfDrive: {headline}", detail, ToolTipIcon.Warning, ShowStatus);
             return;
         }
 
         if (_problems.Next(snapshot.Status) is { } notice)
         {
-            ShowBalloon(notice.Title, notice.Text, ToolTipIcon.Warning, () => ShowWindow());
+            ShowBalloon(notice.Title, notice.Text, ToolTipIcon.Warning, ShowStatus);
         }
     }
 
@@ -447,6 +456,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         flyout.Show();
         flyout.Activate();
         _ = RefreshTransfersAsync();
+        _ = RefreshAsync(); // the files not synced, as they are now
     }
 
     private void CloseFlyout()
@@ -504,6 +514,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         {
             OpenFolder();
         }
+    }
+
+    /// <summary>The window's Status page: how the drive is doing, which files could not be synced and why.</summary>
+    public void ShowStatus()
+    {
+        ShowWindow();
+        _window?.ShowStatusPage();
     }
 
     public void ShowWindow(bool settings = false)

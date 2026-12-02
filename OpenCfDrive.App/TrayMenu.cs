@@ -28,14 +28,18 @@ internal sealed class TrayMenu : ContextMenuStrip
         Renderer = new TrayMenuRenderer(this);
         OpenWindow.Font = new Font(Font, FontStyle.Bold);
         InstallUpdate.Visible = false;
+        NotSynced.Visible = false;
         Items.AddRange(
         [
             _header, new ToolStripSeparator(),
-            OpenFolder, OpenWindow, new ToolStripSeparator(),
+            NotSynced, OpenFolder, OpenWindow, new ToolStripSeparator(),
             SyncNow, Start, Stop, Restart, new ToolStripSeparator(),
             OpenLog, InstallUpdate, Exit,
         ]);
     }
+
+    /// <summary>Shown while files could not be synced: the Status page lists them, and why.</summary>
+    public ToolStripMenuItem NotSynced { get; } = Item("See the files not synced", Theme.WarningGlyph);
 
     public ToolStripMenuItem OpenFolder { get; } = Item("Open the OpenCfDrive folder", Theme.FolderGlyph);
 
@@ -68,6 +72,11 @@ internal sealed class TrayMenu : ContextMenuStrip
             latest?.Settings.HasRemote == true ? latest.Remote : "OpenCfDrive",
             SystemInformation.HighContrast ? SystemColors.MenuText : MainForm.ColorOf(health),
             latest?.Indicator ?? DriveIndicator.NotSetUp);
+
+        // Only when the service says which (one from before does not).
+        var failing = Math.Max(latest?.Status?.Activity?.Failing ?? 0, latest?.Status?.NotSynced?.Count ?? 0);
+        NotSynced.Visible = latest?.Status?.NotSynced is { Count: > 0 };
+        NotSynced.Text = failing == 1 ? "See the file not synced, and why" : $"See the {failing:N0} files not synced, and why";
 
         OpenFolder.Enabled = latest is not null && Directory.Exists(latest.Settings.SyncRoot.Value);
         var running = latest?.Running ?? false;

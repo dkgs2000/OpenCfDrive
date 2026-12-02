@@ -296,6 +296,8 @@ internal sealed partial class MainForm : Form
 
     // --- showing the state ---------------------------------------------------
 
+    public void ShowStatusPage() => _statusNav.Checked = true;
+
     public void ShowSettingsPage() => _settingsNav.Checked = true;
 
     public void ShowTroubleshootingPage() => _troubleshootingNav.Checked = true;

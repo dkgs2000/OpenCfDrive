@@ -75,8 +75,8 @@ public sealed class DriveIndicatorTests
     [InlineData(0, 2, 0, 0, "Downloading 2 files.")]
     [InlineData(0, 0, 1, 0, "1 change waits for the server.")]
     [InlineData(0, 0, 2, 0, "2 changes wait for the server.")]
-    [InlineData(0, 0, 0, 1, "1 file could not be synced; Explorer marks it, and the activity list says why.")]
-    [InlineData(1, 0, 0, 2, "Sending 1 change. 2 files could not be synced; Explorer marks them, and the activity list says why.")]
+    [InlineData(0, 0, 0, 1, "1 file could not be synced.")]
+    [InlineData(1, 0, 0, 2, "Sending 1 change. 2 files could not be synced.")]
     public void Activity_IsSaidInWords(int sending, int downloading, int waiting, int failing, string expected)
     {
         Assert.Equal(expected, new SyncActivity(sending, downloading, waiting, failing).Describe());

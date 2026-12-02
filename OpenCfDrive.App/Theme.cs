@@ -74,6 +74,7 @@ internal static class Theme
     public const string DocumentGlyph = "\uE8A5";
     public const string DownloadGlyph = "\uE896";
     public const string CloseGlyph = "\uE711";
+    public const string WarningGlyph = "\uE7BA";
 
     public static Label Heading(string text, Font font) => new()
     {
