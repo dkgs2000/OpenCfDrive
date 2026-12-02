@@ -1,10 +1,5 @@
 name: Set up the build
-description: Installs the .NET SDK and, for the tests, rclone (added to PATH).
-
-inputs:
-  rclone-version:
-    description: The rclone release the tests run against.
-    default: v1.75.2
+description: Installs the .NET SDK and, for the tests, rclone's current release (added to PATH).
 
 runs:
   using: composite
@@ -13,19 +8,47 @@ runs:
       with:
         dotnet-version: 10.0.x
 
+    # The tests run against rclone's current release, the one the app
+    # downloads (RcloneDownloader), so a new rclone is tested on the next
+    # run. Asked of rclone's own server and its GitHub releases in turn.
+    - name: Find rclone's current release
+      id: rclone
+      shell: powershell
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        for ($attempt = 1; ; $attempt++) {
+          try {
+            $text = if ($attempt % 2 -eq 1) {
+              Invoke-RestMethod -Uri "https://downloads.rclone.org/version.txt" -UseBasicParsing -TimeoutSec 30
+            } else {
+              (Invoke-RestMethod -Uri "https://api.github.com/repos/rclone/rclone/releases/latest" -UseBasicParsing -TimeoutSec 30 `
+                -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }).tag_name
+            }
+            if ("$text" -notmatch "v\d+\.\d+\.\d+") { throw "No version in '$text'." }
+            $version = $Matches[0]
+            break
+          } catch {
+            Write-Host "Attempt $attempt failed: $($_.Exception.Message)"
+            if ($attempt -ge 4) { throw }
+          }
+        }
+        Write-Host "rclone's current release is $version."
+        [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
+
     # Kept between runs, so a run downloads rclone only for a new version.
-    - name: Cache rclone ${{ inputs.rclone-version }}
+    - name: Cache rclone ${{ steps.rclone.outputs.version }}
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/rclone
-        key: rclone-${{ inputs.rclone-version }}-windows-amd64
+        key: rclone-${{ steps.rclone.outputs.version }}-windows-amd64
 
-    - name: Install rclone ${{ inputs.rclone-version }}
+    - name: Install rclone ${{ steps.rclone.outputs.version }}
       shell: powershell
       # Not RCLONE_VERSION: rclone reads every RCLONE_<NAME> variable as the
       # flag --<name>, so that one makes it fail as an invalid --version.
       env:
-        WANTED_VERSION: ${{ inputs.rclone-version }}
+        WANTED_VERSION: ${{ steps.rclone.outputs.version }}
       run: |
         $target = Join-Path $env:RUNNER_TEMP "rclone"
         # Not cached (or a broken cache): downloaded. The download fails now

@@ -248,13 +248,13 @@ Two GitHub Actions workflows run on Windows runners:
   64-bit installers, set to update from this repository's releases, and
   publishes a GitHub release with them attached.
 
-`.github/actions/setup` installs the .NET SDK and a pinned rclone release for
-both.
+`.github/actions/setup` installs the .NET SDK and rclone's current release for
+both: the one the app downloads, so a new rclone release is tested on the next
+run.
 
 Dependabot (`.github/dependabot.yml`) checks the NuGet packages (the .NET tool
 in `.config/dotnet-tools.json` with them) and the actions every week, and proposes each kind's updates in one pull request, once
-a release is a week old. WiX and the rclone that CI tests against are updated
-by hand.
+a release is a week old. WiX is updated by hand.
 
 To make a release, push a version tag. Installed copies find the new release
 within 10 hours.
