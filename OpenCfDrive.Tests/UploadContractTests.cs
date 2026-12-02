@@ -811,6 +811,56 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// While a file is on its way, a program can neither write to it, save
+    /// over it from another file (as Word does), nor delete it: each is
+    /// refused, and the server gets the file as it was sent. What the program
+    /// saves once it is sent goes next. (Nextcloud lets the program write
+    /// instead, and sends the file again: "Local file changed during sync",
+    /// propagateuploadng.cpp.)
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileOnItsWay_CannotBeChanged_AndTheNextSaveIsSent()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("note.txt");
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(path, "first");
+        await first.WaitAsync(Timeout);
+
+        server.Hold();
+        var second = drive.Next("Uploaded 'note.txt'");
+        Edit(path, "second version");
+        await server.Held.Task.WaitAsync(Timeout);
+        var sending = File.ReadAllText(path);
+
+        // Another program, outside the drive, writes the file it saves over it with.
+        var saved = Path.Combine(Path.GetDirectoryName(drive.Root)!, "saved.tmp");
+        File.WriteAllText(saved, "third version");
+        Assert.NotEqual(0, TryRun($"/c echo third version> \"{path}\""));
+        Assert.NotEqual(0, TryRun($"/c move /y \"{saved}\" \"{path}\""));
+        TryRun($"/c del \"{path}\""); // its exit code says nothing either way
+        Assert.Equal(sending, File.ReadAllText(path));
+
+        server.Release();
+        await second.WaitAsync(Timeout);
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
+
+        // Saved again, now that it may be.
+        var third = drive.Next("Uploaded 'note.txt'");
+        Assert.Equal(0, TryRun($"/c move /y \"{saved}\" \"{path}\""));
+        await third.WaitAsync(Timeout);
+        Assert.Equal("third version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        Assert.Equal(3, server.Uploads.Count);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
     /// What the app lists: an upload on its way with how far it really is, a
     /// download, what ended (kept for the next run), and why one failed.
     /// </summary>
@@ -886,11 +936,14 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     /// <summary>Through another process: what a program does to a file of the drive.</summary>
     private static void Edit(string path, string content) => Run($"/c echo {content}> \"{path}\"");
 
-    private static void Run(string arguments)
+    private static void Run(string arguments) => Assert.Equal(0, TryRun(arguments));
+
+    /// <summary>Through another process, as <see cref="Run"/>, which may fail: its exit code.</summary>
+    private static int TryRun(string arguments)
     {
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { CreateNoWindow = true, UseShellExecute = false })!;
         process.WaitForExit();
-        Assert.Equal(0, process.ExitCode);
+        return process.ExitCode;
     }
 
     private static string MakeFile(string folder, string name, int size)
