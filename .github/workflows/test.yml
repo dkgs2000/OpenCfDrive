@@ -90,6 +90,17 @@ jobs:
         shell: powershell
         run: .\scripts\tests\E2E-Setup-Wsl.ps1 -Distribution opencfdrive-openssh -Folder (Join-Path $env:RUNNER_TEMP "wsl")
 
+      # The drive goes on C:, as a user's does. On D:, Windows now and then
+      # refused to attach the Cloud Files filter to the volume when the first
+      # drive was registered there (0x801F000F, "do not attach the filter to
+      # the volume at this time"), and the run had no drive. The unit tests'
+      # drives, in %TEMP% on C:, never were. Not %TEMP% itself: on these
+      # machines it is a short 8.3 path, and callbacks give the long one.
+      - name: Choose the folder
+        shell: powershell
+        run: |
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "E2E_ROOT=$(Join-Path $env:LOCALAPPDATA 'opencfdrive-e2e')`n")
+
       # With code coverage of the service (dotnet-coverage, see
       # docs/testing.md). The report is kept with the logs.
       - name: Run
@@ -100,7 +111,7 @@ jobs:
           OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'webdav-apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
           OPENCFDRIVE_E2E_WSL: ${{ matrix.backend == 'sftp-openssh' && 'opencfdrive-openssh' || '' }}
           OPENCFDRIVE_E2E_RCLONE_SFTP: ${{ matrix.backend == 'sftp-rclone' && '1' || '' }}
-        run: .\scripts\tests\E2E-Run-CI.ps1 -Mode $env:MODE -Backend $env:BACKEND -TempRoot (Join-Path $env:RUNNER_TEMP "opencfdrive-e2e") -Coverage
+        run: .\scripts\tests\E2E-Run-CI.ps1 -Mode $env:MODE -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage
 
       - name: Keep the logs
         if: always()
@@ -108,9 +119,9 @@ jobs:
         with:
           name: e2e-${{ matrix.mode }}-${{ matrix.backend }}-logs
           path: |
-            ${{ runner.temp }}/opencfdrive-e2e/*.log
-            ${{ runner.temp }}/opencfdrive-e2e/*.err
-            ${{ runner.temp }}/opencfdrive-e2e/coverage.cobertura.xml
+            ${{ env.E2E_ROOT }}/*.log
+            ${{ env.E2E_ROOT }}/*.err
+            ${{ env.E2E_ROOT }}/coverage.cobertura.xml
 
   # The unit and end-to-end coverage together on the run's summary page, to
   # find the code no test runs. Also after a failed job, with the reports the
