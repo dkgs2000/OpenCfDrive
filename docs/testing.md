@@ -101,8 +101,14 @@ nothing, so the image has to be there already:
 As with Apache, the container is paused for the scenarios that take the server
 offline, so none of them is skipped, and removed at the end. Over SFTP rclone
 makes a hash by reading the whole file, so the client uses none, and the
-scenarios expect none. CI doesn't run these two: its Windows machines can't run
-Linux containers.
+scenarios expect none.
+
+CI's Windows machines can't run Linux containers, so there both run without
+Docker:
+
+- `OPENCFDRIVE_E2E_WSL` names a WSL distribution that has OpenSSH set up as the
+  image has it. `E2E-Setup-Wsl.ps1` makes one, on WSL 1.
+- With `OPENCFDRIVE_E2E_RCLONE_SFTP` set, `sftp-rclone` is the rclone on this PC.
 
 ### Against a real server
 

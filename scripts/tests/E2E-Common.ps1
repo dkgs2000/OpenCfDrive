@@ -483,6 +483,9 @@ function Test-RcloneHealthy {
 # -Backend webdav-apache and sftp-*: the container the server runs in, "" without one.
 $script:E2EContainer = ""
 
+# -Backend sftp-openssh: the WSL distribution it runs in instead, "" without one.
+$script:E2EWsl = ""
+
 # An Apache for Windows (OPENCFDRIVE_E2E_HTTPD, its httpd.exe; CI uses the one
 # its machines come with, which cannot run Linux containers), in one process
 # of its own with only the modules WebDAV and a login need.
@@ -576,6 +579,29 @@ function Start-E2ESftp([string]$Backend, [int]$Port) {
     $run = Invoke-Native -FilePath "docker" -PassThruOutput -Arguments $containerArgs
     if ($run.ExitCode -ne 0) { throw "The SFTP server did not start in Docker: $($run.Output -join ' ')" }
     $script:E2EContainer = $name
+}
+
+# The same two without Docker, for CI, whose Windows machines cannot run Linux
+# containers.
+#   sftp-openssh  in the WSL distribution that OPENCFDRIVE_E2E_WSL names
+#                 (E2E-Setup-Wsl.ps1 makes it), set up as the image is.
+#   sftp-rclone   rclone itself, with OPENCFDRIVE_E2E_RCLONE_SFTP set.
+function Start-E2ESftpInWsl([string]$Distribution, [int]$Port) {
+    $script:E2EWsl = $Distribution
+    $start = "rm -rf /data && mkdir -p /run/sshd /data && chown demo:demo /data && exec /usr/sbin/sshd -D -e -o ListenAddress=127.0.0.1 -p $Port"
+    $script:E2EBackendProcess = Start-Process -FilePath "wsl.exe" -WindowStyle Hidden -PassThru `
+        -ArgumentList @("-d", $Distribution, "-u", "root", "--", "sh", "-c", "`"$start`"") `
+        -RedirectStandardError (Join-Path $script:E2ETempRoot "server.log")
+}
+
+function Start-E2ESftpRclone([string]$RclonePath, [int]$Port) {
+    $data = Join-Path $script:E2ETempRoot "server-data"
+    New-Item -ItemType Directory -Path $data -Force | Out-Null
+    $script:E2EBackendProcess = Start-Process -FilePath $RclonePath -WindowStyle Hidden -PassThru -ArgumentList @(
+        "serve", "sftp", "`"$data`"", "--addr", "127.0.0.1:$Port", "--user", "demo", "--pass", "demo",
+        # Its host keys are made there, not in the user's own cache.
+        "--cache-dir", "`"$(Join-Path $script:E2ETempRoot 'server-cache')`"",
+        "--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
 }
 
 # What the server keeps, from rclone's own report of its features, judged as
@@ -695,8 +721,16 @@ function Start-E2EBackend {
 
     $port = Get-FreeTcpPort
     if ($Backend -like "sftp-*") {
-        Write-E2ELog "Starting the $Backend server in Docker"
-        Start-E2ESftp $Backend $port
+        if ($Backend -eq "sftp-openssh" -and $env:OPENCFDRIVE_E2E_WSL) {
+            Write-E2ELog "Starting the $Backend server in WSL ($env:OPENCFDRIVE_E2E_WSL)"
+            Start-E2ESftpInWsl $env:OPENCFDRIVE_E2E_WSL $port
+        } elseif ($Backend -eq "sftp-rclone" -and $env:OPENCFDRIVE_E2E_RCLONE_SFTP) {
+            Write-E2ELog "Starting the $Backend server (rclone serve sftp)"
+            Start-E2ESftpRclone $RclonePath $port
+        } else {
+            Write-E2ELog "Starting the $Backend server in Docker"
+            Start-E2ESftp $Backend $port
+        }
         $script:E2EBackendUrl = "sftp://127.0.0.1:$port/"
         Write-E2ELog "$Backend endpoint: $script:E2EBackendUrl"
 
@@ -717,7 +751,9 @@ function Start-E2EBackend {
         if (-not $ready) { throw "$Backend did not become ready at $script:E2EBackendUrl" }
 
         $command = if ($Backend -eq "sftp-openssh") { @("ssh", "-V") } else { @("rclone", "version") }
-        $version = Invoke-Native -FilePath "docker" -Arguments (@("exec", $script:E2EContainer) + $command) -PassThruOutput
+        $version = if ($script:E2EContainer) { Invoke-Native -FilePath "docker" -Arguments (@("exec", $script:E2EContainer) + $command) -PassThruOutput }
+                   elseif ($script:E2EWsl) { Invoke-Native -FilePath "wsl.exe" -Arguments (@("-d", $script:E2EWsl, "--") + $command) -PassThruOutput }
+                   else { Invoke-Native -FilePath $RclonePath -Arguments @("version") -PassThruOutput }
         Write-E2ELog "$($version.Output | Select-Object -First 1)"
         Set-E2EServerFeatures
         return
@@ -786,6 +822,11 @@ function Stop-E2EBackend {
         try { Stop-Process -Id $script:E2EBackendProcess.Id -Force -ErrorAction Stop } catch { }
     }
 
+    if ($script:E2EWsl) {
+        Invoke-Native -FilePath "wsl.exe" -Arguments @("--terminate", $script:E2EWsl) | Out-Null
+        $script:E2EWsl = ""
+    }
+
     if ($script:E2EContainer) {
         $log = Invoke-Native -FilePath "docker" -Arguments @("logs", $script:E2EContainer) -PassThruOutput
         [System.IO.File]::WriteAllLines((Join-Path $script:E2ETempRoot "server.log"), [string[]]@($log.Output | ForEach-Object { "$_" }))
@@ -835,6 +876,11 @@ function Suspend-E2EBackend {
         if ((Invoke-Native -FilePath "docker" -Arguments @("pause", $script:E2EContainer)) -ne 0) { throw "The container of the server could not be paused." }
         return
     }
+    if ($script:E2EWsl) {
+        # All of its processes: each connection has its own.
+        if ((Invoke-Native -FilePath "wsl.exe" -Arguments @("-d", $script:E2EWsl, "-u", "root", "--", "pkill", "-STOP", "sshd")) -ne 0) { throw "The server in WSL could not be paused." }
+        return
+    }
     if ($null -eq $script:E2EBackendProcess) { throw "A real server cannot be taken offline by the test." }
     [void][OpenCfDriveE2E.ProcessControl]::NtSuspendProcess($script:E2EBackendProcess.Handle)
 }
@@ -842,6 +888,10 @@ function Suspend-E2EBackend {
 function Resume-E2EBackend {
     if ($script:E2EContainer) {
         if ((Invoke-Native -FilePath "docker" -Arguments @("unpause", $script:E2EContainer)) -ne 0) { throw "The container of the server could not be resumed." }
+        return
+    }
+    if ($script:E2EWsl) {
+        if ((Invoke-Native -FilePath "wsl.exe" -Arguments @("-d", $script:E2EWsl, "-u", "root", "--", "pkill", "-CONT", "sshd")) -ne 0) { throw "The server in WSL could not be resumed." }
         return
     }
     [void][OpenCfDriveE2E.ProcessControl]::NtResumeProcess($script:E2EBackendProcess.Handle)
