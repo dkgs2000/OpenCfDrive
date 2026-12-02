@@ -55,7 +55,8 @@ public sealed class ItemStates : IDisposable
     private readonly object _gate = new();
     private readonly Dictionary<string, ItemState?> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _reportedFailures = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _failing = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Failure> _failing = new(StringComparer.OrdinalIgnoreCase);
+    private long _failures;
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
@@ -90,7 +91,9 @@ public sealed class ItemStates : IDisposable
     public void ConflictCopy(string localPath) => Set(localPath, ItemState.ConflictCopy);
 
     /// <summary>A sync step failed for the file; <paramref name="reason"/> is shown as the state.</summary>
-    public void CouldNotSync(string localPath, string reason) => Set(localPath, ItemState.CouldNotSync(reason));
+    /// <param name="problem">What went wrong, for the app's list (see <see cref="NotSynced"/>); the reason when not given.</param>
+    public void CouldNotSync(string localPath, string reason, string? problem = null) =>
+        Set(localPath, ItemState.CouldNotSync(reason), problem ?? reason);
 
     /// <summary>
     /// The file reached the server, or has nothing to send: no state is shown
@@ -114,13 +117,41 @@ public sealed class ItemStates : IDisposable
         {
             lock (_gate)
             {
-                _failing.RemoveWhere(path => !File.Exists(path) && !Directory.Exists(path));
+                ForgetGone();
                 return _failing.Count;
             }
         }
     }
 
-    private void Set(string localPath, ItemState? state)
+    /// <summary>A file marked as not synced: what went wrong, and when.</summary>
+    public sealed record FailingItem(string LocalPath, string Problem, DateTimeOffset Time);
+
+    /// <summary>The files <see cref="Failing"/> counts, newest first: at most <paramref name="most"/>.</summary>
+    public IReadOnlyList<FailingItem> NotSynced(int most)
+    {
+        lock (_gate)
+        {
+            ForgetGone();
+            return _failing
+                .OrderByDescending(pair => pair.Value.Order)
+                .Take(most)
+                .Select(pair => new FailingItem(pair.Key, pair.Value.Problem, pair.Value.Time))
+                .ToList();
+        }
+    }
+
+    /// <summary>Must be called under <see cref="_gate"/>.</summary>
+    private void ForgetGone()
+    {
+        foreach (var path in _failing.Keys.Where(path => !File.Exists(path) && !Directory.Exists(path)).ToList())
+        {
+            _failing.Remove(path);
+        }
+    }
+
+    private sealed record Failure(string Problem, DateTimeOffset Time, long Order);
+
+    private void Set(string localPath, ItemState? state, string? problem = null)
     {
         if (_disposed || string.IsNullOrEmpty(localPath))
         {
@@ -130,7 +161,16 @@ public sealed class ItemStates : IDisposable
         bool changed;
         lock (_gate)
         {
-            changed = state is { Failure: true } ? _failing.Add(localPath) : _failing.Remove(localPath);
+            if (state is { Failure: true })
+            {
+                // A file that fails again says why this time.
+                changed = !_failing.ContainsKey(localPath);
+                _failing[localPath] = new Failure(problem ?? state.Value, DateTimeOffset.UtcNow, ++_failures);
+            }
+            else
+            {
+                changed = _failing.Remove(localPath);
+            }
         }
 
         if (changed)

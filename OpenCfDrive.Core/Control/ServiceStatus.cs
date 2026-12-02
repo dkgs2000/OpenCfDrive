@@ -29,7 +29,10 @@ public sealed record ServiceStatus(
     // something local), and how many of them it lists within the next minute:
     // one whose listing does not change is listed less and less often.
     int FoldersKeptCurrent = 0,
-    int FoldersDueSoon = 0)
+    int FoldersDueSoon = 0,
+    // The files and folders that could not be synced (those Activity.Failing
+    // counts), newest first, and why: no more than NotSyncedItem.Most.
+    IReadOnlyList<NotSyncedItem>? NotSynced = null)
 {
     /// <summary>
     /// This status with what <paramref name="pulse"/> says, if the pulse is
@@ -87,15 +90,35 @@ public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Wait
 
         if (Failing > 0)
         {
-            sentences.Add(
-                $"{Count(Failing, "file")} could not be synced; Explorer marks {(Failing == 1 ? "it" : "them")}, " +
-                "and the activity list says why.");
+            sentences.Add($"{Count(Failing, "file")} could not be synced.");
         }
 
         return string.Join(" ", sentences);
     }
 
     private static string Count(int count, string noun) => count == 1 ? $"1 {noun}" : $"{count:N0} {noun}s";
+}
+
+/// <summary>
+/// A file or folder whose last sync failed, and that has not synced since:
+/// Explorer marks it, and the app lists it with what went wrong.
+/// </summary>
+/// <param name="Path">In the drive, with forward slashes.</param>
+/// <param name="Problem">What went wrong, in a sentence or two: "Upload failed. The server answered 507 Insufficient Storage."</param>
+/// <param name="Time">When it failed.</param>
+/// <param name="RetryAt">When it is tried again by itself; null when it is not.</param>
+public sealed record NotSyncedItem(string Path, string Problem, DateTimeOffset Time, DateTimeOffset? RetryAt = null)
+{
+    /// <summary>How many the service lists; the count says how many there are.</summary>
+    public const int Most = 100;
+
+    /// <summary>The file's name.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Name => Path[(Path.LastIndexOf('/') + 1)..];
+
+    /// <summary>The folder it is in, or "" at the top.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Folder => Path.LastIndexOf('/') is >= 0 and var slash ? Path[..slash] : "";
 }
 
 /// <summary>

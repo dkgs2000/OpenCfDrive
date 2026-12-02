@@ -6,8 +6,9 @@ namespace OpenCfDrive.App;
 
 /// <summary>
 /// The Status page: how the drive is doing, in the notification area icon's
-/// picture and words, with what can be done about it; what the drive is and
-/// holds; and what it did lately, in a list that takes the rest of the window.
+/// picture and words, with what can be done about it; the files that could
+/// not be synced, and why; what the drive is and holds; and what it did
+/// lately, in a list that takes the rest of the window.
 /// </summary>
 internal sealed partial class MainForm
 {
@@ -30,6 +31,9 @@ internal sealed partial class MainForm
     private readonly Label _space = Theme.Text();
     private readonly Label _items = Theme.Text();
     private readonly Label _serverChecks = Theme.Text();
+    private readonly Card _notSyncedCard = new() { Padding = new Padding(1, 4, 1, 4), Visible = false };
+    private readonly TransferListBox _notSynced = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Files not synced" };
+
     private readonly Card _activityCard = new() { Padding = new Padding(1, 4, 1, 4) };
     private readonly ListView _activity = new()
     {
@@ -44,6 +48,7 @@ internal sealed partial class MainForm
     };
 
     private TableLayoutPanel _statusColumn = null!;
+    private Label _notSyncedHeading = null!;
     private (int Count, DateTimeOffset Last) _shownActivity = (-1, default);
     private bool _fittingActivity;
 
@@ -89,13 +94,22 @@ internal sealed partial class MainForm
         drive.AddRow(Theme.Caption("Items"), _items);
         drive.AddRow(Theme.Caption("Server checks"), _serverChecks);
 
+        // The files that could not be synced, while there are: which, what
+        // went wrong, where, and when it is tried again; as the window at the
+        // icon lists them. A click shows one in Explorer.
+        _notSynced.Chosen += transfer => _app.ShowItem(transfer.Path);
+        _notSynced.Measured += FitNotSynced;
+        _notSyncedCard.AddRow(_notSynced);
+        _notSyncedHeading = Heading("Not synced");
+        _notSyncedHeading.Visible = false;
+
         _activity.Columns.Add("Time");
         _activity.Columns.Add("What happened");
         _activity.SizeChanged += (_, _) => FitActivityColumns();
         UseExplorerLook(_activity);
         _activityCard.AddRow(_activity);
 
-        Add(column, _updateBar, hero, Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
+        Add(column, _updateBar, hero, _notSyncedHeading, _notSyncedCard, Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
 
         // The list takes the height the rest leaves, but keeps a few lines:
         // below that, the page scrolls.
@@ -181,7 +195,39 @@ internal sealed partial class MainForm
         _items.Text = ItemsText(snapshot.Status);
         _serverChecks.Text = ServerChecksText(snapshot.Status);
 
+        ShowNotSynced(snapshot.Status?.NotSynced ?? []);
         ShowActivity(snapshot.Status?.RecentActivity ?? []);
+    }
+
+    /// <summary>Most files the list of those not synced shows before it scrolls.</summary>
+    private const int NotSyncedShown = 3;
+
+    /// <summary>
+    /// The files that could not be synced, newest first, as the window at the
+    /// icon lists them: the name, what went wrong in red, the folder and when
+    /// it is tried again. Hidden while there are none.
+    /// </summary>
+    private void ShowNotSynced(IReadOnlyList<NotSyncedItem> items)
+    {
+        _notSyncedHeading.Visible = _notSyncedCard.Visible = items.Count > 0;
+        _notSyncedHeading.Text = items.Count >= NotSyncedItem.Most ? $"Not synced: the latest {items.Count}" : "Not synced";
+        _notSynced.ShowTransfers(null, items, headings: false);
+        FitNotSynced();
+    }
+
+    /// <summary>
+    /// As high as the first <see cref="NotSyncedShown"/> files; more scroll.
+    /// Fitted again whenever the list measures its lines anew: narrower, a
+    /// problem may take more lines (never fewer, so a page that gets a scroll
+    /// bar for it keeps it, and this ends).
+    /// </summary>
+    private void FitNotSynced()
+    {
+        var height = Math.Max(1, _notSynced.HeightOfLines(NotSyncedShown));
+        if (Math.Abs(_notSynced.Height - height) > 1)
+        {
+            _notSynced.Height = height;
+        }
     }
 
     /// <summary>"1,234 items tracked; 49.6 MB downloaded since it started", or "-" while the service isn't running.</summary>

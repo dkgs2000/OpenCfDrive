@@ -31,7 +31,9 @@ public sealed class ServiceControlTests
         Activity: new SyncActivity(Sending: 2, Downloading: 1, Failing: 1),
         Revision: 7,
         FoldersKeptCurrent: 40,
-        FoldersDueSoon: 3);
+        FoldersDueSoon: 3,
+        NotSynced: [new NotSyncedItem("Documents/report.docx", "Upload failed. The server answered 507 Insufficient Storage.",
+            new DateTimeOffset(2026, 11, 2, 10, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 2, 10, 5, 0, TimeSpan.Zero))]);
 
     private static ServicePulse Pulse(long revision, SyncActivity? activity = null) =>
         new(4242, revision, ServiceState.Syncing, "Connected.", activity ?? SyncActivity.None, ProblemsReported: 0);
@@ -79,8 +81,9 @@ public sealed class ServiceControlTests
         var status = await ServiceControl.GetStatusAsync(root, Timeout);
 
         Assert.NotNull(status);
-        Assert.Equal(expected with { RecentActivity = [] }, status with { RecentActivity = [] });
+        Assert.Equal(expected with { RecentActivity = [], NotSynced = null }, status with { RecentActivity = [], NotSynced = null });
         Assert.Equal(expected.RecentActivity, status.RecentActivity);
+        Assert.Equal(expected.NotSynced, status.NotSynced);
     }
 
     [Fact]

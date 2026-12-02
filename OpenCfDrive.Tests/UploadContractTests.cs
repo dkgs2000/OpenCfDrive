@@ -550,6 +550,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await failed.WaitAsync(Timeout);
         server.Refuses = null;
         Assert.Single(drive.Problems);
+        Assert.Contains(
+            drive.Engine.NotSynced(),
+            item => item.Path == "other.txt" && item.Problem.StartsWith("Renaming it on the server failed. ", StringComparison.Ordinal));
 
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await sent.WaitAsync(Timeout);
@@ -687,6 +690,11 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal(TransferState.Failed, line.State);
         Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, 1, 25);
 
+        // Listed for the user: what went wrong, and when it is sent again.
+        var notSynced = Assert.Single(drive.Engine.NotSynced());
+        Assert.Equal(("new.txt", line.RetryAt), (notSynced.Path, notSynced.RetryAt));
+        Assert.StartsWith("Upload failed. ", notSynced.Problem);
+
         // Not before its wait is over.
         await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
         Assert.Single(server.Uploads);
@@ -702,6 +710,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await sent.WaitAsync(Timeout);
         Assert.Equal("new", RcloneTestEnvironment.GetFile(env.WebDavUrl, "new.txt"));
         Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Empty(drive.Engine.NotSynced());
         Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
 
         // And that is the end of it.
@@ -745,6 +754,10 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Contains("413", await failed.WaitAsync(Timeout));
         var line = Assert.Single((await drive.Engine.GetTransfersAsync()).Recent);
         Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalHours, 23.9, 24);
+        var notSynced = Assert.Single(drive.Engine.NotSynced());
+        Assert.Equal(("note.txt", line.RetryAt), (notSynced.Path, notSynced.RetryAt));
+        Assert.StartsWith("Upload failed. ", notSynced.Problem);
+        Assert.Contains("413", notSynced.Problem);
         Assert.Equal(2, server.Uploads.Count); // what the server refuses is not sent again at once
         Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
 

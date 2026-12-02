@@ -62,7 +62,7 @@ public sealed class MainFormLayoutTests
                     problems.AddRange(LayoutProblems(form).Select(p => $"{where}: {p}"));
                     if (page.Text == "Status")
                     {
-                        var list = Descendants(form).OfType<ListView>().Single();
+                        var list = Descendants(form).OfType<ListView>().Single(l => l.AccessibleName == "Recent activity");
                         if (list.Height < form.Font.Height * 6)
                         {
                             problems.Add($"{where}: the activity list is {list.Height} px high, under 6 lines");
@@ -318,11 +318,12 @@ public sealed class MainFormLayoutTests
                     }
 
                     var row = flyout.List.Rows.ElementAt(i);
-                    var retry = TransferListBox.DescribeRetry(row.Transfer, DateTimeOffset.Now) is null ? 0 : line + 1;
-                    var text = new Rectangle(flyout.List.Left + (line * 3), flyout.List.Top + item.Bottom - (line * 7 / 2) - retry, line * 4, line * 3);
+                    var retry = TransferListBox.NoteOf(row, DateTimeOffset.Now) is null ? 0 : line + 1;
+                    var below = flyout.List.ExtraHeight(row with { Heading = null }); // a problem on more lines, when it is tried again
+                    var text = new Rectangle(flyout.List.Left + (line * 3), flyout.List.Top + item.Bottom - (line * 7 / 2) - below, line * 4, line * 3);
                     if (retry > 0 && !Ink(new Rectangle(text.Left, flyout.List.Top + item.Bottom - (line * 5 / 2), line * 4, line * 2)))
                     {
-                        problems.Add($"{where}: line {i} does not say when it is tried again");
+                        problems.Add($"{where}: line {i} does not say where it is or when it is tried again");
                     }
 
                     foreach (var half in new[] { text with { Height = (line * 3) / 2 }, text with { Y = text.Y + (line * 3 / 2), Height = line * 3 / 2 } })
@@ -400,6 +401,87 @@ public sealed class MainFormLayoutTests
         Assert.Equal(ended.Active.Count + ended.Recent.Count, flyout.List.Items.Count);
     });
 
+    /// <summary>
+    /// Files that could not be synced come first in the window at the icon,
+    /// each with what went wrong; one that is also a failed upload is not
+    /// listed again among the recent files. The header says to look below.
+    /// </summary>
+    [Fact]
+    public void TheFlyout_ListsTheFilesNotSynced_First_WithWhatWentWrong() => Sta.Run(() =>
+    {
+        var app = Samples.App("files not synced");
+        using var flyout = new TrayFlyout(app) { Opacity = 0 };
+        flyout.ShowSnapshot(app.Latest!);
+        flyout.ShowTransfers(Samples.Transfers());
+        flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
+        flyout.Show();
+        Application.DoEvents();
+
+        var notSynced = app.Latest!.Status!.NotSynced!;
+        Assert.Equal("OpenCfDrive: 7 files not synced. " + TrayFlyout.SeeBelow, flyout.AccessibleName);
+        Assert.Equal(["Not synced", "In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Equal(
+            notSynced.Select(i => (i.Path, TransferState.Failed, (string?)i.Problem, i.RetryAt)),
+            flyout.List.Rows.Take(notSynced.Count).Select(r => (r.Transfer.Path, r.Transfer.State, r.Transfer.Problem, r.Transfer.RetryAt)));
+        Assert.Single(flyout.List.Rows, r => r.Transfer.Path == "Backups/backup.zip");
+        Assert.Equal(notSynced.Count + Samples.Transfers().Active.Count + Samples.Transfers().Recent.Count - 1, flyout.List.Items.Count);
+
+        // Under each, its folder and when it is tried again.
+        var now = DateTimeOffset.Now;
+        Assert.Equal(
+            ["In Documents\\Work · Trying again in 10 min", null, "In Backups · Trying again in 22 hours"],
+            flyout.List.Rows.Take(3).Select(r => TransferListBox.NoteOf(r, now)));
+
+        // A long problem is said on two lines, not cut at the first.
+        var row = flyout.List.Rows.Single(r => r.Transfer.Path.EndsWith("Quarterly report with a long name.xlsx", StringComparison.Ordinal));
+        Assert.Equal(2, flyout.List.DescriptionLines(row.Transfer));
+
+        // A service from before does not say which: the header does not send below.
+        flyout.ShowSnapshot(app.Latest! with { Status = app.Latest!.Status! with { NotSynced = null } });
+        Assert.DoesNotContain(TrayFlyout.SeeBelow, flyout.AccessibleName, StringComparison.Ordinal);
+        Assert.DoesNotContain(flyout.List.Rows, r => r.Heading == "Not synced");
+
+        // Once they sync, they are no longer listed.
+        var synced = app.Latest! with { Status = app.Latest!.Status! with { Activity = SyncActivity.None, NotSynced = [] } };
+        flyout.ShowSnapshot(synced);
+        Assert.Equal(["In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+    });
+
+    /// <summary>
+    /// The Status page lists the files that could not be synced as the window
+    /// at the icon does, with what went wrong, their folder and when each is
+    /// tried again; its own heading, none in the list; as high as the first
+    /// three. It has no such list while there are none.
+    /// </summary>
+    [Fact]
+    public void TheStatusPage_ListsTheFilesNotSynced() => Sta.Run(() =>
+    {
+        static (bool Shown, string Heading, (string Path, string? Problem, string? Note, string? Heading)[] Lines, bool Fits) NotSynced(string state)
+        {
+            var app = Samples.App(state);
+            using var form = new MainForm(app) { Opacity = 0 };
+            form.PlaceOn(Screen.PrimaryScreen!);
+            form.ShowSnapshot(app.Latest!);
+            form.Show();
+            Application.DoEvents();
+            var list = Descendants(form).OfType<TransferListBox>().Single(l => l.AccessibleName == "Files not synced");
+            var heading = Descendants(form).OfType<Label>().Single(l => l.Text.StartsWith("Not synced", StringComparison.Ordinal));
+            var now = DateTimeOffset.Now;
+            return (Shown(list) && Shown(heading), heading.Text,
+                list.Rows.Select(r => (r.Transfer.Path, r.Transfer.Problem, TransferListBox.NoteOf(r, now), r.Heading)).ToArray(),
+                list.Height == list.HeightOfLines(3));
+        }
+
+        var (shown, heading, lines, fits) = NotSynced("files not synced");
+        Assert.True(shown);
+        Assert.True(fits);
+        Assert.Equal("Not synced", heading);
+        Assert.Equal(7, lines.Length);
+        Assert.Equal(("Documents/Work/report.docx", "Upload failed. The server answered 507 Insufficient Storage.", "In Documents\\Work · Trying again in 10 min", null), lines[0]);
+        Assert.Equal(("Old name", "Renaming it on the server failed. The server answered 423 Locked.", null, null), lines[1]);
+        Assert.False(NotSynced("up to date").Shown);
+    });
+
     [Theory]
     [InlineData(1800, 10, 1488, 12)] // a taskbar on top: under it, at the right
     [InlineData(1800, 1070, 1488, 576)] // at the bottom: over it
@@ -471,6 +553,29 @@ public sealed class MainFormLayoutTests
         Assert.Equal(("Not set up, OpenCfDrive", ""), Menu("not set up"));
         Assert.Equal(("rclone not found, box:", "Start syncing"), Menu("rclone not found"));
         Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing, Restart and update to 1.4.0"), Menu("update ready"));
+    });
+
+    /// <summary>While files could not be synced, the menu says so, and leads to them.</summary>
+    [Fact]
+    public void TheTrayMenu_LeadsToTheFilesNotSynced() => Sta.Run(() =>
+    {
+        static (string Header, string? NotSynced) Menu(string state)
+        {
+            var app = Samples.App(state);
+            using var menu = new TrayMenu();
+            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            return (menu.Items[0].Text!, menu.NotSynced.Available ? menu.NotSynced.Text : null);
+        }
+
+        Assert.Equal(("7 files not synced, box:", "See the 7 files not synced, and why"), Menu("files not synced"));
+        Assert.Equal(("1 file not synced, box:", "See the file not synced, and why"), Menu("own rclone"));
+        Assert.Equal(("Up to date, box:", null), Menu("up to date"));
+
+        // A service from before does not say which: nothing to lead to.
+        var older = Samples.App("files not synced");
+        using var menu = new TrayMenu();
+        menu.Show(older.Latest! with { Status = older.Latest!.Status! with { NotSynced = null } }, older.UpdateStatus, older.Busy, older.Checking);
+        Assert.False(menu.NotSynced.Available);
     });
 
     /// <summary>A screen of each scale the PC has.</summary>
@@ -608,7 +713,7 @@ public sealed class MainFormLayoutTests
         public static readonly string[] Names =
         [
             "not set up", "up to date", "syncing", "offline", "rclone not found", "own rclone", "update ready", "long names",
-            "checking the server", "rclone stopped",
+            "checking the server", "rclone stopped", "files not synced",
         ];
 
         private const string Root = @"C:\Users\someone\OpenCfDrive";
@@ -651,6 +756,7 @@ public sealed class MainFormLayoutTests
                 "syncing" => new SyncActivity(Sending: 3, Downloading: 1),
                 "offline" => new SyncActivity(Waiting: 2),
                 "up to date" or "update ready" or "long names" or "checking the server" => SyncActivity.None,
+                "files not synced" => new SyncActivity(Failing: 7),
                 _ => new SyncActivity(Failing: 1),
             };
             var status = running
@@ -683,7 +789,8 @@ public sealed class MainFormLayoutTests
                     Activity: activity,
                     Revision: 3,
                     FoldersKeptCurrent: 1240,
-                    FoldersDueSoon: 37)
+                    FoldersDueSoon: 37,
+                    NotSynced: NotSynced().Take(activity.Failing).ToList())
                 : null;
 
             var update = state == "update ready"
@@ -716,6 +823,23 @@ public sealed class MainFormLayoutTests
                         97 - i, TransferKind.Upload, $"Documents/A folder with a long name/a file whose name is rather long as well {i}.docx",
                         20_000, TransferState.Done, now.AddHours(-3 - i), 20_000)),
                 ]);
+        }
+
+        /// <summary>Files that could not be synced, newest first: a failed upload among them.</summary>
+        private static IEnumerable<NotSyncedItem> NotSynced()
+        {
+            var now = DateTimeOffset.Now;
+            yield return new NotSyncedItem("Documents/Work/report.docx", "Upload failed. The server answered 507 Insufficient Storage.",
+                now.AddMinutes(-2), now.AddMinutes(9.5));
+            yield return new NotSyncedItem("Old name", "Renaming it on the server failed. The server answered 423 Locked.", now.AddMinutes(-5));
+            yield return new NotSyncedItem("Backups/backup.zip", "Upload failed. The server answered 413 Payload Too Large.", now.AddHours(-2), now.AddHours(22));
+            yield return new NotSyncedItem(
+                "Documents/A folder with a long name/Quarterly report with a long name.xlsx",
+                "Upload failed. Access to the path 'Quarterly report with a long name.xlsx' is denied, as another program or a setting keeps it from being read.",
+                now.AddHours(-3), now.AddMinutes(1));
+            yield return new NotSyncedItem("Photos/New album", "Creating the folder on the server failed. The server answered 403 Forbidden.", now.AddHours(-4));
+            yield return new NotSyncedItem("notes.txt", "Upload failed. The server answered 500 Internal Server Error.", now.AddHours(-5), now.AddHours(1));
+            yield return new NotSyncedItem("Photos/IMG_2042.jpg", "Upload failed. The server answered 413 Payload Too Large.", now.AddHours(-6), now.AddHours(20));
         }
 
         private static List<ActivityEntry> Activity(int count) => Enumerable.Range(0, count)
@@ -798,6 +922,10 @@ public sealed class MainFormLayoutTests
                     // process has chosen, the thread is made aware all the same.
                     Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
                     SetThreadDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+
+                    // What a window's code throws fails the test, instead of
+                    // a dialog on the screen that waits for someone.
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
                     action();
                 }
                 catch (Exception ex)

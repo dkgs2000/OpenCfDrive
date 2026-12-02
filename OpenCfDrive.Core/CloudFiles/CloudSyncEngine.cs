@@ -327,6 +327,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly UploadRetries _retries = new();
 
     /// <summary>
+    /// The files and folders that could not be synced (those
+    /// <see cref="Activity"/> counts as failing), newest first, at most
+    /// <paramref name="most"/>: what went wrong, and when one is sent again.
+    /// </summary>
+    public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) =>
+        _itemStates.NotSynced(most)
+            .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath)))
+            .ToList();
+
+    /// <summary>
     /// What failed before and is due goes with this run as any other change,
     /// so what the server has meanwhile is looked at first. One that another
     /// program holds open only once it opens: that asks the disk alone.
@@ -1277,7 +1287,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var move in plan.Moves)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await StepAsync(move.From, $"Rename propagation failed for '{move.RemotePath}'", async () =>
+                await StepAsync(move.From, $"Rename propagation failed for '{move.RemotePath}'", "Renaming it on the server failed.", async () =>
                 {
                     if (!await RenameRemoteAsync(move.RemotePath, move.NewLocalPath, move.Source).ConfigureAwait(false))
                     {
@@ -1305,13 +1315,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 cancellationToken.ThrowIfCancellationRequested();
                 var remotePath = delete.IsDirectory ? delete.RemotePath.TrimEnd('/') + "/" : delete.RemotePath;
                 ForgetNotSent(delete.LocalPath);
-                await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", () => HandleRemoteDeleteAsync(remotePath)).ConfigureAwait(false);
+                await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", "Deleting it on the server failed.", () => HandleRemoteDeleteAsync(remotePath)).ConfigureAwait(false);
             }
 
             while (folders.TryDequeue(out var folder))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await StepAsync(folder.From, $"Upload failed for folder '{RelativeOf(folder.LocalPath)}'", async () =>
+                await StepAsync(folder.From, $"Upload failed for folder '{RelativeOf(folder.LocalPath)}'", "Creating the folder on the server failed.", async () =>
                 {
                     foreach (var inside in await CreateRemoteFolderAsync(folder.LocalPath).ConfigureAwait(false))
                     {
@@ -1326,7 +1336,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 await slots.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await StepAsync(upload.From, $"Upload failed for '{upload.LocalPath}'", async () =>
+                    await StepAsync(upload.From, $"Upload failed for '{upload.LocalPath}'", "Upload failed.", async () =>
                     {
                         try
                         {
@@ -1387,8 +1397,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// failed for any reason but an unreachable server. A failure is shown on
     /// the file (except while offline, when it is still waiting to upload).
     /// </summary>
+    /// <param name="failure">What failed, for the log.</param>
+    /// <param name="failed">What failed, for the user: "Upload failed."</param>
     /// <param name="sent">The file or folder the step sends: tried again later if it fails.</param>
-    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, Func<Task> step, string? sent = null)
+    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, string failed, Func<Task> step, string? sent = null)
     {
         try
         {
@@ -1431,6 +1443,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _log?.Invoke($"'{RelativeOf(sent)}' is tried again in {retry.Wait}.");
             }
 
+            // Marked before it is told: the app, told, lists them.
+            var problem = $"{failed} {ProblemText.Reason(ex.Message)}";
+            foreach (var localPath in ChangedPaths(from).Append(sent ?? "").Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (File.Exists(localPath) || Directory.Exists(localPath))
+                {
+                    _itemStates.CouldNotSync(localPath, ex.Message, problem);
+                }
+            }
+
             if (told)
             {
                 _log?.Invoke($"{failure}, again: {ex.Message}");
@@ -1438,14 +1460,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             else
             {
                 ReportProblem($"{failure}: {ex.Message}");
-            }
-
-            foreach (var localPath in ChangedPaths(from).Append(sent ?? "").Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                if (File.Exists(localPath) || Directory.Exists(localPath))
-                {
-                    _itemStates.CouldNotSync(localPath, ex.Message);
-                }
             }
         }
 

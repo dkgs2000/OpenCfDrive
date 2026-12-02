@@ -96,8 +96,12 @@ internal sealed record DriveSnapshot(
             return (Health.Good, "Syncing", activity.Describe());
         }
 
+        // The Status page lists them (a service from before that does not say which).
+        var listed = status.NotSynced is { Count: > 0 }
+            ? activity.Failing == 1 ? " See below what went wrong." : " See below which, and what went wrong."
+            : "";
         return activity.Failing > 0
-            ? (Health.Busy, activity.Failing == 1 ? "1 file not synced" : $"{activity.Failing:N0} files not synced", activity.Describe())
+            ? (Health.Busy, activity.Failing == 1 ? "1 file not synced" : $"{activity.Failing:N0} files not synced", activity.Describe() + listed)
             : (Health.Good, "Up to date", status.Detail);
     }
 
