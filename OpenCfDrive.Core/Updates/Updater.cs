@@ -33,7 +33,7 @@ public sealed record UpdateStatus(
 /// Keeps OpenCfDrive up to date from the repository's GitHub releases, the way
 /// Nextcloud's desktop client updates itself on Windows (src/gui/updater/
 /// ocupdater.cpp): it checks 3 s after the app starts and then every 10 hours
-/// (unless automatic checks are off), downloads a newer version's installer
+/// by the clock, standby included (unless automatic checks are off), downloads a newer version's installer
 /// in the background, and says it is ready; installing it runs the installer,
 /// which replaces the app, and opens the app again. On the next start it tells
 /// whether the install worked and removes the installer.
@@ -51,6 +51,15 @@ public sealed class Updater : IDisposable
     /// <summary>...and then every updateCheckInterval, 10 hours by default.</summary>
     public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(10);
 
+    /// <summary>
+    /// The longest the timer waits before it looks at the clock again. While
+    /// the PC is in Modern Standby, Windows freezes the app and its timers
+    /// stop: a timer set for the whole 10 hours would count only the hours
+    /// the PC is awake. So the next check is kept as a time of day, and a
+    /// check that fell due during standby runs within this long of waking.
+    /// </summary>
+    public static readonly TimeSpan LongestWait = TimeSpan.FromMinutes(1);
+
     /// <summary>Nextcloud's OCUpdater gives the update server 30 s to answer.</summary>
     private static readonly TimeSpan AnswerTimeout = TimeSpan.FromSeconds(30);
 
@@ -66,6 +75,7 @@ public sealed class Updater : IDisposable
     private readonly CancellationTokenSource _stopping = new();
     private UpdateStatus _status;
     private Task? _check;
+    private DateTimeOffset _nextCheck = DateTimeOffset.MaxValue;
 
     /// <param name="current">The running version.</param>
     /// <param name="repository">owner/name on GitHub, or null for a build that does not update itself.</param>
@@ -88,7 +98,7 @@ public sealed class Updater : IDisposable
         _time = time ?? TimeProvider.System;
         _http = new HttpClient(handler ?? new HttpClientHandler(), disposeHandler: true) { Timeout = TimeSpan.FromMinutes(10) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd($"OpenCfDrive/{GitHubReleases.Format(Current)}");
-        _timer = _time.CreateTimer(_ => Check(manual: false), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _timer = _time.CreateTimer(_ => OnTimer(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _status = _repository is null
             ? new UpdateStatus(UpdateStage.Unavailable, "This build does not update itself: only release builds know where their releases are.")
             : unavailable is not null
@@ -163,7 +173,22 @@ public sealed class Updater : IDisposable
             }
         }
 
-        _timer.Change(FirstCheckAfter, Timeout.InfiniteTimeSpan);
+        lock (_gate)
+        {
+            ScheduleCheck(FirstCheckAfter);
+        }
+    }
+
+    /// <summary>When the next scheduled check is due (as a time of day), or null before <see cref="Start"/>.</summary>
+    public DateTimeOffset? NextCheck
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _nextCheck == DateTimeOffset.MaxValue ? null : _nextCheck;
+            }
+        }
     }
 
     /// <summary>Asks GitHub now, whatever the setting, and downloads a newer version.</summary>
@@ -249,13 +274,55 @@ public sealed class Updater : IDisposable
 
             if (scheduled)
             {
-                _timer.Change(CheckInterval, Timeout.InfiniteTimeSpan);
+                ScheduleCheck(CheckInterval);
                 return Task.CompletedTask;
             }
 
             _check = Task.Run(RunCheckAsync);
             return _check;
         }
+    }
+
+    /// <summary>
+    /// The timer: the scheduled check once its time has come, else the timer
+    /// waits again (see <see cref="LongestWait"/>).
+    /// </summary>
+    private void OnTimer()
+    {
+        lock (_gate)
+        {
+            if (_stopping.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var now = _time.GetUtcNow();
+            if (now < _nextCheck)
+            {
+                Arm(now);
+                return;
+            }
+        }
+
+        Check(manual: false);
+    }
+
+    /// <summary>The next scheduled check, <paramref name="after"/> from now. Called under <see cref="_gate"/>.</summary>
+    private void ScheduleCheck(TimeSpan after)
+    {
+        var now = _time.GetUtcNow();
+        _nextCheck = now + after;
+        Arm(now);
+    }
+
+    /// <summary>
+    /// Sets the timer for the next check, or for <see cref="LongestWait"/> if
+    /// that is sooner. Called under <see cref="_gate"/>.
+    /// </summary>
+    private void Arm(DateTimeOffset now)
+    {
+        var wait = _nextCheck - now;
+        _timer.Change(wait < TimeSpan.Zero ? TimeSpan.Zero : wait < LongestWait ? wait : LongestWait, Timeout.InfiniteTimeSpan);
     }
 
     private bool Automatic()
@@ -357,7 +424,7 @@ public sealed class Updater : IDisposable
             {
                 if (!_stopping.IsCancellationRequested)
                 {
-                    _timer.Change(CheckInterval, Timeout.InfiniteTimeSpan);
+                    ScheduleCheck(CheckInterval);
                 }
             }
         }

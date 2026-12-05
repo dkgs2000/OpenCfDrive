@@ -243,15 +243,64 @@ public sealed class UpdaterTests : IDisposable
 
         updater.Start();
         Assert.Equal(Updater.FirstCheckAfter, _time.DueIn);
+        Assert.Equal(_time.GetUtcNow() + Updater.FirstCheckAfter, updater.NextCheck);
 
-        await FireAndWaitAsync();
+        await CheckWhenDueAsync(updater);
         Assert.Equal(1, _github.Requests);
         Assert.Equal(UpdateStage.UpToDate, updater.Status.Stage);
-        Assert.Equal(Updater.CheckInterval, _time.DueIn);
+        Assert.Equal(_time.GetUtcNow() + Updater.CheckInterval, updater.NextCheck);
 
+        await CheckWhenDueAsync(updater);
+        Assert.Equal(2, _github.Requests);
+        Assert.Equal(_time.GetUtcNow() + Updater.CheckInterval, updater.NextCheck);
+    }
+
+    [Fact]
+    public async Task Schedule_TheTimerLooksAtTheClock_AndAsksOnlyOnceTheTimeHasCome()
+    {
+        _github.Publish("v0.1.0", [1]);
+        using var updater = NewUpdater();
+        updater.Start();
+        await CheckWhenDueAsync(updater);
+
+        // The timer never waits the whole 10 hours, only a minute at a time.
+        Assert.Equal(Updater.LongestWait, _time.DueIn);
+        _time.Pass(Updater.CheckInterval - TimeSpan.FromMinutes(1.5));
+        await FireAndWaitAsync();
+        Assert.Equal(1, _github.Requests);
+        Assert.Equal(Updater.LongestWait, _time.DueIn);
+
+        // The last half minute: the timer is set for just that long.
+        _time.Pass(Updater.LongestWait);
+        await FireAndWaitAsync();
+        Assert.Equal(1, _github.Requests);
+        Assert.Equal(TimeSpan.FromSeconds(30), _time.DueIn);
+
+        _time.Pass(TimeSpan.FromSeconds(30));
         await FireAndWaitAsync();
         Assert.Equal(2, _github.Requests);
-        Assert.Equal(Updater.CheckInterval, _time.DueIn);
+    }
+
+    [Fact]
+    public async Task Schedule_ACheckDueWhileThePCWasInStandby_RunsWhenItWakes()
+    {
+        // In Modern Standby Windows freezes the app, and its timers stop with
+        // it: here the day passes while the timer does not fire.
+        _github.Publish("v0.1.0", [1]);
+        using var updater = NewUpdater();
+        updater.Start();
+        await CheckWhenDueAsync(updater);
+        Assert.Equal(1, _github.Requests);
+
+        _time.Pass(TimeSpan.FromHours(14));
+
+        // Awake again, the timer fires within a minute of the app's own time,
+        // and the check that fell due during standby runs at once.
+        Assert.True(_time.DueIn <= Updater.LongestWait);
+        _github.Publish("v0.2.0", [1, 2]);
+        await FireAndWaitAsync();
+        Assert.Equal(UpdateStage.Ready, updater.Status.Stage);
+        Assert.Equal(_time.GetUtcNow() + Updater.CheckInterval, updater.NextCheck);
     }
 
     [Fact]
@@ -262,11 +311,11 @@ public sealed class UpdaterTests : IDisposable
         using var updater = NewUpdater();
         updater.Start();
 
-        await FireAndWaitAsync();
+        await CheckWhenDueAsync(updater);
 
         Assert.Equal(0, _github.Requests);
         Assert.Equal(UpdateStage.NotChecked, updater.Status.Stage);
-        Assert.Equal(Updater.CheckInterval, _time.DueIn);
+        Assert.Equal(_time.GetUtcNow() + Updater.CheckInterval, updater.NextCheck);
 
         // Asking by hand still works.
         await updater.CheckNowAsync();
@@ -279,11 +328,11 @@ public sealed class UpdaterTests : IDisposable
         _github.Publish("v0.2.0", [1]);
         using var updater = NewUpdater();
         updater.Start();
-        await FireAndWaitAsync();
+        await CheckWhenDueAsync(updater);
         Assert.Equal(UpdateStage.Ready, updater.Status.Stage);
         var requests = _github.Requests;
 
-        await FireAndWaitAsync();
+        await CheckWhenDueAsync(updater);
 
         Assert.Equal(requests, _github.Requests);
         Assert.Equal(UpdateStage.Ready, updater.Status.Stage);
@@ -299,6 +348,7 @@ public sealed class UpdaterTests : IDisposable
 
         Assert.Equal(UpdateStage.Unavailable, updater.Status.Stage);
         Assert.Null(_time.DueIn);
+        Assert.Null(updater.NextCheck);
         Assert.Equal(0, _github.Requests);
     }
 
@@ -313,7 +363,14 @@ public sealed class UpdaterTests : IDisposable
             start.ArgumentList[^1]);
     }
 
-    /// <summary>Fires the timer and waits until the check it started has scheduled the next one.</summary>
+    /// <summary>Lets the time of the next check come, then fires the timer and waits as <see cref="FireAndWaitAsync"/> does.</summary>
+    private async Task CheckWhenDueAsync(Updater updater)
+    {
+        _time.Pass(updater.NextCheck!.Value - _time.GetUtcNow());
+        await FireAndWaitAsync();
+    }
+
+    /// <summary>Fires the timer and waits until it is set again: by a check it started, or to wait some more.</summary>
     private async Task FireAndWaitAsync()
     {
         var scheduled = _time.NextSchedule();

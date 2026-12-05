@@ -314,8 +314,9 @@ OpenCfDrive's last check and its upload, the upload overwrites it.
 The installed app updates itself from this project's GitHub releases:
 
 1. It checks for a new release 3 seconds after it starts, then every 10 hours,
-   unless **Check for new versions** is off. **Check for updates** on the
-   About page checks right away.
+   unless **Check for new versions** is off. Time asleep counts: if a check
+   falls due while the computer sleeps, it runs within a minute of waking.
+   **Check for updates** on the About page checks right away.
 2. A new version downloads in the background into
    `%LOCALAPPDATA%\OpenCfDrive\updates`, and is checked against the size and
    SHA-256 that GitHub lists for it.
