@@ -1,13 +1,15 @@
 <Project Sdk="WixToolset.Sdk/5.0.2">
   <!--
-    The .exe installer: a 64-bit WiX bootstrapper that installs the MSI.
-    Built by installer\Build-Installer.ps1, which passes Version and MsiPath.
+    The .exe installer: a WiX bootstrapper that installs the MSI, built for
+    the MSI's platform (InstallerPlatform: x64 or arm64). Built by
+    installer\Build-Installer.ps1, which passes Version, InstallerPlatform
+    and MsiPath.
   -->
   <PropertyGroup>
     <OutputType>Bundle</OutputType>
     <Version Condition="'$(Version)' == ''">0.0.0</Version>
-    <OutputName>OpenCfDrive-$(Version)-x64-setup</OutputName>
-    <InstallerPlatform>x64</InstallerPlatform>
+    <InstallerPlatform Condition="'$(InstallerPlatform)' == ''">x64</InstallerPlatform>
+    <OutputName>OpenCfDrive-$(Version)-$(InstallerPlatform)-setup</OutputName>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</RepoRoot>
     <DefineConstants>Version=$(Version);MsiPath=$(MsiPath);RepoRoot=$(RepoRoot)</DefineConstants>
   </PropertyGroup>

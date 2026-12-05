@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -27,8 +28,14 @@ public static partial class GitHubReleases
     /// attaches, not the bare MSI. It upgrades an install made with either:
     /// an older setup in place, and an MSI by taking it over. The MSI run
     /// over a setup's install would leave the old setup listed in Apps too.
+    /// For this build's own architecture: an x64 install stays x64, also on
+    /// an ARM PC (where Windows runs it emulated), and an arm64 one arm64.
     /// </summary>
-    public static string InstallerName(Version version) => $"OpenCfDrive-{Format(version)}-x64-setup.exe";
+    public static string InstallerName(Version version) => InstallerName(version, RuntimeInformation.ProcessArchitecture);
+
+    /// <summary>The setup .exe for <paramref name="architecture"/>: arm64, or x64 for anything else.</summary>
+    public static string InstallerName(Version version, Architecture architecture) =>
+        $"OpenCfDrive-{Format(version)}-{(architecture == Architecture.Arm64 ? "arm64" : "x64")}-setup.exe";
 
     /// <summary>A version as releases name it: three numbers.</summary>
     public static string Format(Version version) => $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
@@ -50,9 +57,13 @@ public static partial class GitHubReleases
         return Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
     }
 
-    /// <summary>Reads a release from GitHub's JSON.</summary>
+    /// <summary>Reads a release from GitHub's JSON, with the installer for this build's architecture.</summary>
     /// <exception cref="InvalidDataException">Not a release, or its tag is not a version.</exception>
-    public static AppRelease Parse(string json)
+    public static AppRelease Parse(string json) => Parse(json, RuntimeInformation.ProcessArchitecture);
+
+    /// <summary>Reads a release from GitHub's JSON, with the installer for <paramref name="architecture"/>.</summary>
+    /// <exception cref="InvalidDataException">Not a release, or its tag is not a version.</exception>
+    public static AppRelease Parse(string json, Architecture architecture)
     {
         try
         {
@@ -65,7 +76,7 @@ public static partial class GitHubReleases
             ReleaseAsset? installer = null;
             if (root.TryGetProperty("assets", out var assets))
             {
-                var name = InstallerName(version);
+                var name = InstallerName(version, architecture);
                 foreach (var asset in assets.EnumerateArray())
                 {
                     if (asset.GetProperty("name").GetString() == name)

@@ -26,12 +26,14 @@ when something goes wrong. The [README](../README.md) has the short version.
 ## Installing
 
 Each [release](https://github.com/dkgs2000/OpenCfDrive/releases/latest) comes
-with two installers:
+with two installers, for each kind of processor: `x64` for most PCs (Intel and
+AMD), and `arm64` for PCs with an ARM processor (Windows on ARM). **Settings →
+System → About** shows which you have, under **System type**.
 
-- `OpenCfDrive-<version>-x64-setup.exe`, the recommended one, which updates
-  itself later.
-- `OpenCfDrive-<version>-x64.msi`, a plain Windows Installer package. The `.exe`
-  installs this same MSI.
+- `OpenCfDrive-<version>-x64-setup.exe` (or `-arm64-setup.exe`), the
+  recommended one, which updates itself later.
+- `OpenCfDrive-<version>-x64.msi` (or `-arm64.msi`), a plain Windows Installer
+  package. The `.exe` installs this same MSI.
 
 Both install for your user only, into `%LOCALAPPDATA%\Programs\OpenCfDrive`.
 They need no administrator rights, add an **OpenCfDrive** entry to the Start

@@ -51,7 +51,8 @@ You need **64-bit Windows 10 (version 2004 or later) or Windows 11**.
 
 1. **Download** `OpenCfDrive-<version>-x64-setup.exe` from the
    [latest release](https://github.com/dkgs2000/OpenCfDrive/releases/latest)
-   and run it. The installers aren't code-signed yet, so SmartScreen may warn
+   and run it. On a PC with an ARM processor, take
+   `OpenCfDrive-<version>-arm64-setup.exe` instead. The installers aren't code-signed yet, so SmartScreen may warn
    you. Choose **More info → Run anyway**.
 2. **Set up your remote in rclone**, if you haven't already. The `rclone config`
    wizard asks for your server's details, or opens your browser so you can
@@ -104,6 +105,8 @@ the `.exe` and `.msi` installers into `.\artifacts`, run:
 ```powershell
 .\installer\Build-Installer.ps1 -Version 1.2.3
 ```
+
+That builds them for x64; add `-Architecture x64, arm64` for ARM too.
 
 For tests, the project layout and how releases are made, see the
 [development guide](docs/development.md).

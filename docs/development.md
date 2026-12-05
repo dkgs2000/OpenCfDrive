@@ -187,14 +187,21 @@ touching data.
 ```powershell
 .\installer\Build-Installer.ps1 -Version 1.2.3                          # both installers, into .\artifacts
 .\installer\Build-Installer.ps1 -Version 1.2.3 -Repository owner/name   # ...that update from that repository's releases
+.\installer\Build-Installer.ps1 -Version 1.2.3 -Architecture x64, arm64 # for x64 and for Windows on ARM, as a release does
 ```
 
 The script publishes the app and the service self-contained, each as a single
 compressed file, then packages them with the WiX Toolset v5 (MS-RL license),
-which the build restores from NuGet. It produces:
+which the build restores from NuGet. It produces, for each architecture (`x64`
+unless `-Architecture` says otherwise, or `arm64`):
 
-- `OpenCfDrive-<version>-x64.msi`, the Windows Installer package;
-- `OpenCfDrive-<version>-x64-setup.exe`, a bootstrapper that installs the MSI.
+- `OpenCfDrive-<version>-<arch>.msi`, the Windows Installer package;
+- `OpenCfDrive-<version>-<arch>-setup.exe`, a bootstrapper that installs the MSI.
+
+The arm64 ones are built on any PC (the programs are published for `win-arm64`,
+and WiX builds an arm64 package and bootstrapper). CI builds both on every run
+and installs each, starts its programs and removes it again on its own kind of
+Windows (`scripts\tests\Test-Installer.ps1`).
 
 Both install per user into `%LOCALAPPDATA%\Programs\OpenCfDrive`, with no
 administrator rights. On an upgrade or uninstall, the MSI first closes the
@@ -218,8 +225,9 @@ was built from, the way Nextcloud's desktop client does on Windows
 - It asks GitHub for the latest release (not drafts or pre-releases) 3 s after
   it starts and then every 10 hours, unless `CheckForUpdates` is off. **Check
   for updates** on the About page asks at once either way.
-- A newer version's setup (`OpenCfDrive-<version>-x64-setup.exe`) downloads in
-  the background into `%LOCALAPPDATA%\OpenCfDrive\updates` and must match the
+- A newer version's setup for the app's own architecture
+  (`OpenCfDrive-<version>-x64-setup.exe`, or `-arm64-setup.exe`; an x64 install
+  on an ARM PC stays x64) downloads in the background into `%LOCALAPPDATA%\OpenCfDrive\updates` and must match the
   size and SHA-256 that GitHub lists for it. The updater uses the setup rather
   than the MSI because it upgrades an install made with either. The MSI run over
   a setup's install would leave the old version listed in Apps.
