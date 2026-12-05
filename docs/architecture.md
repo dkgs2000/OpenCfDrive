@@ -40,7 +40,10 @@ SQLite state in %LOCALAPPDATA%\OpenCfDrive\state
   unless the user runs one.
 - **`OpenCfDrive.App`** is the notification area app. It edits the settings,
   starts and stops the service, shows its status and asks it to sync now
-  over a named pipe, and updates itself. Its icon shows the drive's state,
+  over a named pipe, and updates itself. It starts the service again when it
+  crashes, at most three times an hour. It tells a crash by the exit code
+  (`ServiceRestarts`): a negative one, except -1 (what `Process.Kill` gives,
+  as for the installer's `--stop`) and Ctrl+C's 0xC000013A. Its icon shows the drive's state,
   which the service sends over the same pipe as it changes (see
   [The notification area icon](#the-notification-area-icon)).
 - **`OpenCfDrive.Core`** holds everything shared: the interop, the sync
