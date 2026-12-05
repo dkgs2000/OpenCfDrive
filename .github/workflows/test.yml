@@ -40,6 +40,27 @@ jobs:
         shell: powershell
         run: .\scripts\tests\CI-CrashDumps.ps1 -Setup -Folder (Join-Path $env:RUNNER_TEMP "crash-dumps") -Program testhost.exe
 
+      # TEMPORARY, to see a crash kept end to end: a stand-in named
+      # testhost.exe that ends with a fail-fast. Removed before merging.
+      - name: Crash a stand-in for the test host
+        shell: powershell
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP "stand-in"
+          New-Item -ItemType Directory -Path $folder -Force | Out-Null
+          $exe = Join-Path $folder "testhost.exe"
+          Add-Type -OutputType ConsoleApplication -OutputAssembly $exe -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class StandIn
+          {
+              [DllImport("kernel32.dll")]
+              private static extern void RaiseFailFastException(IntPtr record, IntPtr context, uint flags);
+              public static void Main() { RaiseFailFastException(IntPtr.Zero, IntPtr.Zero, 0); }
+          }
+          '@
+          $process = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+          $process.WaitForExit()
+
       # With code coverage (coverage.runsettings), summed up on the run's
       # summary page. The report itself is kept with the results.
       - name: Test
