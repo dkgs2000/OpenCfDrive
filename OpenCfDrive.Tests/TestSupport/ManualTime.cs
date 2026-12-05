@@ -4,12 +4,32 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// A clock whose timers fire only when the test says so, and which signals
 /// when a timer is next scheduled. Timers are numbered in the order they were
 /// created; <see cref="DueIn"/> and <see cref="Fire()"/> are for the first.
+/// The time of day moves only by <see cref="Pass"/>, which fires no timer:
+/// like an app that Windows froze while the PC was in standby.
 /// </summary>
 internal sealed class ManualTime : TimeProvider
 {
     private readonly object _gate = new();
     private readonly List<ManualTimer> _timers = [];
     private TaskCompletionSource? _scheduled;
+    private DateTimeOffset _now = new(2026, 1, 1, 8, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow()
+    {
+        lock (_gate)
+        {
+            return _now;
+        }
+    }
+
+    /// <summary>Moves the time of day on by <paramref name="time"/>, firing no timer.</summary>
+    public void Pass(TimeSpan time)
+    {
+        lock (_gate)
+        {
+            _now += time;
+        }
+    }
 
     /// <summary>When the first timer is due, or null while it is off.</summary>
     public TimeSpan? DueIn => DueInFor(0);

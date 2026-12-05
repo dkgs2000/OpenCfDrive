@@ -224,7 +224,11 @@ was built from, the way Nextcloud's desktop client does on Windows
 (`src/gui/updater/ocupdater.cpp`).
 
 - It asks GitHub for the latest release (not drafts or pre-releases) 3 s after
-  it starts and then every 10 hours, unless `CheckForUpdates` is off. **Check
+  it starts and then every 10 hours by the clock, unless `CheckForUpdates` is
+  off. In Modern Standby Windows freezes the app and its timers stop, so the
+  next check is kept as a time of day and the timer looks at the clock at
+  least once a minute (`Updater.LongestWait`): a check that fell due during
+  standby runs within a minute of waking. **Check
   for updates** on the About page asks at once either way.
 - A newer version's setup for the app's own architecture
   (`OpenCfDrive-<version>-x64-setup.exe`, or `-arm64-setup.exe`; an x64 install
@@ -271,7 +275,7 @@ in `.config/dotnet-tools.json` with them) and the actions every week, and propos
 a release is a week old. WiX is updated by hand.
 
 To make a release, push a version tag. Installed copies find the new release
-within 10 hours.
+within 10 hours, or within a minute of waking if their PC slept meanwhile.
 
 ```powershell
 git tag v1.2.3
