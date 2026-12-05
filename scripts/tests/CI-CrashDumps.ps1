@@ -65,7 +65,8 @@ if ($Setup) {
     New-ItemProperty -Path $wer -Name Disabled -Value 0 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -Path $wer -Name DontShowUI -Value 1 -PropertyType DWord -Force | Out-Null
     $policy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting"
-    if ((Get-ItemProperty -Path $policy -Name Disabled -ErrorAction SilentlyContinue).Disabled -eq 1) {
+    $values = Get-ItemProperty -Path $policy -ErrorAction SilentlyContinue
+    if ($null -ne $values -and $values.PSObject.Properties["Disabled"] -and $values.Disabled -eq 1) {
         Set-ItemProperty -Path $policy -Name Disabled -Value 0
     }
     if ((Get-Service -Name WerSvc).StartType -eq "Disabled") {
@@ -117,9 +118,14 @@ $dumps =@(Get-ChildItem -LiteralPath $Folder -Filter *.dmp -File -ErrorAction Si
 
 # What Windows logged: Application Error (1000) names the program, the faulting
 # module and the exception code; .NET Runtime (1026) the exception and its
-# stack. Every one on this machine is this job's (crash-probe's excepted).
-$events = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000, 1026 } -ErrorAction SilentlyContinue |
-    Where-Object { $_.Message -notmatch "crash-probe" } | Sort-Object TimeCreated)
+# stack. (.NET Runtime's 1000 is not a crash: it is what a program logs as a
+# warning, the service's own included.) Every one on this machine is this
+# job's (crash-probe's excepted).
+$events = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = "Application Error", ".NET Runtime"; Id = 1000, 1026 } -ErrorAction SilentlyContinue |
+    Where-Object {
+        (($_.ProviderName -eq "Application Error" -and $_.Id -eq 1000) -or ($_.ProviderName -eq ".NET Runtime" -and $_.Id -eq 1026)) -and
+        $_.Message -notmatch "crash-probe"
+    } | Sort-Object TimeCreated)
 foreach ($event in $events) {
     Write-Host "--- $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) $($event.ProviderName) ($($event.Id))"
     Write-Host $event.Message
