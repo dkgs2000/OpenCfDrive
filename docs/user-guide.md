@@ -140,6 +140,12 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   app, and syncing carries on in the background.
 - The installed app **starts when you sign in** to Windows. You can turn that
   off in Settings.
+- **If the sync service crashes,** the app starts it again at once and tells
+  you. After three such restarts within an hour it leaves the service stopped
+  and tells you; start it again from the menu. A service you stop, or that
+  the installer stops, stays stopped. The app's error log (see
+  [Where things are kept](#where-things-are-kept)) notes each crash with
+  Windows' code for it. While the app is closed, nothing restarts the service.
 - **A notification tells you about every problem:** a file or folder that
   couldn't be synced (with the server's answer, for example "413 Payload Too
   Large" from a server that refuses big uploads), a download that failed, and

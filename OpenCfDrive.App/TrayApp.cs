@@ -38,6 +38,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private readonly TrayIcons _icons = new(SystemInformation.SmallIconSize);
     private readonly CancellationTokenSource _closing = new();
     private readonly UpdateNotifier _updateNotices;
+    private readonly ServiceRestarts _restarts = new();
+    private readonly ServiceWatch _service = new();
+    private int _serviceLookedAt;
     private string? _stateTold;
     private DriveIndicator? _indicatorShown;
     private MainForm? _window;
@@ -103,6 +106,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         Monitor.Updated += OnUpdated;
         Monitor.Pulsed += ShowOnTray;
+        _service.Ended += exitCode => _ui.Post(async _ => await OnServiceEndedAsync(exitCode), null);
         _timer.Interval = (int)HiddenRefresh.TotalMilliseconds;
         _timer.Tick += async (_, _) => await RefreshAsync();
         _timer.Start();
@@ -203,6 +207,67 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _window?.ShowSnapshot(snapshot);
         NotifyProblems(snapshot);
         Watch(snapshot);
+        Follow(snapshot);
+    }
+
+    /// <summary>
+    /// Follows a running service the app did not start itself (it was
+    /// running before the app), to learn how it ends; one the app starts is
+    /// followed from its start (<see cref="StartServiceAsync"/>).
+    /// </summary>
+    private void Follow(DriveSnapshot snapshot)
+    {
+        if (_exiting || snapshot.Status is not { } status ||
+            status.ProcessId == _service.ProcessId || status.ProcessId == _serviceLookedAt)
+        {
+            return;
+        }
+
+        _serviceLookedAt = status.ProcessId;
+        if (SyncService.Open(status.ProcessId) is { } process)
+        {
+            _service.Follow(process);
+        }
+    }
+
+    /// <summary>Starts the drive's service, and follows it once it runs.</summary>
+    private Task<string?> StartServiceAsync(string syncRoot) => SyncService.StartAsync(syncRoot, _service.Follow);
+
+    /// <summary>
+    /// The service ended. A crash (see <see cref="ServiceRestarts.IsCrash"/>)
+    /// starts it again and says so, unless it keeps crashing. A stop someone
+    /// asked for is left alone, as is any end during the app's own start,
+    /// stop or save, which starts the service again itself where it should.
+    /// </summary>
+    private async Task OnServiceEndedAsync(int exitCode)
+    {
+        _serviceLookedAt = 0;
+        if (_exiting || _busy || !ServiceRestarts.IsCrash(exitCode) ||
+            Monitor.Latest is not { SettingsProblem: null, Settings.HasRemote: true } latest)
+        {
+            return;
+        }
+
+        var crash = ServiceRestarts.Describe(exitCode);
+        if (!_restarts.TryRestart(DateTime.UtcNow))
+        {
+            CrashLog.Write($"The sync service crashed ({crash}). Not started again: it crashed {ServiceRestarts.MaxRestarts} times within an hour before.");
+            ShowBalloon(
+                "OpenCfDrive: the sync service keeps crashing",
+                $"It crashed again ({crash}), so it was left stopped. Start it again from the menu.",
+                ToolTipIcon.Warning,
+                ShowStatus);
+            await RefreshAsync();
+            return;
+        }
+
+        CrashLog.Write($"The sync service crashed ({crash}). Starting it again.");
+        ShowBalloon(
+            "OpenCfDrive: syncing started again",
+            $"The sync service crashed ({crash}) and was started again.",
+            ToolTipIcon.Warning,
+            ShowStatus);
+        await RunAsync("Starting again", () => StartServiceAsync(latest.Settings.SyncRoot.Value));
     }
 
     /// <summary>
@@ -562,7 +627,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             return;
         }
 
-        await RunAsync("Starting", () => SyncService.StartAsync(latest.Settings.SyncRoot.Value));
+        await RunAsync("Starting", () => StartServiceAsync(latest.Settings.SyncRoot.Value));
     }
 
     public async Task StopAsync()
@@ -585,7 +650,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
 
         var root = latest.Settings.SyncRoot.Value;
-        await RunAsync("Restarting", async () => await SyncService.StopAsync(root) ?? await SyncService.StartAsync(root));
+        await RunAsync("Restarting", async () => await SyncService.StopAsync(root) ?? await StartServiceAsync(root));
     }
 
     /// <summary>
@@ -750,7 +815,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             return syncChanged && after.HasRemote
-                ? await SyncService.StartAsync(after.SyncRoot.Value)
+                ? await StartServiceAsync(after.SyncRoot.Value)
                 : null;
         }, report: false);
     }
@@ -782,8 +847,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
             var root = latest.Settings.SyncRoot.Value;
             return latest.Status?.Rclone?.State is "NotFound" or "Failed"
-                ? await SyncService.StopAsync(root) ?? await SyncService.StartAsync(root)
-                : latest.Running ? null : await SyncService.StartAsync(root);
+                ? await SyncService.StopAsync(root) ?? await StartServiceAsync(root)
+                : latest.Running ? null : await StartServiceAsync(root);
         }, report: false);
     }
 
@@ -912,6 +977,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _exiting = true;
         _closing.Cancel();
         _timer.Stop();
+        _service.Dispose();
         Updates.Dispose();
         _window?.CloseForExit();
         _tray.Visible = false;

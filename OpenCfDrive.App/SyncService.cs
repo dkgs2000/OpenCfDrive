@@ -43,7 +43,8 @@ internal static class SyncService
     }
 
     /// <summary>Starts the service and waits until it runs; returns why not otherwise.</summary>
-    public static async Task<string?> StartAsync(string syncRoot)
+    /// <param name="running">Gets the service's process once it runs, to keep.</param>
+    public static async Task<string?> StartAsync(string syncRoot, Action<Process>? running = null)
     {
         if (ServiceControl.IsRunning(syncRoot))
         {
@@ -71,13 +72,20 @@ internal static class SyncService
             return $"{ExeName} could not be started: {ex.Message}";
         }
 
-        using (process)
+        var kept = false;
+        try
         {
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
             while (DateTime.UtcNow < deadline)
             {
                 if (ServiceControl.IsRunning(syncRoot))
                 {
+                    if (running is not null)
+                    {
+                        running(process);
+                        kept = true;
+                    }
+
                     return null;
                 }
 
@@ -87,6 +95,13 @@ internal static class SyncService
                 }
 
                 await Task.Delay(200);
+            }
+        }
+        finally
+        {
+            if (!kept)
+            {
+                process.Dispose();
             }
         }
 
@@ -122,6 +137,30 @@ internal static class SyncService
         return await WaitUntilStoppedAsync(syncRoot, process, TimeSpan.FromSeconds(10))
             ? null
             : "The service did not stop.";
+    }
+
+    /// <summary>
+    /// The running service's process, to learn how it ends; null if it is
+    /// gone, or its id now belongs to another program.
+    /// </summary>
+    public static Process? Open(int processId)
+    {
+        var process = ProcessById(processId);
+        try
+        {
+            if (process is not null &&
+                string.Equals(process.ProcessName, Path.GetFileNameWithoutExtension(ExeName), StringComparison.OrdinalIgnoreCase))
+            {
+                return process;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // It ended meanwhile.
+        }
+
+        process?.Dispose();
+        return null;
     }
 
     private static Process? ProcessById(int id)
