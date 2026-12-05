@@ -332,6 +332,14 @@ On CI, the Test workflow runs the suite in all six combinations (cloud and mock,
 on WebDAV, S3 and Apache) and keeps each
 job's logs as an artifact (see [Development](development.md#ci-and-releases)).
 
+If the service, the mock or the unit tests' host crashes on CI, the job keeps a
+full dump of it (`scripts\tests\CI-CrashDumps.ps1`, through Windows Error
+Reporting's LocalDumps) with that build, as the `crash-dumps-<job>` artifact,
+and prints what Windows logged: the faulting module and exception code, and for
+.NET the exception and its stack. Each job first crashes a probe on purpose to
+check that dumps are written, and warns on the run if they are not. The service
+now and then dies on CI without a word in its logs; this is how to see why.
+
 ## Code coverage
 
 Coverage is there to find code that no test runs. There's no minimum to reach,
