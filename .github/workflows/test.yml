@@ -6,6 +6,8 @@ name: Test
 # And as against a user's own server (-Backend remote, cloud mode only), in each
 # of its ways. The servers are local processes: Apache comes with the runner,
 # and OpenSSH runs on Ubuntu in WSL 1, since it cannot run Linux containers.
+# And the installers: both built (x64 and arm64), and the x64 one installed,
+# run and removed. Tests run on x64 only; arm64 is only built.
 
 on:
   push:
@@ -136,9 +138,15 @@ jobs:
       # The test jobs' checkout path, so the reports' file paths match.
       - uses: actions/checkout@v7
 
-      # Every artifact of this run, each in a folder of its name.
+      # The test jobs' artifacts, each in a folder of its name (not the
+      # installers).
       - uses: actions/download-artifact@v8
         with:
+          pattern: unit-test-results
+          path: artifacts
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: e2e-*
           path: artifacts
 
       - name: Sum up the coverage
@@ -148,3 +156,53 @@ jobs:
             -Path "Unit=artifacts\unit-test-results", "E2E=artifacts\e2e-*"
           $summary
           [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n")
+
+  # The installers, built as a release builds them. Named apart from the
+  # release's own artifact, since a release runs these jobs first.
+  installers:
+    name: Build the installers
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        shell: powershell
+        run: .\installer\Build-Installer.ps1 -Version 0.0.1 -Architecture x64, arm64 -OutputDir installers
+
+      - name: Keep the installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-installers
+          path: installers/*
+
+  # The x64 one installed, its programs started, and removed again.
+  install:
+    name: Install and remove
+    needs: installers
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-installers
+          path: installers
+
+      - name: Install, run and remove
+        shell: powershell
+        run: |
+          .\scripts\tests\Test-Installer.ps1 -Setup installers\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64 `
+            -LogFolder (Join-Path $env:RUNNER_TEMP "installer-logs")
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-logs
+          path: ${{ runner.temp }}/installer-logs

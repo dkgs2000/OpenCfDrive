@@ -1,9 +1,9 @@
 name: Release
 
-# Builds the 64-bit installers (.msi and .exe) and publishes them as a GitHub
-# release, after every test has passed. Runs when a version tag is pushed
-# (git tag v1.2.3, git push origin v1.2.3), or by hand with a version, which
-# then tags the current commit.
+# Builds the installers (.msi and .exe, for x64 and for arm64: Windows on ARM)
+# and publishes them as a GitHub release, after every test has passed. Runs
+# when a version tag is pushed (git tag v1.2.3, git push origin v1.2.3), or by
+# hand with a version, which then tags the current commit.
 
 on:
   push:
@@ -52,7 +52,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           REPOSITORY: ${{ github.repository }}
-        run: .\installer\Build-Installer.ps1 -Version $env:VERSION -Repository $env:REPOSITORY -OutputDir artifacts
+        run: .\installer\Build-Installer.ps1 -Version $env:VERSION -Repository $env:REPOSITORY -OutputDir artifacts -Architecture x64, arm64
 
       - name: Keep the installers
         uses: actions/upload-artifact@v7
