@@ -199,9 +199,10 @@ unless `-Architecture` says otherwise, or `arm64`):
 - `OpenCfDrive-<version>-<arch>-setup.exe`, a bootstrapper that installs the MSI.
 
 The arm64 ones are built on any PC (the programs are published for `win-arm64`,
-and WiX builds an arm64 package and bootstrapper). CI builds both on every run
-and installs each, starts its programs and removes it again on its own kind of
-Windows (`scripts\tests\Test-Installer.ps1`).
+and WiX builds an arm64 package and bootstrapper). CI builds both on every run,
+and installs the x64 one, starts its programs and removes it again
+(`scripts\tests\Test-Installer.ps1`). Tests run on x64 only; arm64 is only
+built.
 
 Both install per user into `%LOCALAPPDATA%\Programs\OpenCfDrive`, with no
 administrator rights. On an upgrade or uninstall, the MSI first closes the

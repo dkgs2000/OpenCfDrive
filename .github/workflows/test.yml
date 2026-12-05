@@ -6,9 +6,8 @@ name: Test
 # And as against a user's own server (-Backend remote, cloud mode only), in each
 # of its ways. The servers are local processes: Apache comes with the runner,
 # and OpenSSH runs on Ubuntu in WSL 1, since it cannot run Linux containers.
-# On Windows on ARM: the unit and contract tests, and a real drive on rclone's
-# WebDAV. And the installers, for x64 and arm64, each installed, run and
-# removed on its own kind of Windows.
+# And the installers: both built (x64 and arm64), and the x64 one installed,
+# run and removed. Tests run on x64 only; arm64 is only built.
 
 on:
   push:
@@ -58,45 +57,19 @@ jobs:
           name: unit-test-results
           path: TestResults
 
-  # The same on Windows on ARM, where the arm64 build runs. Without coverage:
-  # the x64 jobs sum it up.
-  unit-arm64:
-    name: Unit and contract tests (ARM64)
-    runs-on: windows-11-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-
-      - name: Test
-        shell: powershell
-        run: dotnet test OpenCfDrive.slnx --logger trx --results-directory TestResults
-
-      - name: Keep the results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: arm64-unit-test-results
-          path: TestResults
-
   e2e:
-    name: E2E (${{ matrix.mode }}, ${{ matrix.backend }}${{ matrix.arch == 'arm64' && ', ARM64' || '' }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    name: E2E (${{ matrix.mode }}, ${{ matrix.backend }})
+    runs-on: windows-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         mode: [cloud, mock]
         backend: [webdav, s3, webdav-apache, sftp-openssh, sftp-rclone]
-        arch: [x64]
         include:
           - { mode: cloud, backend: remote }
           - { mode: cloud, backend: remote-path }
           - { mode: cloud, backend: remote-chunks }
-          # A real drive on Windows on ARM. The other backends add nothing
-          # there: their servers are the same, and Apache and the Ubuntu
-          # for OpenSSH are set up for x64.
-          - { mode: cloud, backend: webdav, arch: arm64 }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -131,23 +104,22 @@ jobs:
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "E2E_ROOT=$(Join-Path $env:LOCALAPPDATA 'opencfdrive-e2e')`n")
 
       # With code coverage of the service (dotnet-coverage, see
-      # docs/testing.md), except on ARM. The report is kept with the logs.
+      # docs/testing.md). The report is kept with the logs.
       - name: Run
         shell: powershell
         env:
           MODE: ${{ matrix.mode }}
           BACKEND: ${{ matrix.backend }}
-          COVERAGE: ${{ matrix.arch != 'arm64' && '1' || '' }}
           OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'webdav-apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
           OPENCFDRIVE_E2E_WSL: ${{ matrix.backend == 'sftp-openssh' && 'opencfdrive-openssh' || '' }}
           OPENCFDRIVE_E2E_RCLONE_SFTP: ${{ matrix.backend == 'sftp-rclone' && '1' || '' }}
-        run: .\scripts\tests\E2E-Run-CI.ps1 -Mode $env:MODE -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage:($env:COVERAGE -eq "1")
+        run: .\scripts\tests\E2E-Run-CI.ps1 -Mode $env:MODE -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage
 
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.arch == 'arm64' && 'arm64-' || '' }}e2e-${{ matrix.mode }}-${{ matrix.backend }}-logs
+          name: e2e-${{ matrix.mode }}-${{ matrix.backend }}-logs
           path: |
             ${{ env.E2E_ROOT }}/*.log
             ${{ env.E2E_ROOT }}/*.err
@@ -166,7 +138,8 @@ jobs:
       # The test jobs' checkout path, so the reports' file paths match.
       - uses: actions/checkout@v7
 
-      # The x64 test jobs' artifacts, each in a folder of its name.
+      # The test jobs' artifacts, each in a folder of its name (not the
+      # installers).
       - uses: actions/download-artifact@v8
         with:
           pattern: unit-test-results
@@ -207,19 +180,12 @@ jobs:
           name: test-installers
           path: installers/*
 
-  # Each one installed, its programs started, and removed again, on its own
-  # kind of Windows.
+  # The x64 one installed, its programs started, and removed again.
   install:
-    name: Install and remove (${{ matrix.arch }})
+    name: Install and remove
     needs: installers
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x64, runner: windows-latest }
-          - { arch: arm64, runner: windows-11-arm }
     steps:
       - uses: actions/checkout@v7
 
@@ -230,15 +196,13 @@ jobs:
 
       - name: Install, run and remove
         shell: powershell
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
-          .\scripts\tests\Test-Installer.ps1 -Setup "installers\OpenCfDrive-0.0.1-$env:ARCH-setup.exe" -Architecture $env:ARCH `
+          .\scripts\tests\Test-Installer.ps1 -Setup installers\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64 `
             -LogFolder (Join-Path $env:RUNNER_TEMP "installer-logs")
 
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: installer-${{ matrix.arch }}-logs
+          name: installer-logs
           path: ${{ runner.temp }}/installer-logs

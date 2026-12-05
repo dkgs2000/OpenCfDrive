@@ -1,9 +1,9 @@
 # Installs a setup .exe the way a user does, checks what it put on disk and
 # that the installed programs start, then removes it again and checks that
-# nothing is left. CI (.github/workflows/test.yml) runs it for each
-# architecture on its own kind of Windows: x64, and arm64 on Windows on ARM.
+# nothing is left. CI (.github/workflows/test.yml) runs it for the x64
+# installer; the arm64 one is only built.
 #
-#   .\scripts\tests\Test-Installer.ps1 -Setup .\artifacts\OpenCfDrive-0.0.1-arm64-setup.exe -Architecture arm64
+#   .\scripts\tests\Test-Installer.ps1 -Setup .\artifacts\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64
 #
 # It installs into the user's own %LOCALAPPDATA%\Programs\OpenCfDrive: run it
 # only where OpenCfDrive is not installed (a CI machine).
