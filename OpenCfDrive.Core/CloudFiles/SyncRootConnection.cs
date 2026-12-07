@@ -41,14 +41,27 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ListDirectory? _listDirectory;
     private readonly PrepareDownload? _prepareDownload;
     private readonly ServerConnection? _server;
+    private readonly TimeProvider _time;
 
     /// <summary>
-    /// How long a folder's remote listing may take before the shell is
-    /// answered from what is already local. Offline usually means rclone is
-    /// up but cannot reach the server, and it keeps retrying; without a limit
-    /// the shell would wait for the platform's 60 s timeout and show an error.
+    /// How long Windows' request for a folder waits for its listing. Windows
+    /// gives up on the request after 60 s; what is listed by then still has
+    /// time to be handed over. A listing still not done is not dropped: it
+    /// goes on, up to <see cref="BackgroundListingLimit"/>, and fills the
+    /// folder when it ends (a folder of 10,000 files can take a slow server
+    /// longer than this, issue #33).
     /// </summary>
-    public static readonly TimeSpan ListingTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan ListingLimit = TimeSpan.FromSeconds(50);
+
+    /// <summary>
+    /// How long a folder's listing may take in all, as any listing nobody
+    /// waits on: Nextcloud's network timeout (5 min). A slow listing is not
+    /// taken for a server that is gone: one with no answer after
+    /// <see cref="ServerConnection.CheckAfter"/> has the server checked, and
+    /// only no answer to that puts the drive offline (see
+    /// <see cref="ServerConnection.RunAsync{T}"/>).
+    /// </summary>
+    public static readonly TimeSpan BackgroundListingLimit = TimeSpan.FromMinutes(5);
 
     /// <summary>A listing answered without the server this slowly is logged.</summary>
     private static readonly TimeSpan SlowAnswer = TimeSpan.FromSeconds(1);
@@ -57,6 +70,11 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastListed = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _listedOk = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _listingGates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Listings Windows stopped waiting for, which go on (see <see cref="ListingLimit"/>).</summary>
+    private readonly ConcurrentDictionary<string, RunningListing> _stillListing = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly Action<string> _folderChanged;
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly List<CF_CALLBACK> _callbackRoots = [];
     // Full local path -> downloads of it under way; gone at none.
@@ -130,6 +148,11 @@ public sealed class SyncRootConnection : IDisposable
     /// Whether the server answers. While it does not, listings show what is
     /// local and downloads fail at once instead of waiting on the network.
     /// </param>
+    /// <param name="time">The clock listings are timed by; tests drive it by hand.</param>
+    /// <param name="folderChanged">
+    /// Tells Explorer a folder's contents changed, after placeholders are put
+    /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
+    /// </param>
     public SyncRootConnection(
         SqliteMetadataStore store,
         RcloneServeClient serve,
@@ -140,8 +163,12 @@ public sealed class SyncRootConnection : IDisposable
         TimeSpan? listingReuseWindow = null,
         ServerConnection? server = null,
         PrepareDownload? prepareDownload = null,
-        Action<string>? problem = null)
+        Action<string>? problem = null,
+        TimeProvider? time = null,
+        Action<string>? folderChanged = null)
     {
+        _time = time ?? TimeProvider.System;
+        _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _store = store;
         _serve = serve;
         _log = log;
@@ -671,11 +698,13 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>
     /// At most one remote listing per directory per reuse window. Callbacks
     /// inside the window return nothing new: whatever the last listing found
-    /// was already transferred. A listing that fails or takes longer than
-    /// ListingTimeout also returns nothing, so the shell shows the local
-    /// entries (empty if there are none) instead of an error; if the server
-    /// could not be reached, the drive goes offline, and until it answers
-    /// again every listing shows what is local at once (see ServerConnection).
+    /// was already transferred. A listing that fails also returns nothing, so
+    /// the shell shows the local entries (empty if there are none) instead of
+    /// an error; if the server could not be reached, the drive goes offline,
+    /// and until it answers again every listing shows what is local at once
+    /// (see ServerConnection). One still not done after ListingLimit returns
+    /// nothing too, and goes on: it fills the folder when it ends, and a
+    /// request meanwhile waits for it instead of starting another.
     /// One the lister declines also returns nothing, and leaves the next
     /// request free to list.
     /// </summary>
@@ -697,9 +726,9 @@ public sealed class SyncRootConnection : IDisposable
         try
         {
             if (_lastListed.TryGetValue(directory, out var at) &&
-                DateTimeOffset.UtcNow - at < _listingReuseWindow)
+                _time.GetUtcNow() - at < _listingReuseWindow)
             {
-                return ([], false, $"tried {(DateTimeOffset.UtcNow - at).TotalMilliseconds:0} ms ago", false);
+                return ([], false, $"tried {(_time.GetUtcNow() - at).TotalMilliseconds:0} ms ago", false);
             }
 
             // Gone offline while this one waited for the gate.
@@ -708,11 +737,33 @@ public sealed class SyncRootConnection : IDisposable
                 return ([], false, "offline", WasListedBefore(directory));
             }
 
-            using var timeout = new CancellationTokenSource(ListingTimeout);
             var declined = false;
             try
             {
-                var listing = _listDirectory!(directory, localDirectory, timeout.Token).GetAwaiter().GetResult();
+                var running = _stillListing.TryGetValue(directory, out var joined)
+                    ? joined
+                    : new RunningListing(StartListing(directory, localDirectory));
+                running.Wait();
+                WaitWithin(running.Task, ListingLimit);
+                switch (running.StopWaiting())
+                {
+                    case RunningListing.Outcome.StillGoing:
+                        if (joined is null)
+                        {
+                            _stillListing[directory] = running;
+                            _ = FillWhenListedAsync(directory, localDirectory, running);
+                        }
+
+                        _log?.Invoke(
+                            $"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: still being listed after " +
+                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC; the folder fills in when the listing ends.");
+                        return ([], false, null, WasListedBefore(directory));
+                    case RunningListing.Outcome.HandedOut:
+                        return ([], false, "handed out as it ended", WasListedBefore(directory));
+                }
+
+                _stillListing.TryRemove(new KeyValuePair<string, RunningListing>(directory, running));
+                var listing = running.Task.GetAwaiter().GetResult();
                 if (listing is null)
                 {
                     declined = true;
@@ -720,21 +771,14 @@ public sealed class SyncRootConnection : IDisposable
                 }
 
                 _server?.Succeeded();
-                _listedOk[directory] = DateTimeOffset.UtcNow;
+                _listedOk[directory] = _time.GetUtcNow();
                 return (listing.Entries, listing.Listed, null, !listing.Listed);
             }
             catch (Exception ex)
             {
-                var reason = timeout.IsCancellationRequested ? $"no answer within {ListingTimeout.TotalSeconds:0} s" : ex.Message;
+                var reason = ex.Message;
                 _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: remote listing failed, showing local entries: {reason}");
-                if (!ServerConnection.IsUnreachable(ex))
-                {
-                    _problem?.Invoke($"Listing '{directory}' from the server failed, so it shows only what is on this PC: {reason}");
-                }
-                if (timeout.IsCancellationRequested || ServerConnection.IsUnreachable(ex))
-                {
-                    _server?.Failed(reason);
-                }
+                ReportFailedListing(directory, ex);
 
                 // Listed before: keep the folder populated with what is on
                 // disk instead of letting Windows ask again in a loop.
@@ -744,13 +788,201 @@ public sealed class SyncRootConnection : IDisposable
             {
                 if (!declined)
                 {
-                    _lastListed[directory] = DateTimeOffset.UtcNow;
+                    _lastListed[directory] = _time.GetUtcNow();
                 }
             }
         }
         finally
         {
             gate.Release();
+        }
+    }
+
+    /// <summary>A server that cannot be reached puts the drive offline; any other failure is a problem.</summary>
+    private void ReportFailedListing(string directory, Exception ex)
+    {
+        if (ServerConnection.IsUnreachable(ex))
+        {
+            _server?.Failed(ex.Message);
+        }
+        else
+        {
+            _problem?.Invoke($"Listing '{directory}' from the server failed, so it shows only what is on this PC: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Starts the lister on a folder Windows asked for. It may take up to
+    /// <see cref="BackgroundListingLimit"/>; a slow one has the server checked
+    /// (<see cref="ServerConnection.RunAsync{T}"/>).
+    /// </summary>
+    private Task<DirectoryListing?> StartListing(string directory, string localDirectory)
+    {
+        Task<DirectoryListing?> List(CancellationToken cancellationToken) =>
+            _listDirectory!(directory, localDirectory, cancellationToken);
+
+        return _server is { } server
+            ? server.RunAsync(List, BackgroundListingLimit, $"the listing of '{directory}'")
+            : ListWithoutServerCheckAsync();
+
+        async Task<DirectoryListing?> ListWithoutServerCheckAsync()
+        {
+            using var limit = new CancellationTokenSource(BackgroundListingLimit, _time);
+            return await List(limit.Token).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits up to <paramref name="wait"/> for <paramref name="task"/> to end, however it ends.</summary>
+    private void WaitWithin(Task task, TimeSpan wait)
+    {
+        try
+        {
+            task.WaitAsync(wait, _time).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // Not ended in time, or how it ended: read by whoever hands it out.
+        }
+    }
+
+    /// <summary>
+    /// A listing Windows stopped waiting for: once it ends, what it found is
+    /// handed out as placeholders, as the background sync hands out what the
+    /// server adds, and the folder is marked fully populated, so it opens with
+    /// them from disk. Unless a request from Windows waits for the same
+    /// listing then: that request hands it out, as any listing.
+    /// </summary>
+    private async Task FillWhenListedAsync(string directory, string localDirectory, RunningListing running)
+    {
+        DirectoryListing? listing = null;
+        Exception? failure = null;
+        try
+        {
+            listing = await running.Task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+
+        _stillListing.TryRemove(new KeyValuePair<string, RunningListing>(directory, running));
+        if (!running.TakeIfNobodyWaits() || !_connected)
+        {
+            return;
+        }
+
+        try
+        {
+            if (failure is not null)
+            {
+                _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' failed after Windows stopped waiting for it: {failure.Message}");
+                ReportFailedListing(directory, failure);
+                return;
+            }
+
+            if (listing is not { Listed: true } || !Directory.Exists(localDirectory))
+            {
+                return;
+            }
+
+            _server?.Succeeded();
+            _listedOk[directory] = _time.GetUtcNow();
+            var created = _placeholders.CreatePlaceholders(
+                localDirectory,
+                listing.Entries
+                    .Select(entry => new RcloneItemMetadata(entry.FileIdentity, entry.RelativeName, entry.Size, entry.ModifiedUtc, entry.IsDirectory))
+                    .ToList());
+            var populated = _placeholders.DisableOnDemandPopulation(localDirectory);
+
+            // A window open on the folder still shows it empty: Explorer is
+            // not told of placeholders made this way.
+            if (created.Created > 0)
+            {
+                _folderChanged(localDirectory);
+            }
+
+            _log?.Invoke(
+                $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows stopped waiting for it -> " +
+                $"{listing.Entries.Count} new, handed out as placeholders" +
+                (created.Failed > 0 ? $" ({created.Failed} could not be: {string.Join("; ", created.Errors)})" : "") +
+                (populated ? "." : "; the folder could not be marked fully populated."));
+            DirectoryListed?.Invoke(directory);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Handing out the listing of '{directory}' failed: {ex.Message}");
+            _problem?.Invoke($"Handing out the listing of '{directory}' failed, so it shows only what is on this PC: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// A folder's listing under way, whose end is handed out once: by a
+    /// request from Windows waiting for it, or, with none waiting, by
+    /// <see cref="FillWhenListedAsync"/>.
+    /// </summary>
+    private sealed class RunningListing(Task<DirectoryListing?> task)
+    {
+        private readonly object _gate = new();
+        private int _waiting;
+        private bool _taken;
+
+        public enum Outcome
+        {
+            /// <summary>Ended, and this request hands it out.</summary>
+            Mine,
+
+            /// <summary>Not ended yet.</summary>
+            StillGoing,
+
+            /// <summary>Ended, and handed out already.</summary>
+            HandedOut,
+        }
+
+        public Task<DirectoryListing?> Task => task;
+
+        /// <summary>A request from Windows starts waiting for it.</summary>
+        public void Wait()
+        {
+            lock (_gate)
+            {
+                _waiting++;
+            }
+        }
+
+        /// <summary>That request stops waiting.</summary>
+        public Outcome StopWaiting()
+        {
+            lock (_gate)
+            {
+                _waiting--;
+                if (!task.IsCompleted)
+                {
+                    return Outcome.StillGoing;
+                }
+
+                if (_taken)
+                {
+                    return Outcome.HandedOut;
+                }
+
+                _taken = true;
+                return Outcome.Mine;
+            }
+        }
+
+        /// <summary>Once it ended: true when no request waits for it, and none took it.</summary>
+        public bool TakeIfNobodyWaits()
+        {
+            lock (_gate)
+            {
+                if (_taken || _waiting > 0)
+                {
+                    return false;
+                }
+
+                _taken = true;
+                return true;
+            }
         }
     }
 
@@ -771,7 +1003,7 @@ public sealed class SyncRootConnection : IDisposable
     /// stays marked fully populated.
     /// </summary>
     private bool IsListedRecently(string directory) =>
-        _listedOk.TryGetValue(directory, out var at) && DateTimeOffset.UtcNow - at < _listingReuseWindow;
+        _listedOk.TryGetValue(directory, out var at) && _time.GetUtcNow() - at < _listingReuseWindow;
 
     /// <summary>The program whose I/O raised a callback, as "name (pid)".</summary>
     /// <summary>The file a failed callback was for, as it is on disk now, read without opening it.</summary>

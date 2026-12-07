@@ -91,6 +91,11 @@ The invariants below spell out how.
   a placeholder with on-demand population, so it is listed when opened. The
   callback must always be completed. An unanswered request blocks the shell
   until cfapi gives up after 60 s with `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`.
+  The new items' rows are written to the state database in one transaction
+  before the answer, and the database is kept as Nextcloud keeps its journal:
+  WAL, with `synchronous=NORMAL`. A commit per row, each flushed to disk, made
+  a folder of 10,000 files take 37 s to open; it now takes about 3 s, most of
+  it Windows taking the placeholders.
 - **Listed folders stay listed; the background sync keeps them current.** The
   answer sets `CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION`
   and the folder stays fully populated, as Nextcloud's and OneDrive's folders
@@ -130,25 +135,46 @@ The invariants below spell out how.
   given on-demand population again, and Windows lists it from the server when
   it is next opened. Folders never opened are not listed until they are. The
   client never relies on server notifications.
-- **Fetch from the remote, fall back to the cache.** A listing that fails, or
-  gets no answer within 10 s (offline usually means rclone is up but keeps
-  retrying an unreachable server), is answered with nothing new and no server
-  comparison. The folder then shows what is already local, so nothing local is
-  deleted; a folder never opened shows empty and stays unlisted, so it is
-  listed once the server answers.
+- **Fetch from the remote, fall back to the cache.** A listing that fails is
+  answered with nothing new and no server comparison. The folder then shows
+  what is already local, so nothing local is deleted; a folder never opened
+  shows empty and stays unlisted, so it is listed once the server answers.
+- **A slow server is not one that is gone** (`ServerConnection.RunAsync`;
+  issue #33, a folder of 10,000 files that opened empty). A listing with no
+  answer after 10 s has the server checked, as Nextcloud's
+  ConnectionValidator checks it apart from the request that is slow: a
+  request for one name in the drive's top folder (`operations/stat` with
+  `filesOnly`, which never lists a folder: a PROPFIND of depth 0 on WebDAV, a
+  HEAD on S3), so it stays small however big the folder is. No answer to it
+  within 10 s (offline usually means rclone is up but keeps retrying an
+  unreachable server): the listing is given up and the drive goes offline.
+  An answer: the listing is waited for, up to 5 min from its start
+  (Nextcloud's network timeout), in the background sync and for a folder
+  Windows opens alike. Windows' request waits 50 s of that (Windows gives up
+  at 60 s); past it the folder shows what is local for now, and the listing
+  goes on: when it ends, what it found is handed out as placeholders and the
+  folder is marked fully populated, so it opens with them. Explorer is then
+  told the folder changed (`ShellNotify`, `SHCNE_UPDATEDIR`): placeholders
+  made outside a request from Windows raise no change it sees, so a window
+  open on the folder would keep showing it empty. The background sync tells
+  it the same way of the files the server adds. A request for the
+  folder meanwhile waits for the same listing, never a second one. Past
+  5 min the listing is given up, a problem says so, and the folder is listed
+  when it is next opened; the drive stays online.
 - **Offline is a state, as in Nextcloud and OneDrive.** A request that cannot
-  reach the server (no answer in time, no connection to rclone, or rclone's
-  own network error) puts the drive offline (`ServerConnection`). Until the
-  server answers again, a folder never opened shows what is local at once
-  instead of waiting 10 s, an online-only file fails to open at once, as in
-  Nextcloud, and nothing made here is lost: the runs send nothing and every
-  local change waits, deletes and renames in the store's journal
-  (`PendingChanges`, so they survive a restart, like Nextcloud's journal), with
-  the items they change left alone by listings meanwhile. The first run once
-  the server answers sends them in one plan.
-  The server is checked again when Windows reports a network change, when the
-  drive is used, and on Nextcloud's schedule: 62 s after going offline, then
-  one more 62 s per failed check, at most 8 × 62 s. The app shows "Offline".
+  reach the server (no answer, nor to a check; no connection to rclone; or
+  rclone's own network error) puts the drive offline (`ServerConnection`).
+  Until the server answers again, a folder never opened shows what is local
+  at once instead of waiting for the server, an online-only file fails to
+  open at once, as in Nextcloud, and nothing made here is lost: the runs send
+  nothing and every local change waits, deletes and renames in the store's
+  journal (`PendingChanges`, so they survive a restart, like Nextcloud's
+  journal), with the items they change left alone by listings meanwhile. The
+  first run once the server answers sends them in one plan.
+  The server is checked again (the same request for one name) when Windows
+  reports a network change, when the drive is used, and on Nextcloud's
+  schedule: 62 s after going offline, then one more 62 s per failed check, at
+  most 8 × 62 s. The app shows "Offline".
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: edited and new files are
   uploaded, new folders created. Deletes are not taken from it: unregistering

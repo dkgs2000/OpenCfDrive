@@ -18,6 +18,8 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public class FetchPlaceholdersContractTest(ITestOutputHelper output)
 {
+    private ITestOutputHelper Output => output;
+
     [SkippableFact]
     public void FirstEnumeration_ListsTheFolder_WhichThenStaysPopulated()
     {
@@ -207,6 +209,269 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
                 // ignored
             }
         }
+    }
+
+    // Timers of the hand-driven clock in the tests below, in the order they
+    // are made: 0 is the server connection's own schedule.
+    private const int CheckAfterTimer = 1; // the listing's 10 s without an answer
+    private const int FirstOpenTimer = 2;  // Windows' request waits 50 s for it
+    private const int ListingTimer = 3;    // the listing's 5 min, made once the server answered
+    private const int SecondOpenTimer = 4; // a second request waits for the same listing
+
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// A sync root whose one folder is listed only when the test says so, on a
+    /// server that answers its checks; time is driven by hand.
+    /// </summary>
+    private sealed class SlowFolder : IDisposable
+    {
+        private readonly FetchPlaceholdersContractTest _test;
+        private readonly string _root;
+        private readonly SyncRootRegistrar _registrar = new();
+        private readonly TaskCompletionSource _listingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _checked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<string> _problem = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<SyncRootConnection.DirectoryListing?> _listed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly RcloneServeClient _serve = new("http://127.0.0.1:1", "unused:");
+        private readonly ConcurrentQueue<(string Folder, bool Partial)> _told = new();
+        private int _listings;
+
+        public SlowFolder(FetchPlaceholdersContractTest test)
+        {
+            _test = test;
+            _root = Path.Combine(Path.GetTempPath(), "opencfdrive-fetchph", Guid.NewGuid().ToString("N"));
+            SyncRoot = Path.Combine(_root, "drive");
+            Directory.CreateDirectory(SyncRoot);
+
+            Server = new ServerConnection(_ =>
+            {
+                _checked.TrySetResult();
+                return Task.CompletedTask;
+            }, TimeSpan.FromSeconds(10), test.Output.WriteLine, Time);
+
+            var store = new SqliteMetadataStore(Path.Combine(_root, "state.db"));
+            store.Initialize();
+            Assert.True(_registrar.Register(SyncRoot, Guid.NewGuid(), Guid.NewGuid()).Success);
+            Connection = new SyncRootConnection(
+                store, _serve, test.Output.WriteLine, listDirectory: ListDirectory, server: Server,
+                problem: problem => _problem.TrySetResult(problem), time: Time,
+                folderChanged: folder => _told.Enqueue((folder, Placeholders.QueryState(folder).Partial)));
+            Assert.True(Connection.Connect(SyncRoot), "CfConnectSyncRoot failed.");
+            Assert.True(Placeholders.EnableOnDemandPopulation(SyncRoot));
+        }
+
+        public string SyncRoot { get; }
+
+        public ManualTime Time { get; } = new();
+
+        public ServerConnection Server { get; }
+
+        public SyncRootConnection Connection { get; }
+
+        public CloudPlaceholderService Placeholders { get; } = new();
+
+        public int Listings => Volatile.Read(ref _listings);
+
+        public Task<string> Problem => _problem.Task;
+
+        /// <summary>The folders Explorer was told changed, and whether each was still partially populated then.</summary>
+        public IReadOnlyList<(string Folder, bool Partial)> Told => _told.ToArray();
+
+        private Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _listings);
+            _listingStarted.TrySetResult();
+            return _listed.Task.WaitAsync(cancellationToken);
+        }
+
+        /// <summary>Opens the folder from another process, as Explorer does.</summary>
+        public Task<List<string>> Open() => Task.Run(() => _test.Enumerate(SyncRoot));
+
+        /// <summary>Opens the folder, and waits 10 s for its listing: the server is checked, and answers.</summary>
+        public async Task<Task<List<string>>> OpenAndCheckAsync()
+        {
+            var opened = Open();
+            await _listingStarted.Task.WaitAsync(Wait);
+            await Time.Scheduled(CheckAfterTimer).WaitAsync(Wait);
+            Time.Fire(CheckAfterTimer);
+            await _checked.Task.WaitAsync(Wait);
+            return opened;
+        }
+
+        /// <summary>Waits until the listing is given its 5 min, and checks that it is.</summary>
+        public async Task ListingGetsFiveMinutesAsync()
+        {
+            await Time.Scheduled(ListingTimer).WaitAsync(Wait);
+            Assert.InRange(
+                Time.DueInFor(ListingTimer)!.Value,
+                SyncRootConnection.BackgroundListingLimit - TimeSpan.FromSeconds(10),
+                SyncRootConnection.BackgroundListingLimit);
+        }
+
+        /// <summary>Windows' request for the folder has waited <see cref="SyncRootConnection.ListingLimit"/>.</summary>
+        public async Task PassWindowsWaitAsync(int timer)
+        {
+            await Time.Scheduled(timer).WaitAsync(Wait);
+            Assert.Equal<TimeSpan?>(SyncRootConnection.ListingLimit, Time.DueInFor(timer));
+            Time.Fire(timer);
+        }
+
+        /// <summary>The server answers the listing.</summary>
+        public void Answer(params string[] names)
+        {
+            var now = DateTimeOffset.UtcNow;
+            _listed.SetResult(new SyncRootConnection.DirectoryListing(
+                names.Select(name => new PlaceholderEntry(name, false, 5, now, name)).ToList(),
+                Listed: true));
+        }
+
+        public Task NextListed()
+        {
+            var listed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Connection.DirectoryListed += _ => listed.TrySetResult();
+            return listed.Task.WaitAsync(Wait);
+        }
+
+        public bool Partial => Placeholders.QueryState(SyncRoot).Partial;
+
+        public void Dispose()
+        {
+            Connection.Disconnect();
+            Connection.Dispose();
+            _registrar.Unregister(SyncRoot);
+            Server.Dispose();
+            _serve.Dispose();
+            try
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+            catch
+            {
+                // ignored
+            }
+        }
+    }
+
+    /// <summary>
+    /// Issue #33: a folder whose listing takes the server more than 10 s is
+    /// not shown empty while the server answers. After 10 s the server is
+    /// checked with a small request; it answers, so the listing is waited for
+    /// and the folder opens with all its files, the drive still online.
+    /// </summary>
+    [SkippableFact]
+    public async Task ASlowListing_IsWaitedFor_WhileTheServerAnswers()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+        using var folder = new SlowFolder(this);
+
+        var opened = await folder.OpenAndCheckAsync();
+        await folder.ListingGetsFiveMinutesAsync();
+        folder.Answer("photo-1.jpg", "photo-2.jpg");
+        var names = await opened.WaitAsync(Wait);
+
+        Assert.Contains("photo-1.jpg", names);
+        Assert.Contains("photo-2.jpg", names);
+        Assert.True(folder.Server.IsOnline);
+        Assert.False(folder.Partial, "The listed folder must stay fully populated.");
+        Assert.Empty(folder.Told); // Windows' own request shows them
+    }
+
+    /// <summary>
+    /// A listing still not done when Windows stops waiting (50 s) goes on, as
+    /// any background listing, and fills the folder when it ends: its files
+    /// are handed out as placeholders and the folder is marked fully
+    /// populated, so it opens with them from disk without another listing.
+    /// Explorer is told the folder changed, once it is fully populated: a
+    /// window open on it shows them without a refresh, and Windows does not
+    /// ask for the folder again.
+    /// </summary>
+    [SkippableFact]
+    public async Task AListingPastWindowsWait_FillsTheFolder_WhenItEnds()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+        using var folder = new SlowFolder(this);
+
+        var opened = await folder.OpenAndCheckAsync();
+        await folder.ListingGetsFiveMinutesAsync();
+        await folder.PassWindowsWaitAsync(FirstOpenTimer);
+        Assert.Empty(await opened.WaitAsync(Wait));
+        Assert.True(folder.Partial, "A folder not listed yet must stay partially populated.");
+
+        var filled = folder.NextListed();
+        folder.Answer("photo-1.jpg", "photo-2.jpg");
+        await filled;
+
+        Assert.False(folder.Partial, "The folder must be fully populated once its listing ended.");
+        var told = Assert.Single(folder.Told);
+        Assert.Equal(folder.SyncRoot, told.Folder);
+        Assert.False(told.Partial, "Explorer was told before the folder was fully populated: Windows would ask for its listing again.");
+        var names = await folder.Open().WaitAsync(Wait);
+        Assert.Contains("photo-1.jpg", names);
+        Assert.Contains("photo-2.jpg", names);
+        Assert.Equal(1, folder.Listings);
+        Assert.True(folder.Server.IsOnline);
+    }
+
+    /// <summary>
+    /// The folder opened again while its listing goes on: that request waits
+    /// for the same listing, never a second one, and shows what it found.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderOpenedAgain_WaitsForTheListingUnderWay()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+        using var folder = new SlowFolder(this);
+
+        var opened = await folder.OpenAndCheckAsync();
+        await folder.ListingGetsFiveMinutesAsync();
+        await folder.PassWindowsWaitAsync(FirstOpenTimer);
+        Assert.Empty(await opened.WaitAsync(Wait));
+
+        // Past the 1 s in which a request gets nothing new.
+        folder.Time.Pass(TimeSpan.FromSeconds(2));
+        var again = folder.Open();
+        await folder.Time.Scheduled(SecondOpenTimer).WaitAsync(Wait);
+        folder.Answer("photo-1.jpg", "photo-2.jpg");
+        var names = await again.WaitAsync(Wait);
+
+        Assert.Contains("photo-1.jpg", names);
+        Assert.Contains("photo-2.jpg", names);
+        Assert.Equal(1, folder.Listings);
+        Assert.False(folder.Partial);
+        Assert.Empty(folder.Told); // handed out to Windows' own request
+    }
+
+    /// <summary>
+    /// A listing past its 5 min, as any background listing, is given up: the
+    /// folder shows what is on this PC and stays unlisted, the drive online,
+    /// and a problem says why.
+    /// </summary>
+    [SkippableFact]
+    public async Task AListingPastFiveMinutes_IsGivenUp_AndTheFolderStaysUnlisted()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+        using var folder = new SlowFolder(this);
+
+        var opened = await folder.OpenAndCheckAsync();
+        await folder.ListingGetsFiveMinutesAsync();
+        await folder.PassWindowsWaitAsync(FirstOpenTimer);
+        Assert.Empty(await opened.WaitAsync(Wait));
+
+        folder.Time.Fire(ListingTimer);
+        var problem = await folder.Problem.WaitAsync(Wait);
+
+        Assert.Contains("no answer within 5 min, though the server answers", problem);
+        Assert.True(folder.Partial, "A folder never listed must stay partially populated.");
+        Assert.True(folder.Server.IsOnline);
     }
 
     private void CreateFileFromAnotherProcess(string path)
