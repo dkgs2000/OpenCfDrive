@@ -190,9 +190,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// How long such a listing waits for a move under way, within the
-    /// listing's own limit (<see cref="SyncRootConnection.ListingTimeout"/>).
+    /// listing's own limit (<see cref="SyncRootConnection.ListingLimit"/>).
     /// </summary>
     private static readonly TimeSpan FolderMoveWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// How long the background sync waits for one folder's listing: Nextcloud's
+    /// network timeout (5 min). Nobody waits on it, so a big folder on a slow
+    /// server gets its time; a listing with no answer after
+    /// <see cref="ServerConnection.CheckAfter"/> has the server checked, and
+    /// only no answer to that puts the drive offline.
+    /// </summary>
+    private static readonly TimeSpan BackgroundListingLimit = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// How long such a download waits, well within the 60 s Windows gives a
@@ -560,12 +569,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _rc = new RcloneRcClient(_rclone);
                 _serve = new RcloneServeClient(_rclone, _remote);
 
-                // Checked with a listing of the drive's top folder, given as
-                // long as any listing.
+                // Checked with a request for one name in the drive's top
+                // folder: never a listing, which can take long for a big
+                // folder however well the server answers.
                 var rc = _rc;
                 _server = new ServerConnection(
-                    cancellationToken => rc.ListDirectoryAsync(_remote, string.Empty, new ListingOptions(WithTimes: false), cancellationToken),
-                    SyncRootConnection.ListingTimeout,
+                    cancellationToken => rc.CheckServerAsync(_remote, cancellationToken),
+                    ServerConnection.CheckTimeout,
                     _log);
                 // Back online, a full run (Nextcloud runs a sync then too):
                 // everything kept for the server goes first.
@@ -1801,39 +1811,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         IReadOnlyList<PlaceholderEntry> entries;
-        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        try
         {
-            timeout.CancelAfter(SyncRootConnection.ListingTimeout);
-            try
+            entries = _server is { } server
+                ? await server.RunAsync(
+                    token => ListNewRemoteEntriesAsync(directory, token),
+                    BackgroundListingLimit,
+                    $"the listing of '{directory}'",
+                    cancellationToken).ConfigureAwait(false)
+                : await ListWithoutServerCheckAsync(directory, cancellationToken).ConfigureAwait(false);
+            _server?.Succeeded();
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            var reason = ex.Message;
+            if (ServerConnection.IsUnreachable(ex))
             {
-                entries = await ListNewRemoteEntriesAsync(directory, timeout.Token).ConfigureAwait(false);
-                _server?.Succeeded();
+                _server?.Failed(reason);
+                return FolderCheck.Unreachable;
             }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+
+            // Deleted or renamed on the server since the folder above was
+            // last listed (which can be a while ago: see
+            // FolderPollSchedule): the run lists that one now, and its
+            // listing removes this folder here. Said as a problem only
+            // if the folder above still lists it.
+            if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
             {
-                var reason = timeout.IsCancellationRequested
-                    ? $"no answer within {SyncRootConnection.ListingTimeout.TotalSeconds:0} s"
-                    : ex.Message;
-                if (timeout.IsCancellationRequested || ServerConnection.IsUnreachable(ex))
-                {
-                    _server?.Failed(reason);
-                    return FolderCheck.Unreachable;
-                }
-
-                // Deleted or renamed on the server since the folder above was
-                // last listed (which can be a while ago: see
-                // FolderPollSchedule): the run lists that one now, and its
-                // listing removes this folder here. Said as a problem only
-                // if the folder above still lists it.
-                if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
-                {
-                    _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
-                    return FolderCheck.NotFound;
-                }
-
-                ReportProblem($"Background sync could not list '{directory}' ({reason}); the next run tries again.");
-                return IsNotFound(ex) && directory.Length > 0 ? FolderCheck.NotFound : FolderCheck.Failed;
+                _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
+                return FolderCheck.NotFound;
             }
+
+            ReportProblem($"Background sync could not list '{directory}' ({reason}); the next run tries again.");
+            return IsNotFound(ex) && directory.Length > 0 ? FolderCheck.NotFound : FolderCheck.Failed;
         }
 
         _notFound.Remove(directory);
@@ -1856,6 +1866,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);
         return FolderCheck.Listed;
+    }
+
+    /// <summary>A background listing where no server state is kept: within its limit alone.</summary>
+    private async Task<IReadOnlyList<PlaceholderEntry>> ListWithoutServerCheckAsync(string directory, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(BackgroundListingLimit);
+        return await ListNewRemoteEntriesAsync(directory, limit.Token).ConfigureAwait(false);
     }
 
     /// <summary>rclone's answer for a folder the server does not have (404).</summary>

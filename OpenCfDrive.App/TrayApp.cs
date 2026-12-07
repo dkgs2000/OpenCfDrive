@@ -23,9 +23,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// <summary>
     /// How long an offline drive is given to say that the server answers
     /// again, after a "Sync now" had it try: a little more than the service
-    /// gives the server (its check is a listing of the drive's top folder).
+    /// gives the server's check (a request for one name).
     /// </summary>
-    private static readonly TimeSpan BackOnlineWait = SyncRootConnection.ListingTimeout + TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan BackOnlineWait = ServerConnection.CheckTimeout + TimeSpan.FromSeconds(2);
 
     private readonly SingleInstance _instance;
     private readonly SynchronizationContext _ui;

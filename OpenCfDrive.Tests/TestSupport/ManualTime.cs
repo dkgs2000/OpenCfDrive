@@ -74,12 +74,16 @@ internal sealed class ManualTime : TimeProvider
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
+        ManualTimer timer;
         lock (_gate)
         {
-            var timer = new ManualTimer(this, callback, state);
+            timer = new ManualTimer(this, callback, state);
             _timers.Add(timer);
-            return timer;
         }
+
+        // One made already due, as Task.Delay makes its own, is scheduled.
+        timer.Change(dueTime, period);
+        return timer;
     }
 
     private void OnChanged(TimeSpan? due)

@@ -209,6 +209,93 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// Issue #33: a folder whose listing takes the server more than 10 s is
+    /// not shown empty while the server answers. After 10 s the server is
+    /// checked with a small request; it answers, so the listing is waited for
+    /// and the folder opens with all its files, the drive still online.
+    /// </summary>
+    [SkippableFact]
+    public async Task ASlowListing_IsWaitedFor_WhileTheServerAnswers()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-fetchph", Guid.NewGuid().ToString("N"));
+        var syncRoot = Path.Combine(root, "drive");
+        Directory.CreateDirectory(syncRoot);
+        var now = DateTimeOffset.UtcNow;
+        var wait = TimeSpan.FromSeconds(30);
+
+        // The listing answers only once the test says so.
+        var listingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listed = new TaskCompletionSource<SyncRootConnection.DirectoryListing?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
+        {
+            listingStarted.TrySetResult();
+            return listed.Task.WaitAsync(cancellationToken);
+        }
+
+        var checks = 0;
+        var time = new ManualTime();
+        using var server = new ServerConnection(_ =>
+        {
+            Interlocked.Increment(ref checks);
+            return Task.CompletedTask;
+        }, TimeSpan.FromSeconds(10), output.WriteLine, time);
+
+        var store = new SqliteMetadataStore(Path.Combine(root, "state.db"));
+        store.Initialize();
+        using var serve = new RcloneServeClient("http://127.0.0.1:1", "unused:");
+        var registrar = new SyncRootRegistrar();
+        Assert.True(registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid()).Success);
+        using var connection = new SyncRootConnection(store, serve, output.WriteLine, listDirectory: ListDirectory, server: server);
+        var placeholders = new CloudPlaceholderService();
+
+        try
+        {
+            Assert.True(connection.Connect(syncRoot), "CfConnectSyncRoot failed.");
+            Assert.True(placeholders.EnableOnDemandPopulation(syncRoot));
+
+            // Opened: the listing starts, and after 10 s without an answer...
+            var checkAfter = time.NextSchedule();
+            var opened = Task.Run(() => Enumerate(syncRoot));
+            await listingStarted.Task.WaitAsync(wait);
+            await checkAfter.WaitAsync(wait);
+
+            // ...the server is checked, answers, and the listing is waited for.
+            var waiting = time.NextSchedule();
+            time.Fire(1);
+            await waiting.WaitAsync(wait);
+            Assert.Equal(1, checks);
+
+            listed.SetResult(new SyncRootConnection.DirectoryListing(
+                [new PlaceholderEntry("photo-1.jpg", false, 5, now, "photo-1.jpg"), new PlaceholderEntry("photo-2.jpg", false, 5, now, "photo-2.jpg")],
+                Listed: true));
+            var names = await opened.WaitAsync(wait);
+
+            Assert.Contains("photo-1.jpg", names);
+            Assert.Contains("photo-2.jpg", names);
+            Assert.True(server.IsOnline);
+            Assert.False(placeholders.QueryState(syncRoot).Partial, "The listed folder must stay fully populated.");
+        }
+        finally
+        {
+            connection.Disconnect();
+            registrar.Unregister(syncRoot);
+
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+                // ignored
+            }
+        }
+    }
+
     private void CreateFileFromAnotherProcess(string path)
     {
         var start = new ProcessStartInfo("cmd.exe", $"/d /c \"echo created> \"{path}\"\"")

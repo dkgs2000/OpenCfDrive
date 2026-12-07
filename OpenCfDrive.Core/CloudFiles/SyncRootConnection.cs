@@ -43,12 +43,16 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ServerConnection? _server;
 
     /// <summary>
-    /// How long a folder's remote listing may take before the shell is
-    /// answered from what is already local. Offline usually means rclone is
-    /// up but cannot reach the server, and it keeps retrying; without a limit
-    /// the shell would wait for the platform's 60 s timeout and show an error.
+    /// How long a folder's listing is waited for when Windows asks for it.
+    /// Windows gives up on the request after 60 s; what is listed by then still
+    /// has time to be written down and handed over. A slow listing is not
+    /// taken for a server that is gone: one with no answer after
+    /// <see cref="ServerConnection.CheckAfter"/> has the server checked, and
+    /// only no answer to that puts the drive offline (see
+    /// <see cref="ServerConnection.RunAsync{T}"/>). A folder of 10,000 files
+    /// can take a slow server longer than that to list (issue #33).
     /// </summary>
-    public static readonly TimeSpan ListingTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan ListingLimit = TimeSpan.FromSeconds(50);
 
     /// <summary>A listing answered without the server this slowly is logged.</summary>
     private static readonly TimeSpan SlowAnswer = TimeSpan.FromSeconds(1);
@@ -671,8 +675,8 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>
     /// At most one remote listing per directory per reuse window. Callbacks
     /// inside the window return nothing new: whatever the last listing found
-    /// was already transferred. A listing that fails or takes longer than
-    /// ListingTimeout also returns nothing, so the shell shows the local
+    /// was already transferred. A listing that fails, or is still not done
+    /// after ListingLimit, also returns nothing, so the shell shows the local
     /// entries (empty if there are none) instead of an error; if the server
     /// could not be reached, the drive goes offline, and until it answers
     /// again every listing shows what is local at once (see ServerConnection).
@@ -708,11 +712,10 @@ public sealed class SyncRootConnection : IDisposable
                 return ([], false, "offline", WasListedBefore(directory));
             }
 
-            using var timeout = new CancellationTokenSource(ListingTimeout);
             var declined = false;
             try
             {
-                var listing = _listDirectory!(directory, localDirectory, timeout.Token).GetAwaiter().GetResult();
+                var listing = ListWithinLimitAsync(directory, localDirectory).GetAwaiter().GetResult();
                 if (listing is null)
                 {
                     declined = true;
@@ -725,13 +728,17 @@ public sealed class SyncRootConnection : IDisposable
             }
             catch (Exception ex)
             {
-                var reason = timeout.IsCancellationRequested ? $"no answer within {ListingTimeout.TotalSeconds:0} s" : ex.Message;
+                var reason = ex.Message;
                 _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: remote listing failed, showing local entries: {reason}");
-                if (!ServerConnection.IsUnreachable(ex))
+                if (ex is TooSlowException)
+                {
+                    _problem?.Invoke($"'{directory}' took the server longer to list than Windows waits for a folder ({reason}), so it shows only what is on this PC; it is listed again when it is next opened.");
+                }
+                else if (!ServerConnection.IsUnreachable(ex))
                 {
                     _problem?.Invoke($"Listing '{directory}' from the server failed, so it shows only what is on this PC: {reason}");
                 }
-                if (timeout.IsCancellationRequested || ServerConnection.IsUnreachable(ex))
+                else
                 {
                     _server?.Failed(reason);
                 }
@@ -752,6 +759,24 @@ public sealed class SyncRootConnection : IDisposable
         {
             gate.Release();
         }
+    }
+
+    /// <summary>
+    /// The lister's answer for a folder Windows asked for, waited for as
+    /// <see cref="ListingLimit"/> says.
+    /// </summary>
+    private async Task<DirectoryListing?> ListWithinLimitAsync(string directory, string localDirectory)
+    {
+        Task<DirectoryListing?> List(CancellationToken cancellationToken) =>
+            _listDirectory!(directory, localDirectory, cancellationToken);
+
+        if (_server is { } server)
+        {
+            return await server.RunAsync(List, ListingLimit, $"the listing of '{directory}'").ConfigureAwait(false);
+        }
+
+        using var limit = new CancellationTokenSource(ListingLimit);
+        return await List(limit.Token).ConfigureAwait(false);
     }
 
     /// <summary>

@@ -252,6 +252,34 @@ public sealed partial class RcloneRcClient : IDisposable
         return ParseItem(itemElement, options.HashType) is { } item ? RelativeTo(baseRemote, [item])[0] : null;
     }
 
+    /// <summary>The name <see cref="CheckServerAsync"/> asks about.</summary>
+    public const string CheckName = ".opencfdrive-check";
+
+    /// <summary>
+    /// One small request to the server, to tell whether it answers: a stat of
+    /// one name in the drive's top folder. With filesOnly, rclone's
+    /// operations/stat asks for that name alone and never lists a folder (a
+    /// PROPFIND of depth 0 on WebDAV, a HEAD on S3), so it stays small however
+    /// big the folder is. Whether the name is there does not matter. Throws
+    /// when the server cannot be reached.
+    /// </summary>
+    public async Task CheckServerAsync(string remotePath, CancellationToken cancellationToken = default)
+    {
+        var (fs, baseRemote) = SplitRemote(remotePath);
+        var remote = baseRemote.Length == 0 ? CheckName : $"{baseRemote}/{CheckName}";
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/stat")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { fs, remote, opt = new { filesOnly = true, noModTime = true, noMimeType = true } }),
+                System.Text.Encoding.UTF8,
+                "application/json"),
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
     private static CloudItem? ParseItem(JsonElement entry, string? hashType)
     {

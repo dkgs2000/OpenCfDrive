@@ -130,25 +130,38 @@ The invariants below spell out how.
   given on-demand population again, and Windows lists it from the server when
   it is next opened. Folders never opened are not listed until they are. The
   client never relies on server notifications.
-- **Fetch from the remote, fall back to the cache.** A listing that fails, or
-  gets no answer within 10 s (offline usually means rclone is up but keeps
-  retrying an unreachable server), is answered with nothing new and no server
-  comparison. The folder then shows what is already local, so nothing local is
-  deleted; a folder never opened shows empty and stays unlisted, so it is
-  listed once the server answers.
+- **Fetch from the remote, fall back to the cache.** A listing that fails is
+  answered with nothing new and no server comparison. The folder then shows
+  what is already local, so nothing local is deleted; a folder never opened
+  shows empty and stays unlisted, so it is listed once the server answers.
+- **A slow server is not one that is gone** (`ServerConnection.RunAsync`;
+  issue #33, a folder of 10,000 files that opened empty). A listing with no
+  answer after 10 s has the server checked, as Nextcloud's
+  ConnectionValidator checks it apart from the request that is slow: a
+  request for one name in the drive's top folder (`operations/stat` with
+  `filesOnly`, which never lists a folder: a PROPFIND of depth 0 on WebDAV, a
+  HEAD on S3), so it stays small however big the folder is. No answer to it
+  within 10 s (offline usually means rclone is up but keeps retrying an
+  unreachable server): the listing is given up and the drive goes offline.
+  An answer: the listing is waited for, from its start up to 50 s for a
+  folder Windows opens (Windows gives up at 60 s) and up to 5 min in the
+  background sync (Nextcloud's network timeout). A folder still not listed at
+  50 s shows what is local, says so as a problem and is listed when it is
+  next opened; the drive stays online.
 - **Offline is a state, as in Nextcloud and OneDrive.** A request that cannot
-  reach the server (no answer in time, no connection to rclone, or rclone's
-  own network error) puts the drive offline (`ServerConnection`). Until the
-  server answers again, a folder never opened shows what is local at once
-  instead of waiting 10 s, an online-only file fails to open at once, as in
-  Nextcloud, and nothing made here is lost: the runs send nothing and every
-  local change waits, deletes and renames in the store's journal
-  (`PendingChanges`, so they survive a restart, like Nextcloud's journal), with
-  the items they change left alone by listings meanwhile. The first run once
-  the server answers sends them in one plan.
-  The server is checked again when Windows reports a network change, when the
-  drive is used, and on Nextcloud's schedule: 62 s after going offline, then
-  one more 62 s per failed check, at most 8 × 62 s. The app shows "Offline".
+  reach the server (no answer, nor to a check; no connection to rclone; or
+  rclone's own network error) puts the drive offline (`ServerConnection`).
+  Until the server answers again, a folder never opened shows what is local
+  at once instead of waiting for the server, an online-only file fails to
+  open at once, as in Nextcloud, and nothing made here is lost: the runs send
+  nothing and every local change waits, deletes and renames in the store's
+  journal (`PendingChanges`, so they survive a restart, like Nextcloud's
+  journal), with the items they change left alone by listings meanwhile. The
+  first run once the server answers sends them in one plan.
+  The server is checked again (the same request for one name) when Windows
+  reports a network change, when the drive is used, and on Nextcloud's
+  schedule: 62 s after going offline, then one more 62 s per failed check, at
+  most 8 × 62 s. The app shows "Offline".
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: edited and new files are
   uploaded, new folders created. Deletes are not taken from it: unregistering
