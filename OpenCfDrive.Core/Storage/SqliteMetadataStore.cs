@@ -8,6 +8,9 @@ public sealed class SqliteMetadataStore
 {
     private readonly string _dbPath;
 
+    /// <summary>Whether <see cref="Initialize"/> put the database in WAL mode (see there).</summary>
+    private bool _wal;
+
     public SqliteMetadataStore(string dbPath)
     {
         _dbPath = dbPath;
@@ -41,6 +44,20 @@ public sealed class SqliteMetadataStore
         }
 
         using var connection = Open();
+
+        // Kept as Nextcloud's desktop client keeps its journal: in WAL mode,
+        // where a commit needs no flush of its own (synchronous=NORMAL, which
+        // WAL keeps safe from corruption: a crash can lose only the last
+        // commits). The answer is the mode it is in now: where SQLite cannot
+        // switch (another process has the database open), every commit is
+        // still flushed, SQLite's default, and it is tried again at the next
+        // start.
+        using (var journal = connection.CreateCommand())
+        {
+            journal.CommandText = "PRAGMA journal_mode=WAL;";
+            _wal = string.Equals(journal.ExecuteScalar() as string, "wal", StringComparison.OrdinalIgnoreCase);
+        }
+
         using var command = connection.CreateCommand();
         command.CommandText = @"
             CREATE TABLE IF NOT EXISTS Files (
@@ -152,6 +169,14 @@ public sealed class SqliteMetadataStore
     {
         var connection = new SqliteConnection($"Data Source={_dbPath}");
         connection.Open();
+        if (_wal)
+        {
+            // Per connection, so on each one.
+            using var synchronous = connection.CreateCommand();
+            synchronous.CommandText = "PRAGMA synchronous=NORMAL;";
+            synchronous.ExecuteNonQuery();
+        }
+
         return connection;
     }
 
@@ -175,10 +200,25 @@ public sealed class SqliteMetadataStore
         bool inSync = false,
         long? localSize = null,
         DateTime? localWriteUtc = null,
-        string? hash = null)
+        string? hash = null) =>
+        UpsertFiles([new FileRow(remotePath, localPath, fileIdentity, fileId, isPlaceholder, isDirectory, size, modifiedUtc, inSync, localSize, localWriteUtc, hash)]);
+
+    /// <summary>
+    /// <see cref="UpsertFile"/> for many rows, in one transaction: one commit
+    /// for all of them. A folder's listing writes a row per new item, and
+    /// 10,000 commits of one row each took 32 s.
+    /// </summary>
+    public void UpsertFiles(IReadOnlyCollection<FileRow> rows)
     {
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
             INSERT INTO Files(RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, IsDirectory, Size, ModifiedUtc, InSync, LocalSize, LocalWriteUtc, Hash)
             VALUES (@remotePath, @localPath, @fileIdentity, @fileId, @isPlaceholder, @isDirectory, @size, @modifiedUtc, @inSync, @localSize, @localWriteUtc, @hash)
@@ -195,19 +235,37 @@ public sealed class SqliteMetadataStore
                 LocalWriteUtc = excluded.LocalWriteUtc,
                 Hash = excluded.Hash;
         ";
-        command.Parameters.AddWithValue("@hash", hash ?? (object)DBNull.Value);
-        command.Parameters.AddWithValue("@remotePath", remotePath);
-        command.Parameters.AddWithValue("@localPath", localPath);
-        command.Parameters.AddWithValue("@fileIdentity", fileIdentity);
-        command.Parameters.AddWithValue("@fileId", fileId);
-        command.Parameters.AddWithValue("@isPlaceholder", isPlaceholder ? 1 : 0);
-        command.Parameters.AddWithValue("@isDirectory", isDirectory ? 1 : 0);
-        command.Parameters.AddWithValue("@size", size);
-        command.Parameters.AddWithValue("@modifiedUtc", modifiedUtc?.UtcDateTime.ToString("O") ?? (object)DBNull.Value);
-        command.Parameters.AddWithValue("@inSync", inSync ? 1 : 0);
-        command.Parameters.AddWithValue("@localSize", localSize ?? (object)DBNull.Value);
-        command.Parameters.AddWithValue("@localWriteUtc", localWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value);
-        command.ExecuteNonQuery();
+        var hash = command.Parameters.Add("@hash", SqliteType.Text);
+        var remotePath = command.Parameters.Add("@remotePath", SqliteType.Text);
+        var localPath = command.Parameters.Add("@localPath", SqliteType.Text);
+        var fileIdentity = command.Parameters.Add("@fileIdentity", SqliteType.Text);
+        var fileId = command.Parameters.Add("@fileId", SqliteType.Integer);
+        var isPlaceholder = command.Parameters.Add("@isPlaceholder", SqliteType.Integer);
+        var isDirectory = command.Parameters.Add("@isDirectory", SqliteType.Integer);
+        var size = command.Parameters.Add("@size", SqliteType.Integer);
+        var modifiedUtc = command.Parameters.Add("@modifiedUtc", SqliteType.Text);
+        var inSync = command.Parameters.Add("@inSync", SqliteType.Integer);
+        var localSize = command.Parameters.Add("@localSize", SqliteType.Integer);
+        var localWriteUtc = command.Parameters.Add("@localWriteUtc", SqliteType.Integer);
+
+        foreach (var row in rows)
+        {
+            hash.Value = row.Hash ?? (object)DBNull.Value;
+            remotePath.Value = row.RemotePath;
+            localPath.Value = row.LocalPath;
+            fileIdentity.Value = row.FileIdentity;
+            fileId.Value = row.FileId;
+            isPlaceholder.Value = row.IsPlaceholder ? 1 : 0;
+            isDirectory.Value = row.IsDirectory ? 1 : 0;
+            size.Value = row.Size;
+            modifiedUtc.Value = row.ModifiedUtc?.UtcDateTime.ToString("O") ?? (object)DBNull.Value;
+            inSync.Value = row.InSync ? 1 : 0;
+            localSize.Value = row.LocalSize ?? (object)DBNull.Value;
+            localWriteUtc.Value = row.LocalWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value;
+            command.ExecuteNonQuery();
+        }
+
+        transaction.Commit();
     }
 
     public FileRecord? GetByRemotePath(string remotePath)
@@ -639,6 +697,21 @@ public enum PendingChangeKind
     Delete,
     Rename,
 }
+
+/// <summary>One row for <see cref="SqliteMetadataStore.UpsertFiles"/>: what <see cref="SqliteMetadataStore.UpsertFile"/> takes.</summary>
+public sealed record FileRow(
+    string RemotePath,
+    string LocalPath,
+    string FileIdentity,
+    long FileId,
+    bool IsPlaceholder,
+    bool IsDirectory,
+    long Size,
+    DateTimeOffset? ModifiedUtc,
+    bool InSync = false,
+    long? LocalSize = null,
+    DateTime? LocalWriteUtc = null,
+    string? Hash = null);
 
 /// <summary>A delete or rename the user made that has not reached the server yet.</summary>
 public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath);
