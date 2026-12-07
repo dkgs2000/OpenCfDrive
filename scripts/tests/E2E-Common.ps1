@@ -13,6 +13,10 @@
 # against each, which shows the client depends on rclone only, not on a
 # particular protocol. Nothing but rclone and the .NET SDK is needed.
 #
+# The client reaches an HTTP server (WebDAV, S3) through the tests' own proxy
+# (E2E-Proxy.cs), as a user's reaches one behind a reverse proxy. A scenario
+# can have it hold a folder's listing: a server that answers, but is slow.
+#
 # Server-side changes (seed, add, update, delete, rename) are made the way
 # another user or app would make them: through a *separate* rclone process
 # (the CLI), never through the rclone RC instance the client uses. Nothing
@@ -46,6 +50,11 @@ $script:E2ERemoteUrlVariable = ""
 $script:E2EChunkerVariables = @{}
 $script:E2EBackendUrl = ""
 $script:E2ETempRoot = ""
+# The proxy in front of an HTTP server (Start-E2EProxy), and the variables
+# that give the client's rclone its address.
+$script:E2EProxyUrl = ""
+$script:E2EProxyProcess = $null
+$script:E2EClientVariables = @{}
 
 . (Join-Path $PSScriptRoot "E2E-Scenarios.ps1")
 
@@ -189,7 +198,8 @@ function Remove-IfExists([string]$PathToDelete) {
 # else: the service only when it runs from this checkout's bin folders (never
 # an installed copy, which drives a real folder), rclone
 # only when it uses the harness's own config under %TEMP%\opencfdrive-e2e*
-# (never an rclone GUI or a user's own mount), and a coverage collector only
+# (never an rclone GUI or a user's own mount), the tests' proxy only when it
+# runs from there, and a coverage collector only
 # when it is one of the harness's sessions (opencfdrive-coverage-*).
 function Stop-StaleProcesses {
     $binRoot = $script:E2ERoot.TrimEnd('\') + '\'
@@ -197,6 +207,7 @@ function Stop-StaleProcesses {
         ($_.Name -in @("OpenCfDrive.Service.exe", "OpenCfDrive.MockService.exe") -and
          "$($_.ExecutablePath)" -like "$binRoot*\bin\*") -or
         ($_.Name -eq "rclone.exe" -and "$($_.CommandLine)" -like "*opencfdrive-e2e*") -or
+        ($_.Name -eq "E2E-Proxy.exe" -and "$($_.ExecutablePath)" -like "*opencfdrive-e2e*") -or
         ($_.Name -eq "dotnet.exe" -and "$($_.CommandLine)" -like "*dotnet-coverage*opencfdrive-coverage-*")
     }
     foreach ($process in @($processes)) {
@@ -832,9 +843,65 @@ function Start-E2EBackend {
     if ($Backend -eq "s3") {
         Invoke-ServerRclone @("mkdir", $script:E2ERemoteSpec) | Out-Null
     }
+
+    Start-E2EProxy -RemoteName $RemoteName -Option $(if ($Backend -eq "s3") { "endpoint" } else { "url" })
+}
+
+# The client reaches the HTTP server through the tests' proxy (E2E-Proxy.cs);
+# the scenarios' own server-side rclone goes to the server itself. The
+# client's rclone gets the proxy's address through rclone's own variable for
+# the remote's $Option (url or endpoint), set for that process alone.
+function Start-E2EProxy([string]$RemoteName, [string]$Option) {
+    $folder = Join-Path $script:E2ETempRoot "proxy"
+    $build = Invoke-Native -FilePath $script:E2EDotnet -PassThruOutput -Arguments @(
+        "build", (Join-Path $script:E2ERoot "scripts\tests\E2E-Proxy.cs"), "-o", $folder, "-nologo", "-v:q")
+    if ($build.ExitCode -ne 0) { throw "The proxy did not build (exit $($build.ExitCode)): $($build.Output -join "`n")" }
+
+    $port = Get-FreeTcpPort
+    $script:E2EProxyProcess = Start-Process -FilePath (Join-Path $folder "E2E-Proxy.exe") -WindowStyle Hidden -PassThru `
+        -ArgumentList @("$port", $script:E2EBackendUrl, "`"$(Join-Path $script:E2ETempRoot 'proxy.log')`"")
+    $script:E2EProxyUrl = "http://127.0.0.1:$port/"
+    if (-not (Wait-ForCondition { Test-HttpReady "$($script:E2EProxyUrl).e2e-proxy/state" } -TimeoutSeconds 60)) {
+        throw "The proxy did not start at $script:E2EProxyUrl"
+    }
+
+    $variable = "RCLONE_CONFIG_$($RemoteName.ToUpperInvariant() -replace '[^A-Z0-9]', '_')_$($Option.ToUpperInvariant())"
+    $script:E2EClientVariables = @{ $variable = $script:E2EProxyUrl }
+    Write-E2ELog "The client reaches the server through the proxy at $script:E2EProxyUrl"
+}
+
+# Has the proxy hold the next listing of a folder named $Folder, as a server
+# slow to list it: until Resume-E2EListing, or with -Until, until a request
+# whose path has that text has been answered.
+function Suspend-E2EListing([string]$Folder, [string]$Until = "") {
+    if (-not $script:E2EProxyUrl) { throw "Only a server behind the proxy can be slowed." }
+    $query = "folder=" + [Uri]::EscapeDataString($Folder)
+    if ($Until) { $query += "&until=" + [Uri]::EscapeDataString($Until) }
+    Invoke-E2EProxy "hold?$query" | Out-Null
+}
+
+function Resume-E2EListing {
+    if ($script:E2EProxyUrl) { Invoke-E2EProxy "release" | Out-Null }
+}
+
+# The listings the proxy held since the last Suspend-E2EListing (.held) and
+# holds now (.holding).
+function Get-E2EProxyState {
+    return Invoke-E2EProxy "state" -Method Get
+}
+
+function Invoke-E2EProxy([string]$Command, [string]$Method = "Post") {
+    return Invoke-RestMethod -Method $Method -Uri "$($script:E2EProxyUrl).e2e-proxy/$Command" -UseBasicParsing -TimeoutSec 10
 }
 
 function Stop-E2EBackend {
+    if ($null -ne $script:E2EProxyProcess -and -not $script:E2EProxyProcess.HasExited) {
+        try { Stop-Process -Id $script:E2EProxyProcess.Id -Force -ErrorAction Stop } catch { }
+    }
+    $script:E2EProxyProcess = $null
+    $script:E2EProxyUrl = ""
+    $script:E2EClientVariables = @{}
+
     if ($null -ne $script:E2EBackendProcess -and -not $script:E2EBackendProcess.HasExited) {
         try { Stop-Process -Id $script:E2EBackendProcess.Id -Force -ErrorAction Stop } catch { }
     }
@@ -1135,6 +1202,9 @@ function Invoke-OpenCfDriveE2E {
     $script:E2ERcPort = if ($RcPort -gt 0) { $RcPort } else { Get-FreeTcpPort }
     $script:E2EBackendUrl = ""
     $script:E2EBackendProcess = $null
+    $script:E2EProxyUrl = ""
+    $script:E2EProxyProcess = $null
+    $script:E2EClientVariables = @{}
 
     $serviceDir = if ($isCloud) { "OpenCfDrive.Service" } else { "OpenCfDrive.MockService" }
     $serviceExeName = if ($isCloud) { "OpenCfDrive.Service.exe" } else { "OpenCfDrive.MockService.exe" }
@@ -1248,13 +1318,20 @@ function Invoke-OpenCfDriveE2E {
         )
         if ($Backend -eq "s3") { $rcArgs += @("--dump", "headers") }
         # The login goes in through rclone's own variables (its --rc-user and
-        # --rc-pass), so it is not in the process list; only this rclone gets them.
+        # --rc-pass), so it is not in the process list; only this rclone gets
+        # them, and the proxy's address (Start-E2EProxy).
         try {
             $env:RCLONE_RC_USER = $script:E2ERcUser
             $env:RCLONE_RC_PASS = $script:E2ERcPass
+            foreach ($variable in $script:E2EClientVariables.GetEnumerator()) {
+                Set-Item -Path "Env:\$($variable.Key)" -Value $variable.Value
+            }
             $rcloneRc = Start-Process -FilePath $rclonePath -ArgumentList $rcArgs -WindowStyle Hidden -PassThru
         } finally {
             Remove-Item Env:\RCLONE_RC_USER, Env:\RCLONE_RC_PASS -ErrorAction SilentlyContinue
+            foreach ($variable in @($script:E2EClientVariables.Keys)) {
+                Remove-Item -Path "Env:\$variable" -ErrorAction SilentlyContinue
+            }
         }
 
         if (-not (Wait-ForCondition { Test-RcloneHealthy } -TimeoutSeconds 45)) {
