@@ -200,7 +200,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S39`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S40`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -235,9 +235,10 @@ Explorer does, and expects the local side to match:
 - content hashes, where the server keeps them (S3 here; the WebDAV server
   keeps none, so the same scenarios check the fallback): both sides making the
   same edit is no conflict; the server writing a file again with the same
-  content leaves it local; and a sync run of a folder listed before sends no
-  per-file request for an unchanged file (counted from rclone's request log,
-  which the S3 run keeps with `--dump headers`)
+  content leaves it local; opening a folder for the first time sends no
+  per-file request, and a sync run of a folder listed before sends none for
+  an unchanged file (counted from rclone's request log, which the S3 run
+  keeps with `--dump headers`)
 - a slow server (WebDAV and S3, through the proxy): a folder whose listing
   goes past 10 s has the server checked. It answers, so the listing is waited
   for, the folder opens with its files, and the drive stays online. Past

@@ -508,11 +508,16 @@ line) and uses the most each one offers, the way rclone itself decides
   can't set file times (plain WebDAV) lists its own upload times, so a local
   and a server time never say "the same file" there.
 - **Listings ask for no MIME types**, and on a remote where each file's time
-  costs a request of its own (S3: one HEAD per file, measured), **a folder
-  listed before is listed without times**. Unchanged files are told by their
-  hash, and only new or changed files, or ones without a hash, are looked up
-  (or, past eight, the folder is listed again with times). A sync run of
-  unchanged folders is then one request per folder.
+  costs a request of its own (S3: one HEAD per file, one after another,
+  measured), **folders are listed without times**, the first time too. With
+  times, a folder of 10,000 files would take minutes to open at 50 ms a
+  request, and Windows gives up after 60 s. Unchanged files are told by their
+  hash, and only changed files, or ones without a hash, are looked up (or,
+  past eight, the folder is listed again with times). Anything else listed
+  shows the time of the listing, the best that can be shown without asking
+  (`ListingTimes`). That time is kept as the placeholder's own, so an edit
+  here is still told, and never as the server's. A sync run of unchanged
+  folders is then one request per folder.
 - **A local file is hashed only in a conflict**, with rclone
   (`operations/hashsumfile`, which makes any type, a remote's own included),
   and only when it's fully on disk. Local edits are told by size and time, as

@@ -50,8 +50,10 @@ public sealed record RemoteCapabilities(
         TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerSecond, KeepsFileTimes ? PrecisionNanoseconds / 100 : 0));
 
     /// <summary>
-    /// Whether a folder listed before is listed without file times: where
-    /// each time costs a request of its own and the hash tells what changed.
+    /// Whether folders are listed without file times: where each time costs
+    /// a request of its own and the hash tells what changed. A file without a
+    /// hash, or whose hash changed, is still asked for its time; anything else
+    /// listed shows the time of the listing (see CloudFiles.ListingTimes).
     /// </summary>
     public bool ListsWithoutTimes => SlowModTime && HashType is not null;
 
@@ -82,7 +84,7 @@ public sealed record RemoteCapabilities(
             (null, true) => $"'{remote}' keeps no content hashes this client can use: changes are told by size and time.",
             (null, false) => $"'{remote}' keeps no content hashes and no file times: changes are told by size and the server's upload time.",
             (var hash, _) when ListsWithoutTimes =>
-                $"'{remote}' keeps {hash} hashes: changes are told by size and {hash}, and a folder listed before is listed without each file's time, which costs a request of its own there.",
+                $"'{remote}' keeps {hash} hashes: changes are told by size and {hash}, and folders are listed without each file's time, which costs a request of its own there.",
             (var hash, _) => $"'{remote}' keeps {hash} hashes: changes are told by size and {hash}, else by time.",
         };
 }

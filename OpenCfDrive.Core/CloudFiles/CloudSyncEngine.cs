@@ -140,9 +140,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private const string HashTypeKey = "HashType";
 
     /// <summary>
-    /// The most a background listing without times may leave for lookups one
-    /// by one; past that, the folder is listed again with times, which rclone
-    /// reads for several files at once.
+    /// The most a listing without times may leave for lookups one by one;
+    /// past that, the folder is listed again with times, one call to rclone
+    /// instead of many (each file's time still costs the server a request).
     /// </summary>
     private const int MaxTimeLookups = 8;
 
@@ -889,10 +889,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var known = _store.GetChildren(relativeDirectory)
             .ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
 
-        // A folder listed before, on a remote where each file's time costs a
-        // request of its own (S3): the hash tells what changed, so only what
-        // is new or changed is asked for its time.
-        var withoutTimes = _capabilities.ListsWithoutTimes && known.Count > 0;
+        // On a remote where each file's time costs a request of its own (S3),
+        // and the hash tells what changed, a folder is listed without times,
+        // the first time too: a big folder opens as fast as its listing.
+        // Only a time a change is told by is asked for (see ListingTimes).
+        var withoutTimes = _capabilities.ListsWithoutTimes;
         var items = await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false);
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
         if (withoutTimes)
@@ -958,7 +959,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // A file made here and not uploaded yet, where the server got one
             // of its own: never taken for the server's. Its upload finds the
             // server's and keeps both.
-            if (!isKnown && !item.IsDirectory && File.Exists(localPath) && !_placeholders.QueryState(localPath).IsPlaceholder)
+            var onDisk = !isKnown && !item.IsDirectory && File.Exists(localPath);
+            if (onDisk && !_placeholders.QueryState(localPath).IsPlaceholder)
             {
                 _changes.Changed(localPath);
                 _itemStates.WaitingToUpload(localPath);
@@ -990,6 +992,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             var size = item.IsDirectory ? 0 : item.Size;
+            var time = ListingTimes.ForPlaceholder(item, record, listedAt);
+            if (onDisk)
+            {
+                // A placeholder already there (its row was lost) is not made
+                // again and keeps its own time: the listing's is not its.
+                time = time with { LocalWriteUtc = null };
+            }
+
             rows.Add(new FileRow(
                 remotePath,
                 localPath,
@@ -998,8 +1008,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 IsPlaceholder: true,
                 IsDirectory: item.IsDirectory,
                 Size: size,
-                ModifiedUtc: item.ModifiedTime,
+                ModifiedUtc: time.Server,
                 InSync: true,
+                LocalSize: time.LocalWriteUtc is null ? null : size,
+                LocalWriteUtc: time.LocalWriteUtc,
                 Hash: item.IsDirectory ? null : item.Hash));
 
             _providerWrites[landingDirectory is null ? localPath : Path.Combine(landingDirectory, Path.GetFileName(relative))] = now;
@@ -1007,7 +1019,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 RelativeName: Path.GetFileName(relative),
                 IsDirectory: item.IsDirectory,
                 Size: size,
-                ModifiedUtc: item.ModifiedTime,
+                ModifiedUtc: time.Shown,
                 FileIdentity: remotePath));
         }
 
@@ -1055,10 +1067,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A listing without times still needs the time of what is new (its
-    /// placeholder shows it), of what changed, and of a file without a hash,
-    /// whose time is what tells a change. Those are looked up one by one; past
-    /// a few, the folder is listed again with times.
+    /// A listing without times still needs the time of a file without a hash,
+    /// whose time is what tells a change, and of a file whose hash changed
+    /// (see <see cref="ListingTimes.Needed"/>). A new file needs none: its
+    /// placeholder shows the listing's time. Those few are looked up one by
+    /// one; past a few, the folder is listed again with times.
     /// </summary>
     private async Task<IReadOnlyList<CloudItem>> WithTimesWhereNeededAsync(
         string relativeDirectory,
@@ -1068,15 +1081,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         bool NeedsTime(CloudItem item)
         {
-            var relative = item.RelativePath.Replace('\\', '/').Trim('/');
-            var localPath = Path.Combine(_syncRootPath, relative.Replace('/', Path.DirectorySeparatorChar));
-            if (!known.TryGetValue(item.IsDirectory ? relative + "/" : relative, out var record) ||
-                !(item.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath)))
+            if (item.IsDirectory)
             {
-                return true; // handed out as a placeholder
+                return false;
             }
 
-            return !item.IsDirectory && FileVersions.SameHash(record.Hash, item.Hash) != true;
+            var relative = item.RelativePath.Replace('\\', '/').Trim('/');
+            var record = known.GetValueOrDefault(relative);
+            return ListingTimes.Needed(item, record, present: record is not null && File.Exists(LocalPathOf(relative)));
         }
 
         var needed = items.Where(NeedsTime).ToList();
