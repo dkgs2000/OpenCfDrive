@@ -920,6 +920,30 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal(["seeded.txt", "big.bin"], (await drive.Engine.GetTransfersAsync()).Recent.Select(t => t.Path).Where(p => p != "wrong.txt"));
     }
 
+    /// <summary>
+    /// A file the server adds is put in its folder by the background sync, and
+    /// Explorer is told the folder changed: a window open on it shows the file
+    /// without a refresh.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileTheServerAdds_IsToldToExplorer()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "added.txt", "from the server"u8.ToArray());
+        var added = drive.Next("Server added in '': added.txt");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await added.WaitAsync(Timeout);
+
+        Assert.True(File.Exists(drive.PathOf("added.txt")), "The file the server added is not in the folder.");
+        Assert.Equal([drive.Root], drive.Told);
+    }
+
     /// <summary>The engine through the rclone the service starts for itself, as the installed app runs.</summary>
     [SkippableFact]
     public async Task TheEngine_UploadsThroughTheRcloneItRunsItself()
@@ -994,12 +1018,15 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
 
+        /// <summary>The folders Explorer was told changed.</summary>
+        public ConcurrentQueue<string> Told { get; } = new();
+
         public string PathOf(string name) => Path.Combine(Root, name);
 
         public async Task StartAsync()
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);

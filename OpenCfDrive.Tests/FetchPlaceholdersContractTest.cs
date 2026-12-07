@@ -234,6 +234,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         private readonly TaskCompletionSource<string> _problem = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<SyncRootConnection.DirectoryListing?> _listed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly RcloneServeClient _serve = new("http://127.0.0.1:1", "unused:");
+        private readonly ConcurrentQueue<(string Folder, bool Partial)> _told = new();
         private int _listings;
 
         public SlowFolder(FetchPlaceholdersContractTest test)
@@ -254,7 +255,8 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             Assert.True(_registrar.Register(SyncRoot, Guid.NewGuid(), Guid.NewGuid()).Success);
             Connection = new SyncRootConnection(
                 store, _serve, test.Output.WriteLine, listDirectory: ListDirectory, server: Server,
-                problem: problem => _problem.TrySetResult(problem), time: Time);
+                problem: problem => _problem.TrySetResult(problem), time: Time,
+                folderChanged: folder => _told.Enqueue((folder, Placeholders.QueryState(folder).Partial)));
             Assert.True(Connection.Connect(SyncRoot), "CfConnectSyncRoot failed.");
             Assert.True(Placeholders.EnableOnDemandPopulation(SyncRoot));
         }
@@ -272,6 +274,9 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         public int Listings => Volatile.Read(ref _listings);
 
         public Task<string> Problem => _problem.Task;
+
+        /// <summary>The folders Explorer was told changed, and whether each was still partially populated then.</summary>
+        public IReadOnlyList<(string Folder, bool Partial)> Told => _told.ToArray();
 
         private Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
         {
@@ -371,6 +376,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         Assert.Contains("photo-2.jpg", names);
         Assert.True(folder.Server.IsOnline);
         Assert.False(folder.Partial, "The listed folder must stay fully populated.");
+        Assert.Empty(folder.Told); // Windows' own request shows them
     }
 
     /// <summary>
@@ -378,6 +384,9 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
     /// any background listing, and fills the folder when it ends: its files
     /// are handed out as placeholders and the folder is marked fully
     /// populated, so it opens with them from disk without another listing.
+    /// Explorer is told the folder changed, once it is fully populated: a
+    /// window open on it shows them without a refresh, and Windows does not
+    /// ask for the folder again.
     /// </summary>
     [SkippableFact]
     public async Task AListingPastWindowsWait_FillsTheFolder_WhenItEnds()
@@ -398,6 +407,9 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         await filled;
 
         Assert.False(folder.Partial, "The folder must be fully populated once its listing ended.");
+        var told = Assert.Single(folder.Told);
+        Assert.Equal(folder.SyncRoot, told.Folder);
+        Assert.False(told.Partial, "Explorer was told before the folder was fully populated: Windows would ask for its listing again.");
         var names = await folder.Open().WaitAsync(Wait);
         Assert.Contains("photo-1.jpg", names);
         Assert.Contains("photo-2.jpg", names);
@@ -433,6 +445,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         Assert.Contains("photo-2.jpg", names);
         Assert.Equal(1, folder.Listings);
         Assert.False(folder.Partial);
+        Assert.Empty(folder.Told); // handed out to Windows' own request
     }
 
     /// <summary>

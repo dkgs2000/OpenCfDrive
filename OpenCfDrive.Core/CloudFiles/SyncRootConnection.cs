@@ -73,6 +73,8 @@ public sealed class SyncRootConnection : IDisposable
 
     /// <summary>Listings Windows stopped waiting for, which go on (see <see cref="ListingLimit"/>).</summary>
     private readonly ConcurrentDictionary<string, RunningListing> _stillListing = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly Action<string> _folderChanged;
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly List<CF_CALLBACK> _callbackRoots = [];
     // Full local path -> downloads of it under way; gone at none.
@@ -147,6 +149,10 @@ public sealed class SyncRootConnection : IDisposable
     /// local and downloads fail at once instead of waiting on the network.
     /// </param>
     /// <param name="time">The clock listings are timed by; tests drive it by hand.</param>
+    /// <param name="folderChanged">
+    /// Tells Explorer a folder's contents changed, after placeholders are put
+    /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
+    /// </param>
     public SyncRootConnection(
         SqliteMetadataStore store,
         RcloneServeClient serve,
@@ -158,9 +164,11 @@ public sealed class SyncRootConnection : IDisposable
         ServerConnection? server = null,
         PrepareDownload? prepareDownload = null,
         Action<string>? problem = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        Action<string>? folderChanged = null)
     {
         _time = time ?? TimeProvider.System;
+        _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _store = store;
         _serve = serve;
         _log = log;
@@ -885,6 +893,14 @@ public sealed class SyncRootConnection : IDisposable
                     .Select(entry => new RcloneItemMetadata(entry.FileIdentity, entry.RelativeName, entry.Size, entry.ModifiedUtc, entry.IsDirectory))
                     .ToList());
             var populated = _placeholders.DisableOnDemandPopulation(localDirectory);
+
+            // A window open on the folder still shows it empty: Explorer is
+            // not told of placeholders made this way.
+            if (created.Created > 0)
+            {
+                _folderChanged(localDirectory);
+            }
+
             _log?.Invoke(
                 $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows stopped waiting for it -> " +
                 $"{listing.Entries.Count} new, handed out as placeholders" +

@@ -34,6 +34,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly SyncRootRegistrar _registrar = new();
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly ItemStates _itemStates;
+    private readonly Action<string> _folderChanged;
 
     private RcloneRcClient? _rc;
     private RcloneServeClient? _serve;
@@ -224,14 +225,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
     }
 
+    /// <param name="folderChanged">
+    /// Tells Explorer a folder's contents changed, after placeholders are put
+    /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
         RcloneEndpoint rclone,
         string dbPath,
         Action<string>? log = null,
-        bool forceSimulation = false)
+        bool forceSimulation = false,
+        Action<string>? folderChanged = null)
     {
+        _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _syncRootPath = syncRootPath;
         _remote = remote;
         _rclone = rclone;
@@ -592,7 +599,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     listDirectory: ListFolderForWindowsAsync,
                     server: _server,
                     prepareDownload: PrepareDownload,
-                    problem: ReportProblem);
+                    problem: ReportProblem,
+                    folderChanged: _folderChanged);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -1859,6 +1867,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _log?.Invoke(
                 $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
                 (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
+
+            // A window open on the folder would not show them: Explorer is
+            // not told of placeholders made this way.
+            if (result.Created > 0)
+            {
+                _folderChanged(LocalPathOf(directory));
+            }
         }
 
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);

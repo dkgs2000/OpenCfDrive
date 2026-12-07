@@ -153,7 +153,11 @@ The invariants below spell out how.
   Windows opens alike. Windows' request waits 50 s of that (Windows gives up
   at 60 s); past it the folder shows what is local for now, and the listing
   goes on: when it ends, what it found is handed out as placeholders and the
-  folder is marked fully populated, so it opens with them. A request for the
+  folder is marked fully populated, so it opens with them. Explorer is then
+  told the folder changed (`ShellNotify`, `SHCNE_UPDATEDIR`): placeholders
+  made outside a request from Windows raise no change it sees, so a window
+  open on the folder would keep showing it empty. The background sync tells
+  it the same way of the files the server adds. A request for the
   folder meanwhile waits for the same listing, never a second one. Past
   5 min the listing is given up, a problem says so, and the folder is listed
   when it is next opened; the drive stays online.
