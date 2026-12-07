@@ -152,13 +152,30 @@ function Wait-ForAttributes {
     }
 }
 
+# Ports this run handed out. A port is free only until its server binds it,
+# and that can come after the next port is picked (rclone RC's port is picked
+# before the test server starts, but bound after): Windows may hand the same
+# port out again meanwhile, and the second server then cannot start.
+$script:E2EPortsHandedOut = [System.Collections.Generic.HashSet[int]]::new()
+
+# A free port on 127.0.0.1, never one this run handed out before.
 function Get-FreeTcpPort {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-    $listener.Start()
+    # One handed out before is kept bound while trying again, so Windows
+    # gives another.
+    $kept = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpListener]
     try {
-        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+        while ($true) {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            if ($script:E2EPortsHandedOut.Add($port)) {
+                $listener.Stop()
+                return $port
+            }
+            $kept.Add($listener)
+        }
     } finally {
-        $listener.Stop()
+        foreach ($listener in $kept) { $listener.Stop() }
     }
 }
 
