@@ -16,7 +16,7 @@ namespace OpenCfDrive.Tests;
 /// whole, every button fits its words, nothing overlaps or sticks out of
 /// what holds it, inputs keep room to type, and the activity list keeps some
 /// lines. It does on each screen scale the PC has (the windows are created
-/// as the app's are, aware of each screen's scale). With
+/// as the app's are, aware of each screen's scale), light and dark. With
 /// OPENCFDRIVE_UI_PICTURES set to a folder, it also saves a picture of each
 /// page, for a person to look at.
 /// </summary>
@@ -26,12 +26,36 @@ public sealed class MainFormLayoutTests
 
     public static TheoryData<string> States => new(Samples.Names);
 
-    [Theory]
-    [MemberData(nameof(States))]
-    public void EveryPage_ShowsAllOfIt_AtEverySize(string state) => Sta.Run(() =>
+    /// <summary>Each state, light and dark.</summary>
+    public static TheoryData<string, bool> StatesLightAndDark
     {
+        get
+        {
+            var data = new TheoryData<string, bool>();
+            foreach (var state in Samples.Names)
+            {
+                data.Add(state, false);
+                data.Add(state, true);
+            }
+
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(StatesLightAndDark))]
+    public void EveryPage_ShowsAllOfIt_AtEverySize(string state, bool dark) => Sta.Run(() =>
+    {
+        using var mode = ColorMode.Use(dark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
         var problems = new List<string>();
-        foreach (var (screen, largeText) in Scales().SelectMany(s => new[] { (s, false), (s, true) }))
+
+        // Dark draws the same text in the same fonts: larger text once is enough.
+        foreach (var (screen, largeText) in Scales().SelectMany(s => dark ? [(s, false)] : new[] { (s, false), (s, true) }))
         {
             var app = Samples.App(state);
             using var form = new MainForm(app) { Opacity = 0 };
@@ -57,7 +81,7 @@ public sealed class MainFormLayoutTests
                 {
                     page.Checked = true;
                     Application.DoEvents();
-                    var where = $"{state}{(largeText ? ", large text" : "")}, {page.Text} page, {name} " +
+                    var where = $"{state}{(dark ? ", dark" : "")}{(largeText ? ", large text" : "")}, {page.Text} page, {name} " +
                                 $"({form.ClientSize.Width}x{form.ClientSize.Height} at {form.DeviceDpi} DPI)";
                     problems.AddRange(LayoutProblems(form).Select(p => $"{where}: {p}"));
                     if (page.Text == "Status")
@@ -71,7 +95,7 @@ public sealed class MainFormLayoutTests
 
                     if (Pictures is { Length: > 0 } && !largeText)
                     {
-                        Save(form, Path.Combine(Pictures, $"{state}-{page.Text}-{name}-{form.DeviceDpi}.png".Replace(' ', '-')));
+                        Save(form, Path.Combine(Pictures, $"{state}-{page.Text}-{name}-{form.DeviceDpi}{mode.Suffix}.png".Replace(' ', '-')));
                     }
                 }
             }
@@ -210,9 +234,15 @@ public sealed class MainFormLayoutTests
     /// as wide as it.
     /// </summary>
     [Theory]
-    [MemberData(nameof(States))]
-    public void TheTrayMenu_ShowsAllOfIt(string state) => Sta.Run(() =>
+    [MemberData(nameof(StatesLightAndDark))]
+    public void TheTrayMenu_ShowsAllOfIt(string state, bool dark) => Sta.Run(() =>
     {
+        using var mode = ColorMode.Use(dark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
         var problems = new List<string>();
         foreach (var screen in Scales())
         {
@@ -222,7 +252,7 @@ public sealed class MainFormLayoutTests
             menu.Show(new Point(screen.WorkingArea.Left + 50, screen.WorkingArea.Top + 50));
             Application.DoEvents();
 
-            var where = $"{state} at {menu.DeviceDpi} DPI";
+            var where = $"{state}{(dark ? ", dark," : "")} at {menu.DeviceDpi} DPI";
             var bottom = 0;
             foreach (var item in menu.Items.Cast<ToolStripItem>().Where(i => i.Visible))
             {
@@ -253,7 +283,7 @@ public sealed class MainFormLayoutTests
                 Directory.CreateDirectory(Pictures);
                 using var picture = new Bitmap(menu.Width, menu.Height);
                 menu.DrawToBitmap(picture, new Rectangle(Point.Empty, menu.Size));
-                picture.Save(Path.Combine(Pictures, $"{state}-menu-{menu.DeviceDpi}.png".Replace(' ', '-')), ImageFormat.Png);
+                picture.Save(Path.Combine(Pictures, $"{state}-menu-{menu.DeviceDpi}{mode.Suffix}.png".Replace(' ', '-')), ImageFormat.Png);
             }
 
             menu.Close();
@@ -268,9 +298,15 @@ public sealed class MainFormLayoutTests
     /// words, nothing over anything else, and room for at least four files.
     /// </summary>
     [Theory]
-    [MemberData(nameof(States))]
-    public void TheFlyout_ShowsAllOfIt(string state) => Sta.Run(() =>
+    [MemberData(nameof(StatesLightAndDark))]
+    public void TheFlyout_ShowsAllOfIt(string state, bool dark) => Sta.Run(() =>
     {
+        using var mode = ColorMode.Use(dark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
         var problems = new List<string>();
         foreach (var screen in Scales())
         {
@@ -282,23 +318,25 @@ public sealed class MainFormLayoutTests
             flyout.Show();
             Application.DoEvents();
 
-            var where = $"{state} at {flyout.DeviceDpi} DPI";
+            var where = $"{state}{(dark ? ", dark," : "")} at {flyout.DeviceDpi} DPI";
             if (!screen.WorkingArea.Contains(flyout.Bounds))
             {
                 problems.Add($"{where}: {flyout.Bounds} is not within {screen.WorkingArea}");
             }
 
-            // Each line has its words: ink beside its icon, at the height of both its texts.
+            // Each line has its words: ink beside its icon, at the height of both
+            // its texts. Ink is what stands out from the card, dark or light.
             using (var drawn = new Bitmap(flyout.Width, flyout.Height))
             {
                 flyout.DrawToBitmap(drawn, new Rectangle(Point.Empty, flyout.Size));
+                var paper = Theme.Card.GetBrightness();
                 bool Ink(Rectangle area)
                 {
                     for (var y = area.Top; y < area.Bottom; y++)
                     {
                         for (var x = area.Left; x < area.Right; x++)
                         {
-                            if (drawn.GetPixel(x, y).GetBrightness() < 0.75f)
+                            if (Math.Abs(drawn.GetPixel(x, y).GetBrightness() - paper) > 0.25f)
                             {
                                 return true;
                             }
@@ -367,7 +405,7 @@ public sealed class MainFormLayoutTests
                 Directory.CreateDirectory(Pictures);
                 using var picture = new Bitmap(flyout.Width, flyout.Height);
                 flyout.DrawToBitmap(picture, new Rectangle(Point.Empty, flyout.Size));
-                picture.Save(Path.Combine(Pictures, $"{state}-flyout-{flyout.DeviceDpi}.png".Replace(' ', '-')), ImageFormat.Png);
+                picture.Save(Path.Combine(Pictures, $"{state}-flyout-{flyout.DeviceDpi}{mode.Suffix}.png".Replace(' ', '-')), ImageFormat.Png);
             }
         }
 
@@ -578,6 +616,275 @@ public sealed class MainFormLayoutTests
         Assert.False(menu.NotSynced.Available);
     });
 
+    /// <summary>
+    /// The text reads on the pages and the cards, light and dark: at least
+    /// 4.5 to 1, as WCAG asks of text, also on a line under the pointer and
+    /// on the chosen page's name. The cards stand apart from the page, and
+    /// what is under the pointer or chosen from what is not.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheColours_Read_LightAndDark(bool dark) => Sta.Run(() =>
+    {
+        using var mode = ColorMode.Use(dark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
+        Assert.Equal(dark, Theme.Page.GetBrightness() < 0.5f);
+        var problems = new List<string>();
+        var texts = new[] { ("text", SystemColors.ControlText), ("subtle", Theme.Subtle), ("good", Theme.Good), ("busy", Theme.Busy), ("problem", Theme.Problem) };
+        var backs = new[] { ("page", Theme.Page), ("card", Theme.Card), ("a line under the pointer", Theme.Shade(Theme.Card, 0.12f)) };
+        foreach (var ((text, ink), (back, paper)) in texts.SelectMany(t => backs.Select(b => (t, b))))
+        {
+            if (Contrast(ink, paper) < 4.5)
+            {
+                problems.Add($"{text} ({ink}) on the {back} ({paper}): {Contrast(ink, paper):0.00} to 1");
+            }
+        }
+
+        foreach (var (back, paper) in new[] { ("hover", Theme.Hover), ("selected", Theme.Selected), ("menu highlight", Theme.Shade(Theme.Card, 0.18f)) })
+        {
+            if (Contrast(SystemColors.ControlText, paper) < 4.5)
+            {
+                problems.Add($"text on the {back} ({paper}): {Contrast(SystemColors.ControlText, paper):0.00} to 1");
+            }
+        }
+
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+        Assert.True(Contrast(Theme.Card, Theme.Page) > 1.1, "the cards do not stand apart from the page");
+        Assert.True(Contrast(Theme.Hover, Theme.Page) > 1.05, "what is under the pointer does not stand apart");
+        Assert.True(Contrast(Theme.Selected, Theme.Page) > Contrast(Theme.Hover, Theme.Page), "the chosen page is no plainer than the one under the pointer");
+    });
+
+    /// <summary>
+    /// Windows turns dark while the window is open, then light again (or the
+    /// other way round): the window follows as it is, on the same page, with
+    /// what was typed and not saved, the theme's colours swapped, every
+    /// control's native window made anew (WinForms gives it its look then),
+    /// its input fields drawn in the new mode, and laid out as before.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheOpenWindow_FollowsWindowsIntoTheOtherModeAndBack_KeepingWhatIsTyped(bool startDark) => Sta.Run(() =>
+    {
+        using var mode = ColorMode.Use(startDark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
+        var app = Samples.App("syncing");
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        form.Show();
+        form.ShowSettingsPage();
+        Application.DoEvents();
+
+        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
+        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        folder.Text = @"D:\Elsewhere";
+        remote.Text = "other:backup";
+        Application.DoEvents();
+        Assert.True(save.Enabled);
+
+        // Controls in the theme's colours, which the system's do not change by
+        // themselves; each stays in its colour.
+        Func<Color>[] colours = [() => Theme.Good, () => Theme.Busy, () => Theme.Problem, () => Theme.Subtle];
+        Func<Color>? ColourOf(Color color) => colours.FirstOrDefault(c => c() == color);
+        var controls = Descendants(form).Select(c => (Control: c, Colour: ColourOf(c.ForeColor))).Where(c => c.Colour is not null).ToList();
+        var activity = Descendants(form).OfType<ListView>().Single(l => l.AccessibleName == "Recent activity");
+        var items = activity.Items.Cast<ListViewItem>().Select(i => (Item: i, Colour: ColourOf(i.ForeColor))).Where(i => i.Colour is not null).ToList();
+        Assert.Contains(controls, c => c.Colour!() == Theme.Subtle);
+        Assert.Contains(controls, c => c.Colour!() != Theme.Subtle);
+        Assert.Contains(items, i => i.Colour!() == Theme.Busy);
+        Assert.Contains(items, i => i.Colour!() == Theme.Problem);
+        var bounds = form.Bounds;
+
+        foreach (var dark in new[] { !startDark, startDark })
+        {
+            var handles = Descendants(form).Where(c => c.IsHandleCreated).ToDictionary(c => c, c => c.Handle);
+            Theme.UseColorMode(dark ? SystemColorMode.Dark : SystemColorMode.Classic);
+            if (Theme.Dark != dark)
+            {
+                return; // no dark mode here: before Windows 11, or high contrast
+            }
+
+            form.FollowColorMode();
+            Application.DoEvents();
+
+            var where = $"{(startDark ? "dark" : "light")} to {(dark ? "dark" : "light")}{(dark == startDark ? " again" : "")}";
+            Assert.True(Shown(folder), $"{where}: not on the Settings page any more");
+            Assert.Equal(@"D:\Elsewhere", folder.Text);
+            Assert.Equal("other:backup", remote.Text);
+            Assert.True(save.Enabled, $"{where}: the change is no longer there to save");
+            Assert.Equal(bounds, form.Bounds);
+            if (DwmGetWindowAttribute(form.Handle, 20, out var darkTitle, sizeof(int)) >= 0) // DWMWA_USE_IMMERSIVE_DARK_MODE
+            {
+                Assert.True(darkTitle != 0 == dark, $"{where}: the title bar is {(darkTitle != 0 ? "dark" : "light")}");
+            }
+            Assert.All(controls, c => Assert.Equal(c.Colour!(), c.Control.ForeColor));
+            Assert.All(items, i => Assert.Equal(i.Colour!(), i.Item.ForeColor));
+            Assert.All(handles, h => Assert.NotEqual(h.Value, h.Key.Handle));
+            var layout = LayoutProblems(form).ToList();
+            Assert.True(layout.Count == 0, $"{where}: " + string.Join(Environment.NewLine, layout));
+
+            // Its fields and buttons as a window made in this mode draws them.
+            using (var fresh = new MainForm(app) { Opacity = 0 })
+            {
+                fresh.PlaceOn(Screen.PrimaryScreen!);
+                fresh.ShowSnapshot(app.Latest!);
+                fresh.Show();
+                fresh.ShowSettingsPage();
+                fresh.Bounds = form.Bounds;
+                Descendants(fresh).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder").Text = folder.Text;
+                Descendants(fresh).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text = remote.Text;
+                Application.DoEvents();
+
+                // Each page, the Settings page last, where the window was.
+                foreach (var page in Descendants(form).OfType<NavItem>().OrderBy(n => n.Text == "Settings").ToList())
+                {
+                    page.Checked = true;
+                    Descendants(fresh).OfType<NavItem>().Single(n => n.Text == page.Text).Checked = true;
+                    Application.DoEvents();
+                    var made = DrawnControls(fresh);
+                    var followed = DrawnControls(form);
+                    Assert.True(
+                        made.SequenceEqual(followed),
+                        $"{where}, {page.Text} page: drawn as {string.Join(", ", followed)}, a window made {(dark ? "dark" : "light")} draws {string.Join(", ", made)}");
+                }
+            }
+
+            if (Pictures is { Length: > 0 })
+            {
+                Save(form, Path.Combine(Pictures, $"followed-{where.Replace(' ', '-')}.png"));
+            }
+        }
+    });
+
+    /// <summary>
+    /// The icon's menu is made once: made light and shown again after
+    /// Windows turned dark (or the other way round), it is drawn as a menu
+    /// made in that mode.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheTrayMenu_FollowsWindowsIntoTheOtherMode(bool startDark) => Sta.Run(() =>
+    {
+        using var mode = ColorMode.Use(startDark);
+        if (mode.Unavailable)
+        {
+            return;
+        }
+
+        var app = Samples.App("files not synced");
+        Bitmap Drawn(TrayMenu menu)
+        {
+            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            menu.Show(new Point(50, 50));
+            Application.DoEvents();
+            var picture = new Bitmap(menu.Width, menu.Height);
+            menu.DrawToBitmap(picture, new Rectangle(Point.Empty, menu.Size));
+            menu.Close();
+            return picture;
+        }
+
+        using var kept = new TrayMenu { Opacity = 0, AutoClose = false };
+        Drawn(kept).Dispose();
+        Theme.UseColorMode(startDark ? SystemColorMode.Classic : SystemColorMode.Dark);
+        Assert.Equal(!startDark, Theme.Dark);
+
+        using var made = new TrayMenu { Opacity = 0, AutoClose = false };
+        using var expected = Drawn(made);
+        using var followed = Drawn(kept);
+        Assert.Equal(expected.Size, followed.Size);
+        var differ = Enumerable.Range(0, expected.Width * expected.Height)
+            .Count(i => expected.GetPixel(i % expected.Width, i / expected.Width) != followed.GetPixel(i % expected.Width, i / expected.Width));
+        Assert.True(differ == 0, $"{differ} of its pixels differ from a menu made {(startDark ? "light" : "dark")}");
+    });
+
+    /// <summary>
+    /// On the page shown, at a place in each field, button, box and list:
+    /// the colour drawn there.
+    /// </summary>
+    private static List<string> DrawnControls(Form form)
+    {
+        using var drawn = new Bitmap(form.Width, form.Height);
+        form.DrawToBitmap(drawn, new Rectangle(Point.Empty, form.Size));
+        var origin = form.PointToScreen(Point.Empty) - (Size)form.Location;
+        var controls = Descendants(form).Where(c => Shown(c) && c is (TextBoxBase or ComboBox or ButtonBase or ListView) && InView(c)).ToList();
+        Assert.Contains(controls, c => c is Button);
+        return controls.Select(c =>
+        {
+            var inside = c switch
+            {
+                ButtonBase => new Point(4, c.Height / 2), // a button's face, a box's or a circle's edge, the page's highlight
+                ListView => new Point(c.Width / 2, c.Height - 4),
+                _ => new Point(c.Width * 3 / 4, c.Height / 2),
+            };
+            var point = form.PointToClient(c.PointToScreen(inside));
+            return $"{Describe(c)} {drawn.GetPixel(point.X + origin.X, point.Y + origin.Y).ToArgb():X8}";
+        }).ToList();
+    }
+
+    /// <summary>Whole within what holds it, all the way up: not scrolled out of a page, not under the window's edge.</summary>
+    private static bool InView(Control control)
+    {
+        var bounds = control.RectangleToScreen(control.ClientRectangle);
+        for (var parent = control.Parent; parent is not null; parent = parent.Parent)
+        {
+            if (!parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>WCAG's contrast ratio of two colours, 1 to 21.</summary>
+    private static double Contrast(Color a, Color b)
+    {
+        static double Luminance(Color c)
+        {
+            static double Channel(int value) => value / 255.0 is var v && v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+            return (0.2126 * Channel(c.R)) + (0.7152 * Channel(c.G)) + (0.0722 * Channel(c.B));
+        }
+
+        var (la, lb) = (Luminance(a), Luminance(b));
+        return (Math.Max(la, lb) + 0.05) / (Math.Min(la, lb) + 0.05);
+    }
+
+    /// <summary>
+    /// The app drawn light or dark for a test, light again after. Tests of
+    /// the window run one at a time, so no other sees the change.
+    /// </summary>
+    private sealed class ColorMode : IDisposable
+    {
+        private ColorMode(bool dark)
+        {
+            Theme.UseColorMode(dark ? SystemColorMode.Dark : SystemColorMode.Classic);
+            Unavailable = dark && !Theme.Dark;
+            Suffix = dark ? "-dark" : "";
+        }
+
+        /// <summary>Dark was asked for and Windows has none: before Windows 11, or high contrast.</summary>
+        public bool Unavailable { get; }
+
+        /// <summary>For the pictures' names.</summary>
+        public string Suffix { get; }
+
+        public static ColorMode Use(bool dark) => new(dark);
+
+        public void Dispose() => Theme.UseColorMode(SystemColorMode.Classic);
+    }
+
     /// <summary>A screen of each scale the PC has.</summary>
     private static IEnumerable<Screen> Scales() => Screen.AllScreens.DistinctBy(Dpi);
 
@@ -592,6 +899,9 @@ public sealed class MainFormLayoutTests
 
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
 
     /// <summary>What a person would see cut off, squeezed or on top of something else.</summary>
     private static IEnumerable<string> LayoutProblems(Control root)

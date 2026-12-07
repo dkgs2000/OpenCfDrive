@@ -40,11 +40,13 @@ touched.
 `MainFormLayoutTests` opens the app's window, unseen, for each state the drive
 can be in (not set up, up to date, syncing, offline, rclone missing, your own
 `rclone rcd`, an update ready, long names). It does so on each screen scale the
-PC has, with normal and larger text, at the size the window opens at and at
-its smallest. On every page it checks that no text is cut off, every button
+PC has, with normal and larger text, light and dark, at the size the window
+opens at and at its smallest. On every page it checks that no text is cut off, every button
 fits its words, nothing overlaps or sticks out, inputs keep room to type, cards
 have no empty rows, and the activity list keeps some lines. It also checks that
-the spacing follows the screen's scale. To look at the pages yourself, set
+the spacing follows the screen's scale, that text reads on its background in
+both modes, and that an open window switches when Windows does, keeping what
+is typed. To look at the pages yourself, set
 `OPENCFDRIVE_UI_PICTURES` to a folder before `dotnet test`. The tests then save
 a picture of each page there.
 

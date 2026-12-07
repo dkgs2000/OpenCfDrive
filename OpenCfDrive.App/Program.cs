@@ -39,6 +39,10 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
+
+        // Light or dark as Windows' app mode is (Settings, Personalization,
+        // Colors), and again when it changes (see TrayApp).
+        Theme.UseColorMode(SystemColorMode.System);
         Application.ThreadException += (_, e) => CrashLog.Write(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception);
         Application.Run(new TrayApp(instance, showWindow: !Has(args, "--background")));

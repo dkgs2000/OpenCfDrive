@@ -296,6 +296,10 @@ internal sealed class GlyphButton : Button
         Text = text;
         AccessibleName = text;
         Cursor = Cursors.Hand;
+
+        // Drawn here, light or dark: in dark mode WinForms leaves a standard
+        // button to Windows, which would draw it instead.
+        FlatStyle = FlatStyle.Flat;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
     }
 
@@ -655,7 +659,7 @@ internal sealed class TransferListBox : ListBox
         if (highlighted)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using var highlight = new SolidBrush(contrast ? SystemColors.Highlight : Theme.Blend(BackColor, SystemColors.ControlDark, 0.12f));
+            using var highlight = new SolidBrush(contrast ? SystemColors.Highlight : Theme.Shade(BackColor, 0.12f));
             var inset = LogicalToDeviceUnits(4);
             using var path = Card.RoundRectangle(new RectangleF(bounds.Left + inset, bounds.Top + 0.5f, bounds.Width - (inset * 2), bounds.Height - 1.5f), inset);
             g.FillPath(highlight, path);

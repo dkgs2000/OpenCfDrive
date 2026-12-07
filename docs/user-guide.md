@@ -157,7 +157,9 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 The window has four pages, listed on its left. The drive's state icon and
 remote sit at the top of the list. The window opens as big as its pages need
 on the screen where you clicked the icon. You can make it smaller: text wraps
-and pages scroll.
+and pages scroll. The window, the icon's menu and its flyout are light or dark as
+Windows' app mode is (**Settings → Personalization → Colors**, on Windows 11),
+and switch as soon as you change it. Windows 10 has no dark mode for them.
 
 **Status** shows:
 

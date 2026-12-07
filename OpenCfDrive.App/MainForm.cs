@@ -47,7 +47,7 @@ internal sealed partial class MainForm : Form
     private readonly Label _driveName = new() { Text = "OpenCfDrive", AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 1), UseMnemonic = false };
     private readonly Label _driveRemote = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = Theme.Subtle, Margin = Padding.Empty, UseMnemonic = false };
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, BackColor = Theme.Page };
-    private readonly ToolTip _tips = new();
+    private ToolTip _tips = new();
 
     private Panel _statusPage = null!;
     private Panel _settingsPage = null!;
@@ -353,6 +353,23 @@ internal sealed partial class MainForm : Form
         _indicator = indicator;
         _driveIcon.Image = Swap(_driveIcon.Image, TrayIcons.Draw(indicator, Square(32)));
         _heroIcon.Image = Swap(_heroIcon.Image, TrayIcons.Draw(indicator, Square(48)));
+    }
+
+    /// <summary>
+    /// In the colours the app draws with now, once it turned light or dark
+    /// (see <see cref="Theme.UseColorMode"/>), keeping all it shows and all
+    /// that is typed in it.
+    /// </summary>
+    public void FollowColorMode()
+    {
+        Theme.FollowColorMode(this);
+        _updateBar.BackColor = UpdateBarColor;
+
+        // A tooltip's window takes its look when made, as a control's does.
+        var remote = _tips.GetToolTip(_driveRemote);
+        _tips.Dispose();
+        _tips = new ToolTip();
+        _tips.SetToolTip(_driveRemote, remote);
     }
 
     /// <summary>Closes for real: the app is exiting.</summary>
