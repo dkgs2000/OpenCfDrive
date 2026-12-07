@@ -228,14 +228,15 @@ function Test-ServerKeepsEmptyFolders { return $script:E2EServerKeepsEmptyFolder
 # reads them from WebDAV only on Nextcloud and ownCloud).
 function Test-ServerHasHashes { return $script:E2EServerHashes }
 
-# On S3 each file's time costs a request of its own, so a folder listed
-# before is listed without times: a sync run looks up the time of each file
-# it finds new or changed (the listing with times paid one per file, changed
-# or not).
+# On S3 each file's time costs a request of its own, so folders are listed
+# without times: a sync run looks up the time of each file it finds changed,
+# and of a file without an MD5 (a listing with times paid one per file,
+# changed or not). A new file shows the time of the listing.
 function Test-ServerListsWithoutTimes { return $script:E2EServerSlowTimes }
 
 # A budget for what differs by server. -TimeLookups: files a sync run finds
-# new or changed, each one lookup more on S3. -HashesLocal: a conflict, where
+# changed, each one lookup more on S3 (new ones cost none there now, so a
+# budget that counts them too is only looser). -HashesLocal: a conflict, where
 # the server keeps hashes, first hashes the local file (it may hold the
 # server's content already, which is no conflict).
 function Get-Budget([hashtable]$Budget, [int]$TimeLookups = 0, [switch]$HashesLocal) {
@@ -1031,6 +1032,26 @@ function Get-E2EScenarios {
             if (@(Get-RcloneListings $from "s36-dir").Count -eq 0) { throw "Sync now did not list s36-dir." }
             Wait-Local "s36-dir" { (Get-LocalLength "s36-dir/f.txt") -eq 15 } "Sync now did not bring the server's change to s36-dir\f.txt."
             Assert-Local "s36-dir/f.txt" "s36-version-two"
+        }
+
+        # On S3 each file's time costs a request (a HEAD) and the MD5 tells
+        # what changed, so a folder is listed without times the first time it
+        # is opened too: a big folder opens as fast as its listing. Its files
+        # show the time of that listing instead (never 1970, a placeholder
+        # made without a time). Other servers give their times for free.
+        New-E2EScenario "S37" "opening a folder for the first time asks none of its files for its time" -Budget @{} -CloudOnly {
+            Set-RemoteFile "s37-dir/a.txt" "a"
+            Set-RemoteFile "s37-dir/b.txt" "b"
+            Set-RemoteFile "s37-dir/c.txt" "c"
+            $from = Get-LogLength $script:E2ERcloneLog
+            Wait-Local "" { Test-Local "s37-dir" } "s37-dir did not appear locally."
+            Wait-Local "s37-dir" { (Test-Local "s37-dir/a.txt") -and (Test-Local "s37-dir/b.txt") -and (Test-Local "s37-dir/c.txt") } "s37-dir's files did not appear locally."
+            $heads = @(Get-ServerHeads $from "s37-dir/")
+            if ($heads.Count -gt 0) { throw "Opening s37-dir asked $($heads.Count) of its files for their time: $($heads -join ' | ')" }
+            foreach ($name in @("a.txt", "b.txt", "c.txt")) {
+                $shown = (Get-Item -LiteralPath (Get-LocalPath "s37-dir/$name") -Force).LastWriteTimeUtc
+                if ($shown.Year -lt 2000) { throw "s37-dir\$name shows $shown as its time." }
+            }
         }
 
         # ---------------- client side -> server ----------------
