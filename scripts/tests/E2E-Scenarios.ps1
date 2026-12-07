@@ -88,6 +88,13 @@ function Update-LocalFolder([string]$Folder) {
     }
 }
 
+# The names in a local folder, sorted, listed as Explorer lists it: the first
+# listing of a folder asks the server.
+function Get-LocalNames([string]$Folder) {
+    return @([System.IO.Directory]::GetFileSystemEntries((Get-LocalPath $Folder)) |
+        ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object)
+}
+
 # Until $Condition holds: a background sync run of the client (it waits for
 # the run to finish), then a listing of $Folder, the way Explorer shows it.
 function Wait-Local {
@@ -355,9 +362,17 @@ function New-E2EScenario {
         [switch]$CloudOnly,
         # Takes the server offline (Suspend-E2EBackend): only a server the run
         # started can be, so it is skipped against a real one.
-        [switch]$PausesServer
+        [switch]$PausesServer,
+        # Has the server slow to list a folder (Suspend-E2EListing): only an
+        # HTTP server the run started is behind the proxy that does it.
+        [switch]$SlowsServer,
+        # Puts many files on the server: skipped against a real one.
+        [switch]$LoadsServer
     )
-    [pscustomobject]@{ Id = $Id; Name = $Name; Run = $Run; Budget = $Budget; CloudOnly = [bool]$CloudOnly; PausesServer = [bool]$PausesServer }
+    [pscustomobject]@{
+        Id = $Id; Name = $Name; Run = $Run; Budget = $Budget; CloudOnly = [bool]$CloudOnly
+        PausesServer = [bool]$PausesServer; SlowsServer = [bool]$SlowsServer; LoadsServer = [bool]$LoadsServer
+    }
 }
 
 # --- activity audit --------------------------------------------------------------
@@ -405,7 +420,7 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
-        Listings = 0; Lookups = 0; LocalHashes = 0; OtherCalls = 0; Errors = 0
+        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; OtherCalls = 0; Errors = 0
     }
     $lines = New-Object System.Collections.Generic.List[string]
 
@@ -423,7 +438,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
             '^(operations/deletefile|operations/rmdirs?|operations/purge|operations/delete)$' { $activity.ServerDeletes++ }
             '^operations/mkdir$' { $activity.ServerFolders++ }
             '^operations/list$' { $activity.Listings++ }
-            '^operations/stat$' { $activity.Lookups++ }
+            # The service's check of whether the server answers asks for one
+            # name that is never there; it is not a lookup of a file.
+            '^operations/stat$' { if ($parameters.Contains('.opencfdrive-check')) { $activity.ServerChecks++ } else { $activity.Lookups++ } }
             '^operations/hashsumfile$' { $activity.LocalHashes++ }
             default { $activity.OtherCalls++ }
         }
@@ -446,18 +463,19 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 }
 
 function Format-Activity($Counts) {
-    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, hash {7}, other {8}, err {9}" -f `
+    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, other {9}, err {10}" -f `
         $Counts.Uploads, $Counts.DownloadBytes, $Counts.ServerRenames, $Counts.ServerDeletes, $Counts.ServerFolders,
-        $Counts.Listings, $Counts.Lookups, $Counts.LocalHashes, $Counts.OtherCalls, $Counts.Errors
+        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.OtherCalls, $Counts.Errors
 }
 
 # Throws if the client did more than the scenario's budget allows. Listings
-# and lookups follow from how often a scenario lists folders, so they are
-# only checked where a scenario sets them; everything else defaults to zero.
+# and lookups follow from how often a scenario lists folders, and checks of the
+# server from how long it is offline or slow, so they are only checked where a
+# scenario sets them; everything else defaults to zero.
 function Assert-WithinBudget($Activity, [hashtable]$Budget) {
     $over = @()
     foreach ($key in @($Activity.Counts.Keys)) {
-        if ($key -in @("Listings", "Lookups") -and -not $Budget.ContainsKey($key)) { continue }
+        if ($key -in @("Listings", "Lookups", "ServerChecks") -and -not $Budget.ContainsKey($key)) { continue }
         $allowed = if ($Budget.ContainsKey($key)) { $Budget[$key] } else { 0 }
         # One sent again is looked up first.
         if ($key -in @("Uploads", "Lookups")) { $allowed += $Activity.Resends }
@@ -1386,6 +1404,107 @@ function Get-E2EScenarios {
             if ($lately -ne "Upload c34.txt Done 6; Upload c34-folder/first.txt Done 5") { throw "The service lists: $lately" }
             if (@($list.Active).Count -ne 0) { throw "The service lists $(@($list.Active).Count) file(s) on their way." }
         }
+
+        # ---------------- a slow or big server ----------------
+        # Last: they take a while, and S39 leaves 10,000 files on the drive.
+
+        # A server that answers but is slow to list a folder: the proxy holds
+        # the listing until the client has checked the server, which it does
+        # once the listing has gone 10 s without an answer. The server answers
+        # the check, so the listing is waited for: the folder opens with its
+        # files, and the drive stays online.
+        New-E2EScenario "S37" "the server is slow to list a folder (past 10 s): it is checked, answers, and the folder opens with its files" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -CloudOnly -SlowsServer {
+            Set-RemoteFile "s37-slow/a.txt" "a"
+            Set-RemoteFile "s37-slow/b.txt" "b"
+            Wait-Local "" { Test-Local "s37-slow" } "s37-slow did not appear locally."
+            $from = Get-LogLength $script:E2EServiceLog
+            Suspend-E2EListing "s37-slow" -Until ".opencfdrive-check"
+            try {
+                $clock = [System.Diagnostics.Stopwatch]::StartNew()
+                $names = @(Get-LocalNames "s37-slow")
+                $ms = $clock.ElapsedMilliseconds
+            } finally {
+                Resume-E2EListing
+            }
+            Write-E2ELog "  s37-slow opened after $ms ms with: $($names -join ', ')"
+            if ((Get-E2EProxyState).held -ne 1) { throw "The proxy did not hold the listing of s37-slow." }
+            if (($names -join ',') -ne "a.txt,b.txt") { throw "s37-slow opened with '$($names -join ', ')' instead of a.txt and b.txt." }
+            if ($ms -lt 10000) { throw "s37-slow opened after $ms ms, before the server was checked." }
+            $log = Read-LogSlice $script:E2EServiceLog $from (Get-LogLength $script:E2EServiceLog)
+            if ($log -notmatch "No answer yet to the listing of 's37-slow' after 10 s, but the server answers") {
+                throw "The service did not log that the server answered its check while it waited for the listing of s37-slow."
+            }
+            $state = (Get-ServiceAnswer "status").State
+            if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }
+            Assert-Local "s37-slow/b.txt" "b"
+        }
+        # Past Windows' wait (50 s) the folder opens empty, as it would with
+        # nothing from the server, and the listing goes on: when it ends, the
+        # folder fills in from it, without being listed again, and Explorer is
+        # told. The drive stays online throughout.
+        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it opens empty, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -CloudOnly -SlowsServer {
+            Set-RemoteFile "s38-slow/a.txt" "a"
+            Set-RemoteFile "s38-slow/b.txt" "b"
+            Wait-Local "" { Test-Local "s38-slow" } "s38-slow did not appear locally."
+            $from = Get-LogLength $script:E2ERcloneLog
+            $serviceFrom = Get-LogLength $script:E2EServiceLog
+            Suspend-E2EListing "s38-slow"
+            try {
+                $clock = [System.Diagnostics.Stopwatch]::StartNew()
+                $names = @(Get-LocalNames "s38-slow")
+                $ms = $clock.ElapsedMilliseconds
+                Write-E2ELog "  s38-slow opened after $ms ms with: $(if ($names.Count -gt 0) { $names -join ', ' } else { 'nothing' })"
+                if ((Get-E2EProxyState).holding -ne 1) { throw "The proxy was not holding the listing of s38-slow when the folder opened." }
+                if ($names.Count -ne 0) { throw "s38-slow opened with '$($names -join ', ')' though its listing had not ended." }
+                if ($ms -lt 49000) { throw "s38-slow opened after $ms ms, before Windows' wait was up." }
+                if (-not (Test-OnlineOnlyFolder "s38-slow")) { throw "s38-slow shows as listed though its listing has not ended." }
+                $state = (Get-ServiceAnswer "status").State
+                if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }
+            } finally {
+                Resume-E2EListing
+            }
+
+            $clock.Restart()
+            if (-not (Wait-ForAttributes (Get-LocalPath "s38-slow") { -not (Test-OnlineOnlyFolder "s38-slow") } -TimeoutSeconds 60)) {
+                throw "s38-slow was not filled in when its listing ended."
+            }
+            Write-E2ELog "  s38-slow filled in $($clock.ElapsedMilliseconds) ms after its listing was let go"
+            $names = @(Get-LocalNames "s38-slow")
+            if (($names -join ',') -ne "a.txt,b.txt") { throw "s38-slow has '$($names -join ', ')' instead of a.txt and b.txt." }
+            Assert-Local "s38-slow/b.txt" "b"
+            $listings = @(Get-RcloneListings $from "s38-slow")
+            if ($listings.Count -ne 1) { throw "s38-slow was listed $($listings.Count) times; once is enough." }
+            $log = Read-LogSlice $script:E2EServiceLog $serviceFrom (Get-LogLength $script:E2EServiceLog)
+            if ($log -notmatch "Listing 's38-slow' ended after Windows stopped waiting for it -> 2 new, handed out as placeholders\.") {
+                throw "The service did not log that it filled s38-slow from the listing that went on."
+            }
+        }
+        # Issue #33: a folder of about 10,000 files opened empty. It opens in
+        # full, from one listing, within Windows' wait. Nothing in it is
+        # downloaded, so sync runs leave it alone afterwards.
+        New-E2EScenario "S39" "a folder of 10,000 files opens in full, from one listing" -Budget @{} -CloudOnly -LoadsServer {
+            $staging = New-StagingDirectory
+            for ($i = 1; $i -le 10000; $i++) {
+                [System.IO.File]::WriteAllText((Join-Path $staging ("f{0:D5}.txt" -f $i)), "$i")
+            }
+            # Many at a time, and without the pause rclone's WebDAV client
+            # makes between requests (10 ms): it took minutes with it.
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            Invoke-ServerRclone @("copy", $staging, (Join-RemoteFolder "s39-big"), "--transfers", "32", "--checkers", "32", "--webdav-pacer-min-sleep", "0") | Out-Null
+            Write-E2ELog "  10,000 files put on the server in $($clock.ElapsedMilliseconds) ms"
+            Remove-IfExists $staging
+            Wait-Local "" { Test-Local "s39-big" } "s39-big did not appear locally."
+
+            $from = Get-LogLength $script:E2ERcloneLog
+            $clock.Restart()
+            $count = [System.IO.Directory]::GetFileSystemEntries((Get-LocalPath "s39-big")).Count
+            $ms = $clock.ElapsedMilliseconds
+            Write-E2ELog "  s39-big opened after $ms ms with $count files"
+            if ($count -ne 10000) { throw "s39-big opened with $count of its 10,000 files." }
+            if (Test-OnlineOnlyFolder "s39-big") { throw "s39-big does not show as listed." }
+            $listings = @(Get-RcloneListings $from "s39-big")
+            if ($listings.Count -ne 1) { throw "s39-big was listed $($listings.Count) times; once is enough." }
+        }
     )
 }
 
@@ -1421,6 +1540,14 @@ function Invoke-E2EScenarios {
         }
         if ($scenario.PausesServer -and $script:E2EBackend -eq "remote") {
             $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "a real server cannot be taken offline by the test" })
+            continue
+        }
+        if ($scenario.SlowsServer -and -not $script:E2EProxyUrl) {
+            $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "only an HTTP server the run started is behind the proxy that slows it" })
+            continue
+        }
+        if ($scenario.LoadsServer -and $script:E2EBackend -eq "remote") {
+            $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "it would put 10,000 files on a real server" })
             continue
         }
 

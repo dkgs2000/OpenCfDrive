@@ -34,6 +34,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly SyncRootRegistrar _registrar = new();
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly ItemStates _itemStates;
+    private readonly Action<string> _folderChanged;
 
     private RcloneRcClient? _rc;
     private RcloneServeClient? _serve;
@@ -190,7 +191,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// How long such a listing waits for a move under way, within the
-    /// listing's own limit (<see cref="SyncRootConnection.ListingTimeout"/>).
+    /// listing's own limit (<see cref="SyncRootConnection.ListingLimit"/>).
     /// </summary>
     private static readonly TimeSpan FolderMoveWait = TimeSpan.FromSeconds(5);
 
@@ -224,14 +225,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
     }
 
+    /// <param name="folderChanged">
+    /// Tells Explorer a folder's contents changed, after placeholders are put
+    /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
         RcloneEndpoint rclone,
         string dbPath,
         Action<string>? log = null,
-        bool forceSimulation = false)
+        bool forceSimulation = false,
+        Action<string>? folderChanged = null)
     {
+        _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _syncRootPath = syncRootPath;
         _remote = remote;
         _rclone = rclone;
@@ -560,12 +567,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _rc = new RcloneRcClient(_rclone);
                 _serve = new RcloneServeClient(_rclone, _remote);
 
-                // Checked with a listing of the drive's top folder, given as
-                // long as any listing.
+                // Checked with a request for one name in the drive's top
+                // folder: never a listing, which can take long for a big
+                // folder however well the server answers.
                 var rc = _rc;
                 _server = new ServerConnection(
-                    cancellationToken => rc.ListDirectoryAsync(_remote, string.Empty, new ListingOptions(WithTimes: false), cancellationToken),
-                    SyncRootConnection.ListingTimeout,
+                    cancellationToken => rc.CheckServerAsync(_remote, cancellationToken),
+                    ServerConnection.CheckTimeout,
                     _log);
                 // Back online, a full run (Nextcloud runs a sync then too):
                 // everything kept for the server goes first.
@@ -591,7 +599,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     listDirectory: ListFolderForWindowsAsync,
                     server: _server,
                     prepareDownload: PrepareDownload,
-                    problem: ReportProblem);
+                    problem: ReportProblem,
+                    folderChanged: _folderChanged);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -1807,39 +1816,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         IReadOnlyList<PlaceholderEntry> entries;
-        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        try
         {
-            timeout.CancelAfter(SyncRootConnection.ListingTimeout);
-            try
+            entries = _server is { } server
+                ? await server.RunAsync(
+                    token => ListNewRemoteEntriesAsync(directory, token),
+                    SyncRootConnection.BackgroundListingLimit,
+                    $"the listing of '{directory}'",
+                    cancellationToken).ConfigureAwait(false)
+                : await ListWithoutServerCheckAsync(directory, cancellationToken).ConfigureAwait(false);
+            _server?.Succeeded();
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            var reason = ex.Message;
+            if (ServerConnection.IsUnreachable(ex))
             {
-                entries = await ListNewRemoteEntriesAsync(directory, timeout.Token).ConfigureAwait(false);
-                _server?.Succeeded();
+                _server?.Failed(reason);
+                return FolderCheck.Unreachable;
             }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+
+            // Deleted or renamed on the server since the folder above was
+            // last listed (which can be a while ago: see
+            // FolderPollSchedule): the run lists that one now, and its
+            // listing removes this folder here. Said as a problem only
+            // if the folder above still lists it.
+            if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
             {
-                var reason = timeout.IsCancellationRequested
-                    ? $"no answer within {SyncRootConnection.ListingTimeout.TotalSeconds:0} s"
-                    : ex.Message;
-                if (timeout.IsCancellationRequested || ServerConnection.IsUnreachable(ex))
-                {
-                    _server?.Failed(reason);
-                    return FolderCheck.Unreachable;
-                }
-
-                // Deleted or renamed on the server since the folder above was
-                // last listed (which can be a while ago: see
-                // FolderPollSchedule): the run lists that one now, and its
-                // listing removes this folder here. Said as a problem only
-                // if the folder above still lists it.
-                if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
-                {
-                    _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
-                    return FolderCheck.NotFound;
-                }
-
-                ReportProblem($"Background sync could not list '{directory}' ({reason}); the next run tries again.");
-                return IsNotFound(ex) && directory.Length > 0 ? FolderCheck.NotFound : FolderCheck.Failed;
+                _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
+                return FolderCheck.NotFound;
             }
+
+            ReportProblem($"Background sync could not list '{directory}' ({reason}); the next run tries again.");
+            return IsNotFound(ex) && directory.Length > 0 ? FolderCheck.NotFound : FolderCheck.Failed;
         }
 
         _notFound.Remove(directory);
@@ -1858,10 +1867,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _log?.Invoke(
                 $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
                 (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
+
+            // A window open on the folder would not show them: Explorer is
+            // not told of placeholders made this way.
+            if (result.Created > 0)
+            {
+                _folderChanged(LocalPathOf(directory));
+            }
         }
 
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);
         return FolderCheck.Listed;
+    }
+
+    /// <summary>A background listing where no server state is kept: within its limit alone.</summary>
+    private async Task<IReadOnlyList<PlaceholderEntry>> ListWithoutServerCheckAsync(string directory, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(SyncRootConnection.BackgroundListingLimit);
+        return await ListNewRemoteEntriesAsync(directory, limit.Token).ConfigureAwait(false);
     }
 
     /// <summary>rclone's answer for a folder the server does not have (404).</summary>

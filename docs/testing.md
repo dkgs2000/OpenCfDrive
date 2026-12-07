@@ -65,6 +65,13 @@ folder in the run's temp folder, in a process of its own. It isn't the
 client's rclone. The client reaches it only over HTTP, through its own rclone,
 as it would any server.
 
+An HTTP server (WebDAV, S3) is reached through the tests' own proxy
+(`scripts\tests\E2E-Proxy.cs`, built at the start of the run), as a user's
+server may be behind a reverse proxy. The proxy passes every request on as it
+came, and a scenario can have it hold the listing of one folder: a server that
+answers, but is slow to list. The scenarios' own server-side rclone goes to the
+server itself. Its log is `proxy.log` in the run's temp folder.
+
 ```powershell
 .\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
 .\scripts\tests\E2E-Run.ps1 -Backend s3      # cloud mode, S3
@@ -101,7 +108,8 @@ nothing, so the image has to be there already:
 As with Apache, the container is paused for the scenarios that take the server
 offline, so none of them is skipped, and removed at the end. Over SFTP rclone
 makes a hash by reading the whole file, so the client uses none, and the
-scenarios expect none.
+scenarios expect none. No proxy stands in front of an SFTP server, so the
+scenarios that slow the server (S37, S38) are skipped.
 
 CI's Windows machines can't run Linux containers, so there both run without
 Docker:
@@ -129,7 +137,8 @@ the end:
 - What the server keeps (hashes, empty folders, file times) is read from
   `rclone backend features` instead of assumed.
 - The scenarios that take the server offline (S18, S31, S33, C24, C30) are
-  skipped: only a server the run started can be paused.
+  skipped: only a server the run started can be paused. So are those that slow
+  it (S37, S38), and the one that puts 10,000 files on it (S39).
 
 While it runs, a drive of yours on that remote shows the folder too.
 
@@ -191,7 +200,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S36`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S39`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -229,6 +238,12 @@ Explorer does, and expects the local side to match:
   content leaves it local; and a sync run of a folder listed before sends no
   per-file request for an unchanged file (counted from rclone's request log,
   which the S3 run keeps with `--dump headers`)
+- a slow server (WebDAV and S3, through the proxy): a folder whose listing
+  goes past 10 s has the server checked. It answers, so the listing is waited
+  for, the folder opens with its files, and the drive stays online. Past
+  Windows' wait (50 s) the folder opens empty and the listing goes on; when
+  it ends, the folder fills in from it, without being listed again
+- a folder of 10,000 files opens in full, from one listing (issue #33)
 
 Mock mode skips these. It's a test stand-in over a plain folder, with no way
 to know when a folder is opened, so it copies the server once at startup.
