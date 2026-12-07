@@ -224,6 +224,58 @@ public class SqliteMetadataStoreTests
     }
 
     [Fact]
+    public void Initialize_KeepsTheDatabaseInWalMode_AsNextcloudDoes()
+    {
+        var path = TempDbPath();
+        new SqliteMetadataStore(path).Initialize();
+
+        using var connection = new SqliteConnection($"Data Source={path}");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA journal_mode;";
+        Assert.Equal("wal", command.ExecuteScalar() as string);
+    }
+
+    [Fact]
+    public void UpsertFiles_WritesEveryRow_AndUpdatesTheOnesItHas()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        var serverTime = new DateTimeOffset(2026, 12, 7, 11, 0, 0, TimeSpan.Zero);
+        var written = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        store.UpsertFile("photos/IMG_00001.jpg", @"C:\drive\photos\IMG_00001.jpg", "photos/IMG_00001.jpg", 7, false, false, 1, null);
+
+        // What a listing of a folder of 10,000 files writes, in one call.
+        var rows = Enumerable.Range(1, 10_000)
+            .Select(i => new FileRow(
+                $"photos/IMG_{i:D5}.jpg",
+                $@"C:\drive\photos\IMG_{i:D5}.jpg",
+                FileIdentity: $"photos/IMG_{i:D5}.jpg",
+                FileId: 0,
+                IsPlaceholder: true,
+                IsDirectory: false,
+                Size: i,
+                ModifiedUtc: serverTime,
+                InSync: true,
+                Hash: i % 2 == 0 ? $"md5:{i}" : null))
+            .Append(new FileRow("photos/sub/", @"C:\drive\photos\sub", "photos/sub/", 0, true, true, 0, serverTime, InSync: true,
+                LocalSize: 3, LocalWriteUtc: written))
+            .ToList();
+        store.UpsertFiles(rows);
+        store.UpsertFiles([]);
+
+        Assert.Equal(10_001, store.Count());
+        var updated = store.GetByRemotePath("photos/IMG_00001.jpg")!;
+        Assert.Equal((0L, true, true, 1L, (string?)null), (updated.FileId, updated.IsPlaceholder, updated.InSync, updated.Size, updated.Hash));
+        var last = store.GetByRemotePath("photos/IMG_10000.jpg")!;
+        Assert.Equal((10_000L, "md5:10000", serverTime.UtcDateTime), (last.Size, last.Hash, DateTime.Parse(last.ModifiedUtc!, null, System.Globalization.DateTimeStyles.RoundtripKind)));
+        var folder = store.GetByRemotePath("photos/sub/")!;
+        Assert.True(folder.IsDirectory);
+        Assert.Equal<(long, DateTime)?>((3, written), folder.SyncedLocalState);
+        Assert.Equal(10_001, store.GetChildren("photos").Count);
+    }
+
+    [Fact]
     public void Initialize_MigratesLegacySchema()
     {
         var path = TempDbPath();

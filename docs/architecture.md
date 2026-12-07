@@ -91,6 +91,11 @@ The invariants below spell out how.
   a placeholder with on-demand population, so it is listed when opened. The
   callback must always be completed. An unanswered request blocks the shell
   until cfapi gives up after 60 s with `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`.
+  The new items' rows are written to the state database in one transaction
+  before the answer, and the database is kept as Nextcloud keeps its journal:
+  WAL, with `synchronous=NORMAL`. A commit per row, each flushed to disk, made
+  a folder of 10,000 files take 37 s to open; it now takes about 3 s, most of
+  it Windows taking the placeholders.
 - **Listed folders stay listed; the background sync keeps them current.** The
   answer sets `CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION`
   and the folder stays fully populated, as Nextcloud's and OneDrive's folders

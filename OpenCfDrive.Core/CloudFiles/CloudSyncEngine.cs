@@ -894,6 +894,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var changed = new List<ChangedFile>();
 
         var entries = new List<PlaceholderEntry>();
+        // The new items' rows, written together once all are known.
+        var rows = new List<FileRow>();
         var now = DateTimeOffset.UtcNow;
         foreach (var item in items)
         {
@@ -979,17 +981,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             var size = item.IsDirectory ? 0 : item.Size;
-            _store.UpsertFile(
+            rows.Add(new FileRow(
                 remotePath,
                 localPath,
-                fileIdentity: remotePath,
-                fileId: 0,
-                isPlaceholder: true,
-                isDirectory: item.IsDirectory,
-                size: size,
-                modifiedUtc: item.ModifiedTime,
-                inSync: true,
-                hash: item.IsDirectory ? null : item.Hash);
+                FileIdentity: remotePath,
+                FileId: 0,
+                IsPlaceholder: true,
+                IsDirectory: item.IsDirectory,
+                Size: size,
+                ModifiedUtc: item.ModifiedTime,
+                InSync: true,
+                Hash: item.IsDirectory ? null : item.Hash));
 
             _providerWrites[landingDirectory is null ? localPath : Path.Combine(landingDirectory, Path.GetFileName(relative))] = now;
             entries.Add(new PlaceholderEntry(
@@ -999,6 +1001,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 ModifiedUtc: item.ModifiedTime,
                 FileIdentity: remotePath));
         }
+
+        // In one transaction: a commit per row made a folder of 10,000 files
+        // take 32 s to open, and Windows waits only 60 s for the answer.
+        _store.UpsertFiles(rows);
 
         var deleted = known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
         if (deleted.Count > 0 || changed.Count > 0)
