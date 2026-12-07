@@ -466,6 +466,31 @@ public sealed class CloudPlaceholderService
             IntPtr.Zero)));
     }
 
+    /// <summary>
+    /// Marks a directory placeholder fully populated, as a FETCH_PLACEHOLDERS
+    /// answer with DISABLE_ON_DEMAND_POPULATION does: Windows lists it from
+    /// disk from now on. For a folder whose listing ended after Windows had
+    /// stopped waiting for it.
+    /// </summary>
+    public bool DisableOnDemandPopulation(string directoryPath)
+    {
+        if (!CloudFilesCapability.Current.IsSupported || !Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        return CfApi.Succeeded(WithWin32Handle(directoryPath, handle => CfApi.CfUpdatePlaceholder(
+            handle,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            0,
+            IntPtr.Zero,
+            0,
+            CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+            out _,
+            IntPtr.Zero)));
+    }
+
     private (int Created, int Failed, List<string> Errors) CreateBatch(
         string directoryPath,
         IReadOnlyList<PlaceholderEntry> batch)

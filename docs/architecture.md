@@ -143,11 +143,15 @@ The invariants below spell out how.
   HEAD on S3), so it stays small however big the folder is. No answer to it
   within 10 s (offline usually means rclone is up but keeps retrying an
   unreachable server): the listing is given up and the drive goes offline.
-  An answer: the listing is waited for, from its start up to 50 s for a
-  folder Windows opens (Windows gives up at 60 s) and up to 5 min in the
-  background sync (Nextcloud's network timeout). A folder still not listed at
-  50 s shows what is local, says so as a problem and is listed when it is
-  next opened; the drive stays online.
+  An answer: the listing is waited for, up to 5 min from its start
+  (Nextcloud's network timeout), in the background sync and for a folder
+  Windows opens alike. Windows' request waits 50 s of that (Windows gives up
+  at 60 s); past it the folder shows what is local for now, and the listing
+  goes on: when it ends, what it found is handed out as placeholders and the
+  folder is marked fully populated, so it opens with them. A request for the
+  folder meanwhile waits for the same listing, never a second one. Past
+  5 min the listing is given up, a problem says so, and the folder is listed
+  when it is next opened; the drive stays online.
 - **Offline is a state, as in Nextcloud and OneDrive.** A request that cannot
   reach the server (no answer, nor to a check; no connection to rclone; or
   rclone's own network error) puts the drive offline (`ServerConnection`).

@@ -195,15 +195,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private static readonly TimeSpan FolderMoveWait = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// How long the background sync waits for one folder's listing: Nextcloud's
-    /// network timeout (5 min). Nobody waits on it, so a big folder on a slow
-    /// server gets its time; a listing with no answer after
-    /// <see cref="ServerConnection.CheckAfter"/> has the server checked, and
-    /// only no answer to that puts the drive offline.
-    /// </summary>
-    private static readonly TimeSpan BackgroundListingLimit = TimeSpan.FromMinutes(5);
-
-    /// <summary>
     /// How long such a download waits, well within the 60 s Windows gives a
     /// download before it fails the read.
     /// </summary>
@@ -1816,7 +1807,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             entries = _server is { } server
                 ? await server.RunAsync(
                     token => ListNewRemoteEntriesAsync(directory, token),
-                    BackgroundListingLimit,
+                    SyncRootConnection.BackgroundListingLimit,
                     $"the listing of '{directory}'",
                     cancellationToken).ConfigureAwait(false)
                 : await ListWithoutServerCheckAsync(directory, cancellationToken).ConfigureAwait(false);
@@ -1872,7 +1863,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task<IReadOnlyList<PlaceholderEntry>> ListWithoutServerCheckAsync(string directory, CancellationToken cancellationToken)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(BackgroundListingLimit);
+        limit.CancelAfter(SyncRootConnection.BackgroundListingLimit);
         return await ListNewRemoteEntriesAsync(directory, limit.Token).ConfigureAwait(false);
     }
 

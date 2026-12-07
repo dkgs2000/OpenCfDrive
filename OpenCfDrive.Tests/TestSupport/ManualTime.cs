@@ -11,6 +11,7 @@ internal sealed class ManualTime : TimeProvider
 {
     private readonly object _gate = new();
     private readonly List<ManualTimer> _timers = [];
+    private readonly Dictionary<int, TaskCompletionSource> _scheduledOne = [];
     private TaskCompletionSource? _scheduled;
     private DateTimeOffset _now = new(2026, 1, 1, 8, 0, 0, TimeSpan.Zero);
 
@@ -53,6 +54,25 @@ internal sealed class ManualTime : TimeProvider
         }
     }
 
+    /// <summary>Completes once timer <paramref name="index"/> is scheduled; at once if it is.</summary>
+    public Task Scheduled(int index)
+    {
+        lock (_gate)
+        {
+            if (index < _timers.Count && _timers[index].Due is not null)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (!_scheduledOne.TryGetValue(index, out var waiter))
+            {
+                _scheduledOne[index] = waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            return waiter.Task;
+        }
+    }
+
     public void Fire() => Fire(0);
 
     public void Fire(int index)
@@ -86,13 +106,17 @@ internal sealed class ManualTime : TimeProvider
         return timer;
     }
 
-    private void OnChanged(TimeSpan? due)
+    private void OnChanged(ManualTimer timer, TimeSpan? due)
     {
         if (due is not null)
         {
             lock (_gate)
             {
                 _scheduled?.TrySetResult();
+                if (_scheduledOne.Remove(_timers.IndexOf(timer), out var waiter))
+                {
+                    waiter.TrySetResult();
+                }
             }
         }
     }
@@ -104,7 +128,7 @@ internal sealed class ManualTime : TimeProvider
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
             Due = dueTime == global::System.Threading.Timeout.InfiniteTimeSpan ? null : dueTime;
-            owner.OnChanged(Due);
+            owner.OnChanged(this, Due);
             return true;
         }
 
