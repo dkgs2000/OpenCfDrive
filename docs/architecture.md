@@ -317,6 +317,14 @@ The invariants below spell out how.
   of it first. So a new identity, `MARK_IN_SYNC`, and a server change to a file
   that is not fully local go through a `WRITE_DAC`-only handle
   (`WithMetadataHandle`), and nothing is downloaded.
+- **A file is made a placeholder through a handle without data access.**
+  Windows leaves such a handle out of the sharing check, so it keeps no
+  program out; Nextcloud converts a file the same way. The Cloud Files handle
+  with write access shares everything, but still refuses, at once and without
+  waiting, a program that opens the file without sharing writing (cmd's
+  `echo >`, .NET's `File` methods): an edit saved right after a file's first
+  upload failed as "in use" (`ConvertToPlaceholder_KeepsNoProgramOut`). A
+  folder is converted through the Cloud Files handle, as in Nextcloud.
 - **A file not fully on disk is held too before a server change replaces it.**
   It holds nothing local: a program's write to it makes Windows download all
   of it first (see "A read returns once the whole file is downloaded" below).

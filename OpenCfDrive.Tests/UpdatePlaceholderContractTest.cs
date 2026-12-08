@@ -347,6 +347,46 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
         });
     }
 
+    /// <summary>
+    /// Making a file a placeholder (as after its first upload) keeps no
+    /// program out of it. It went through a Cloud Files handle with write
+    /// access, which shares everything but still refuses, at once and
+    /// without waiting, every program that opens the file without sharing
+    /// writing, as cmd's "echo &gt;" and .NET's File methods do: an edit saved
+    /// right after the upload failed as "in use" (seen on CI in
+    /// UploadContractTests.AnotherPcsVersionThatLandsRightAfter_IsKept).
+    /// Sharing is checked both ways, so it is pinned from the other side: a
+    /// file a program has open so is still converted. The conversion goes
+    /// through a handle without data access, as Nextcloud's does, which
+    /// Windows leaves out of the sharing check.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(FileAccess.Write)]
+    [InlineData(FileAccess.Read)]
+    public void ConvertToPlaceholder_KeepsNoProgramOut(FileAccess access)
+    {
+        RunInSyncRoot(() => [], (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "new.txt");
+            File.WriteAllText(path, "first");
+            using (var program = new FileStream(path, FileMode.Open, access, FileShare.Read))
+            {
+                Assert.True(
+                    placeholders.ConvertToPlaceholder(path, CloudPlaceholderService.BuildFileIdentity("new.txt"), markInSync: true),
+                    $"A file open in another program ({access}, sharing reading only) was not made a placeholder.");
+                var state = placeholders.QueryState(path);
+                Assert.True(state is { IsPlaceholder: true, InSync: true }, "The file is not a placeholder in sync.");
+                if (access == FileAccess.Write)
+                {
+                    program.Write("edited"u8);
+                }
+            }
+
+            Assert.Equal(access == FileAccess.Write ? "edited" : "first", File.ReadAllText(path));
+            Assert.Equal(0, fetches());
+        });
+    }
+
     private static readonly int SharingViolation = unchecked((int)0x80070020);
     private const int StatusSharingViolation = unchecked((int)0xC0000043);
 

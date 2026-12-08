@@ -333,7 +333,10 @@ public sealed class CloudPlaceholderService
     /// <param name="exclusive">
     /// A handle that shares nothing: refused while another program has the
     /// file open, and while it is held another program's open waits.
-    /// Without it the handle shares everything and is given even then.
+    /// Without it the handle shares everything and is given even then; but
+    /// it has write access, so while it is held a program that opens the
+    /// file without sharing writing is refused at once, without waiting
+    /// (ConvertToPlaceholder_KeepsNoProgramOut).
     /// </param>
     private static int WithWin32Handle(string localPath, Func<IntPtr, int> action, bool exclusive = false)
     {
@@ -775,13 +778,23 @@ public sealed class CloudPlaceholderService
                 flags |= CF_CONVERT_FLAGS.CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION;
             }
 
-            return CfApi.Succeeded(WithWin32Handle(localPath, handle => CfApi.CfConvertToPlaceholder(
+            int Convert(IntPtr handle) => CfApi.CfConvertToPlaceholder(
                 handle,
                 identityPtr,
                 (uint)fileIdentity.Length,
                 flags,
                 out _,
-                IntPtr.Zero)));
+                IntPtr.Zero);
+
+            // A file through a handle without data access, as Nextcloud
+            // converts one: Windows leaves it out of the sharing check, so
+            // it keeps no program out. WithWin32Handle's has write access,
+            // and an edit saved right after a file's first upload failed as
+            // "in use" (ConvertToPlaceholder_KeepsNoProgramOut). A folder
+            // goes through the Cloud Files handle, as Nextcloud's does.
+            return CfApi.Succeeded(File.Exists(localPath)
+                ? WithMetadataHandle(localPath, Convert)
+                : WithWin32Handle(localPath, Convert));
         }
         finally
         {
