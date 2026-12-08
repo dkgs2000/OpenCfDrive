@@ -49,6 +49,13 @@ internal static class Theme
     // text is too faint to read easily.
     private static readonly Color DarkSubtle = Color.FromArgb(0xB0, 0xB0, 0xB0);
 
+    // Links on a dark background as Windows 11 draws them with its default
+    // accent: the accent's lightest shade, the next one while pressed
+    // (WinUI's AccentTextFillColorPrimary and Tertiary). WinForms draws
+    // links blue, and red while pressed, in either mode.
+    private static readonly Color DarkLink = Color.FromArgb(0x99, 0xEB, 0xFF);
+    private static readonly Color DarkLinkPressed = Color.FromArgb(0x4C, 0xC2, 0xFF);
+
     public static Color Good => Dark ? DarkGood : LightGood;
 
     public static Color Busy => Dark ? DarkBusy : LightBusy;
@@ -89,6 +96,20 @@ internal static class Theme
         : color == LightProblem || color == DarkProblem ? Problem
         : color == DarkSubtle || color == SystemColors.GrayText ? Subtle
         : color;
+
+    /// <summary>
+    /// The links in <paramref name="root"/> in the mode the app draws in now:
+    /// Windows' dark link colours, or WinForms' own (empty) in light mode and
+    /// in high contrast.
+    /// </summary>
+    public static void ColorLinks(Control root)
+    {
+        foreach (var link in Descendants(root).OfType<LinkLabel>())
+        {
+            link.LinkColor = Dark ? DarkLink : Color.Empty;
+            link.ActiveLinkColor = Dark ? DarkLinkPressed : Color.Empty;
+        }
+    }
 
     /// <summary>
     /// <paramref name="window"/>, made before the app turned light or dark
@@ -142,6 +163,8 @@ internal static class Theme
                     Call(RecreateHandleMethod, control);
                 }
             }
+
+            ColorLinks(window);
 
             foreach (var (box, text) in typed.Where(t => t.Box.Text != t.Text))
             {

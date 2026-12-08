@@ -619,7 +619,8 @@ public sealed class MainFormLayoutTests
     /// <summary>
     /// The text reads on the pages and the cards, light and dark: at least
     /// 4.5 to 1, as WCAG asks of text, also on a line under the pointer and
-    /// on the chosen page's name. The cards stand apart from the page, and
+    /// on the chosen page's name, and the window's links on what is behind
+    /// them. The cards stand apart from the page, and
     /// what is under the pointer or chosen from what is not.
     /// </summary>
     [Theory]
@@ -653,6 +654,11 @@ public sealed class MainFormLayoutTests
             }
         }
 
+        using (var form = new MainForm(Samples.App("update ready")))
+        {
+            problems.AddRange(LinkProblems(form));
+        }
+
         Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
         Assert.True(Contrast(Theme.Card, Theme.Page) > 1.1, "the cards do not stand apart from the page");
         Assert.True(Contrast(Theme.Hover, Theme.Page) > 1.05, "what is under the pointer does not stand apart");
@@ -664,7 +670,8 @@ public sealed class MainFormLayoutTests
     /// other way round): the window follows as it is, on the same page, with
     /// what was typed and not saved, the theme's colours swapped, every
     /// control's native window made anew (WinForms gives it its look then),
-    /// its input fields drawn in the new mode, and laid out as before.
+    /// its input fields drawn in the new mode, its links readable, and laid
+    /// out as before.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -752,18 +759,23 @@ public sealed class MainFormLayoutTests
                     page.Checked = true;
                     Descendants(fresh).OfType<NavItem>().Single(n => n.Text == page.Text).Checked = true;
                     Application.DoEvents();
+                    if (Pictures is { Length: > 0 })
+                    {
+                        Save(form, Path.Combine(Pictures, $"followed-{where}-{page.Text}.png".Replace(' ', '-')));
+                    }
+
                     var made = DrawnControls(fresh);
                     var followed = DrawnControls(form);
                     Assert.True(
                         made.SequenceEqual(followed),
                         $"{where}, {page.Text} page: drawn as {string.Join(", ", followed)}, a window made {(dark ? "dark" : "light")} draws {string.Join(", ", made)}");
                 }
+
+                Assert.Equal(LinkColours(fresh), LinkColours(form));
             }
 
-            if (Pictures is { Length: > 0 })
-            {
-                Save(form, Path.Combine(Pictures, $"followed-{where.Replace(' ', '-')}.png"));
-            }
+            var links = LinkProblems(form).ToList();
+            Assert.True(links.Count == 0, $"{where}: " + string.Join(Environment.NewLine, links));
         }
     });
 
@@ -847,6 +859,16 @@ public sealed class MainFormLayoutTests
 
         return true;
     }
+
+    /// <summary>Each link whose text does not read on what is behind it: under 4.5 to 1.</summary>
+    private static IEnumerable<string> LinkProblems(Control root) =>
+        Descendants(root).OfType<LinkLabel>()
+            .Where(l => Contrast(l.LinkColor, l.BackColor) < 4.5)
+            .Select(l => $"{Describe(l)} ({l.LinkColor}) on {l.BackColor}: {Contrast(l.LinkColor, l.BackColor):0.00} to 1");
+
+    /// <summary>Each link's colours, at rest and pressed.</summary>
+    private static List<string> LinkColours(Control root) =>
+        Descendants(root).OfType<LinkLabel>().Select(l => $"{Describe(l)} {l.LinkColor} {l.ActiveLinkColor}").ToList();
 
     /// <summary>WCAG's contrast ratio of two colours, 1 to 21.</summary>
     private static double Contrast(Color a, Color b)

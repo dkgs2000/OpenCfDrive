@@ -82,6 +82,7 @@ internal sealed partial class MainForm : Form
         BuildNav();
         Controls.Add(_pages);
         Controls.Add(_nav);
+        Theme.ColorLinks(this);
         _nav.TabIndex = 0;
         _pages.TabIndex = 1;
 
