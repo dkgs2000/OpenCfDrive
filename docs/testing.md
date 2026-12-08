@@ -45,8 +45,9 @@ opens at and at its smallest. On every page it checks that no text is cut off, e
 fits its words, nothing overlaps or sticks out, inputs keep room to type, cards
 have no empty rows, and the activity list keeps some lines. It also checks that
 the spacing follows the screen's scale, that text reads on its background in
-both modes, and that an open window switches when Windows does, keeping what
-is typed. To look at the pages yourself, set
+both modes, that an open window switches when Windows does, keeping what
+is typed, and that a theme chosen in Settings is saved and stays when Windows
+changes. To look at the pages yourself, set
 `OPENCFDRIVE_UI_PICTURES` to a folder before `dotnet test`. The tests then save
 a picture of each page there.
 

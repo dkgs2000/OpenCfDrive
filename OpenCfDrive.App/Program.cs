@@ -1,3 +1,4 @@
+using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Services;
 
 namespace OpenCfDrive.App;
@@ -40,9 +41,10 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
 
-        // Light or dark as Windows' app mode is (Settings, Personalization,
-        // Colors), and again when it changes (see TrayApp).
-        Theme.UseColorMode(SystemColorMode.System);
+        // Light or dark as chosen in Settings; by default as Windows' app mode
+        // is (Settings, Personalization, Colors), and again when it changes
+        // (see TrayApp).
+        Theme.UseColorMode(Theme.ModeFor(SavedTheme()));
         Application.ThreadException += (_, e) => CrashLog.Write(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception);
         Application.Run(new TrayApp(instance, showWindow: !Has(args, "--background")));
@@ -50,6 +52,19 @@ internal static class Program
     }
 
     private static bool Has(string[] args, string option) => args.Contains(option, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The theme chosen in Settings; none if the settings cannot be read (the window says why).</summary>
+    private static AppTheme? SavedTheme()
+    {
+        try
+        {
+            return DriveSettingsFile.Load().Theme;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// The rclone OpenCfDrive downloaded goes with it (the installer stops the

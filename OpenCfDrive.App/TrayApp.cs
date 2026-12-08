@@ -123,10 +123,12 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private void OnPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) => _ui.Post(_ => FollowColorMode(), null);
 
     /// <summary>
-    /// Light or dark again as Windows' app mode is now, at once, as OneDrive
-    /// does: the window as it is, the flyout and the menu at their next opening.
+    /// Light or dark again as Windows' app mode is now, or as
+    /// <paramref name="mode"/> asks (a choice just saved), at once, as
+    /// OneDrive does: the window as it is, the flyout and the menu at their
+    /// next opening. A mode chosen as always light or always dark stays so.
     /// </summary>
-    private void FollowColorMode()
+    private void FollowColorMode(SystemColorMode? mode = null)
     {
         // Setting the colours tells the app's windows, which may call back here.
         if (_exiting || _followingColors)
@@ -137,7 +139,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _followingColors = true;
         try
         {
-            if (!Theme.UseColorMode(SystemColorMode.System))
+            if (!Theme.UseColorMode(mode ?? Theme.Mode))
             {
                 return;
             }
@@ -845,6 +847,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             DriveSettingsFile.Save(settings);
+            FollowColorMode(Theme.ModeFor(settings.Theme));
             if (settings.StartAtSignIn == true)
             {
                 SignInStartup.Enable();

@@ -36,6 +36,12 @@ internal sealed partial class MainForm
     private readonly CheckBox _signIn = new() { Text = "Start OpenCfDrive when I sign in to Windows", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
     private readonly CheckBox _autoUpdate = new() { Text = "Check for new versions and download them", AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
     private readonly Label _autoUpdateHint = Theme.Hint("Every 10 hours, from the project's releases on GitHub. You choose when to install.");
+    private readonly RadioButton _themeSystem = ThemeChoice("System");
+    private readonly RadioButton _themeLight = ThemeChoice("Light");
+    private readonly RadioButton _themeDark = ThemeChoice("Dark");
+    private readonly Label _themeHint = Theme.Hint(
+        "System is light or dark as Windows' app mode is (Settings, Personalization, Colors). " +
+        "Dark needs Windows 11; a high contrast theme keeps its own colors.");
     private readonly Label _overrides = Theme.Text(color: Theme.Busy);
     private readonly Button _save = Theme.Button("Save");
     private readonly Button _discard = Theme.Button("Discard changes");
@@ -49,6 +55,8 @@ internal sealed partial class MainForm
 
     private FieldSet? _loaded;
     private bool _loading;
+
+    private static RadioButton ThemeChoice(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(0, 2, 24, 6) };
 
     private static TextBox Input(string name, string? placeholder = null) => new()
     {
@@ -125,6 +133,10 @@ internal sealed partial class MainForm
         general.AddRow(_autoUpdate);
         general.AddRow(_autoUpdateHint);
         _autoUpdateHint.Margin = new Padding(20, 0, 0, 2); // under the box's text
+        var theme = new WrapRow();
+        theme.Controls.AddRange([Theme.FieldCaption("Theme"), _themeSystem, _themeLight, _themeDark]);
+        general.AddRow(theme);
+        general.AddRow(_themeHint);
         _overrides.Visible = false;
 
         // What most people change first; rclone, which most leave as it is, last.
@@ -192,6 +204,11 @@ internal sealed partial class MainForm
         _rcUserBox.TextChanged += (_, _) => ShowRcdCommand();
         _signIn.CheckedChanged += (_, _) => FieldsChanged();
         _autoUpdate.CheckedChanged += (_, _) => FieldsChanged();
+        foreach (var choice in new[] { _themeSystem, _themeLight, _themeDark })
+        {
+            choice.CheckedChanged += (_, _) => FieldsChanged();
+        }
+
         _manageRclone.CheckedChanged += (_, _) =>
         {
             FieldsChanged();
@@ -374,6 +391,9 @@ internal sealed partial class MainForm
             _configBox.Text = saved.RcloneConfig ?? "";
             _signIn.Checked = SignInStartup.IsEnabled;
             _autoUpdate.Checked = saved.CheckForUpdates != false;
+            _themeLight.Checked = saved.Theme == AppTheme.Light;
+            _themeDark.Checked = saved.Theme == AppTheme.Dark;
+            _themeSystem.Checked = saved.Theme is null or AppTheme.System;
             if (snapshot.Rclone?.Remotes is { } remotes)
             {
                 FillRemotes(remotes);
@@ -413,7 +433,7 @@ internal sealed partial class MainForm
     /// <summary>What the Settings fields hold, to tell whether the user changed any.</summary>
     private sealed record FieldSet(
         string Folder, string Remote, string RcUrl, string RcUser, string RcPassword, bool SignIn, bool AutoUpdate, bool ManageRclone,
-        string Program, string Config)
+        string Program, string Config, AppTheme Theme)
     {
         /// <summary>Never the password.</summary>
         public override string ToString() => $"{nameof(FieldSet)} {{ Folder = {Folder}, Remote = {Remote}, RcUrl = {RcUrl}, RcUser = {RcUser} }}";
@@ -421,7 +441,10 @@ internal sealed partial class MainForm
 
     private FieldSet FieldValues => new(
         _folderBox.Text, _remoteBox.Text, _rcUrlBox.Text, _rcUserBox.Text, _rcPasswordBox.Text, _signIn.Checked, _autoUpdate.Checked,
-        _manageRclone.Checked, _programBox.Text, _configBox.Text);
+        _manageRclone.Checked, _programBox.Text, _configBox.Text, ChosenTheme);
+
+    /// <summary>The theme chosen on the page.</summary>
+    private AppTheme ChosenTheme => _themeDark.Checked ? AppTheme.Dark : _themeLight.Checked ? AppTheme.Light : AppTheme.System;
 
     /// <summary>The fields differ from what was loaded into them: the user is editing.</summary>
     private bool Edited => _loaded is { } loaded && loaded != FieldValues;
@@ -597,6 +620,7 @@ internal sealed partial class MainForm
             RcloneConfig = config,
             StartAtSignIn = _signIn.Checked,
             CheckForUpdates = _autoUpdate.Checked,
+            Theme = ChosenTheme,
         };
         var before = snapshot.Settings;
         var after = DriveSettingsFile.Resolve(settings);

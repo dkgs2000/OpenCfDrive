@@ -159,7 +159,8 @@ remote sit at the top of the list. The window opens as big as its pages need
 on the screen where you clicked the icon. You can make it smaller: text wraps
 and pages scroll. The window, the icon's menu and its flyout are light or dark as
 Windows' app mode is (**Settings → Personalization → Colors**, on Windows 11),
-and switch as soon as you change it. Windows 10 has no dark mode for them.
+and switch as soon as you change it. To keep them always light or always dark,
+choose **Theme** in Settings. Windows 10 has no dark mode for them.
 
 **Status** shows:
 
@@ -227,6 +228,7 @@ check itself couldn't finish, a message says so.
 | rclone config file | A specific `rclone.conf`. Leave it empty for rclone's own default (`rclone config file` tells you where that is). |
 | Start OpenCfDrive when I sign in | On by default for the installed app. |
 | Check for new versions | Checks GitHub every 10 hours and downloads new versions. On by default. |
+| Theme | **System** (the default) is light or dark as Windows' app mode is. **Light** or **Dark** keeps the app so. Dark needs Windows 11, and a high contrast theme keeps its own colors. |
 
 Settings are saved in `%LOCALAPPDATA%\OpenCfDrive\settings.json`. Developers
 and scripts can override some of them with environment variables (see

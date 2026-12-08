@@ -822,6 +822,79 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
+    /// The theme chosen in Settings: shown as it was saved, a change to it is
+    /// one to save or discard as any other, and Save keeps what was chosen.
+    /// </summary>
+    [Fact]
+    public void TheTheme_IsShownAsSaved_AndSavedAsChosen() => Sta.Run(() =>
+    {
+        var sample = Samples.App("syncing");
+        var app = new FakeApp(sample.Latest! with { Saved = sample.Latest!.Saved with { Theme = AppTheme.Dark } }, sample.UpdateStatus);
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        form.Show();
+        form.ShowSettingsPage();
+        Application.DoEvents();
+
+        var choices = Descendants(form).OfType<RadioButton>().Where(r => r.Text is "System" or "Light" or "Dark").ToDictionary(r => r.Text);
+        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        var discard = Descendants(form).OfType<Button>().Single(b => b.Text == "Discard changes");
+        Assert.Equal(3, choices.Count);
+        Assert.True(choices.Values.All(Shown));
+        Assert.Equal(["Dark"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
+        Assert.False(save.Enabled);
+
+        choices["Light"].PerformClick();
+        Application.DoEvents();
+        Assert.Equal(["Light"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
+        Assert.True(save.Enabled);
+
+        discard.PerformClick();
+        Application.DoEvents();
+        Assert.Equal(["Dark"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
+
+        choices["System"].PerformClick();
+        Application.DoEvents();
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Equal(AppTheme.System, Assert.Single(app.Applied).Theme);
+    });
+
+    /// <summary>
+    /// A theme chosen as always light or always dark stays so when Windows'
+    /// app mode is read again, as the app does when Windows changes it;
+    /// System is Windows' mode.
+    /// </summary>
+    [Fact]
+    public void AChosenTheme_StaysWhenWindowsIsReadAgain() => Sta.Run(() =>
+    {
+        try
+        {
+            foreach (var (theme, dark) in new[] { (AppTheme.Light, false), (AppTheme.Dark, true), (AppTheme.Light, false) })
+            {
+                Theme.UseColorMode(Theme.ModeFor(theme));
+                if (Theme.Dark != dark)
+                {
+                    return; // no dark mode here: before Windows 11, or high contrast
+                }
+
+                Assert.False(Theme.UseColorMode(Theme.Mode));
+                Assert.Equal(dark, Theme.Dark);
+            }
+
+            Theme.UseColorMode(Theme.ModeFor(null));
+            Assert.Equal(SystemColorMode.System, Theme.Mode);
+            Assert.Equal(Application.SystemColorMode == SystemColorMode.Dark, Theme.Dark);
+            Assert.Equal(SystemColorMode.System, Theme.ModeFor(AppTheme.System));
+        }
+        finally
+        {
+            Theme.UseColorMode(SystemColorMode.Classic);
+        }
+    });
+
+    /// <summary>
     /// On the page shown, at a place in each field, button, box and list:
     /// the colour drawn there.
     /// </summary>
@@ -1208,7 +1281,14 @@ public sealed class MainFormLayoutTests
 
         public Task SyncNowAsync() => Task.CompletedTask;
 
-        public Task<string?> ApplySettingsAsync(DriveSettings settings, DriveChange change) => Task.FromResult<string?>(null);
+        /// <summary>The settings saved, in order.</summary>
+        public List<DriveSettings> Applied { get; } = [];
+
+        public Task<string?> ApplySettingsAsync(DriveSettings settings, DriveChange change)
+        {
+            Applied.Add(settings);
+            return Task.FromResult<string?>(null);
+        }
 
         public Task<string?> DownloadRcloneAsync(IProgress<string> progress) => Task.FromResult<string?>(null);
 

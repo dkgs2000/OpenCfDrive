@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.Core.Configuration;
@@ -43,6 +44,19 @@ public sealed record DriveSettings
 
     /// <summary>Whether the app checks for new versions on its own (the default) and downloads them.</summary>
     public bool? CheckForUpdates { get; init; }
+
+    /// <summary>The app's colours: as Windows' app mode (the default), or always light or dark.</summary>
+    public AppTheme? Theme { get; init; }
+}
+
+/// <summary>How the app's windows are drawn; kept in the settings file by name.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<AppTheme>))]
+public enum AppTheme
+{
+    /// <summary>Light or dark as Windows' app mode is, and again when it changes.</summary>
+    System,
+    Light,
+    Dark,
 }
 
 public enum SettingSource

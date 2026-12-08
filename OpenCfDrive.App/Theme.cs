@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using OpenCfDrive.Core.Configuration;
 
 namespace OpenCfDrive.App;
 
@@ -9,7 +10,7 @@ namespace OpenCfDrive.App;
 /// white cards with a thin border, a semibold type ramp. Colours come from
 /// the system's where they can, so high contrast still works; every size
 /// is in 96 DPI units, scaled by the window, or follows the font. Light or
-/// dark as Windows' app mode is (see <see cref="UseColorMode"/>).
+/// dark as Windows' app mode is, or as chosen in Settings (see <see cref="UseColorMode"/>).
 /// </summary>
 internal static class Theme
 {
@@ -21,15 +22,31 @@ internal static class Theme
     public static bool Dark { get; private set; }
 
     /// <summary>
-    /// Draws in <paramref name="mode"/>; <see cref="SystemColorMode.System"/>
-    /// follows Windows' app mode, read again on each call. True when that
-    /// turns the app light or dark: windows already made follow with
-    /// <see cref="FollowColorMode"/>.
+    /// The mode the app draws in, as chosen in Settings: Windows' app mode
+    /// (<see cref="SystemColorMode.System"/>), always light
+    /// (<see cref="SystemColorMode.Classic"/>) or always dark.
+    /// </summary>
+    public static SystemColorMode Mode { get; private set; } = SystemColorMode.System;
+
+    /// <summary>The mode for a choice in Settings; none made is Windows' app mode.</summary>
+    public static SystemColorMode ModeFor(AppTheme? theme) => theme switch
+    {
+        AppTheme.Light => SystemColorMode.Classic,
+        AppTheme.Dark => SystemColorMode.Dark,
+        _ => SystemColorMode.System,
+    };
+
+    /// <summary>
+    /// Draws in <paramref name="mode"/>, from now on (<see cref="Mode"/>);
+    /// <see cref="SystemColorMode.System"/> follows Windows' app mode, read
+    /// again on each call. True when that turns the app light or dark:
+    /// windows already made follow with <see cref="FollowColorMode"/>.
     /// </summary>
     public static bool UseColorMode(SystemColorMode mode)
     {
         // Again with the same mode, it still sets the system colours to
         // what Windows' app mode is now.
+        Mode = mode;
         Application.SetColorMode(mode);
         var before = Dark;
         Dark = Application.IsDarkModeEnabled;
