@@ -311,6 +311,13 @@ The invariants below spell out how.
   protected handle that `CfUpdatePlaceholder` and friends reject with `E_HANDLE`.
   `CloudPlaceholderService.WithWin32Handle` references it and passes
   `CfGetWin32HandleFromProtectedHandle` instead.
+- **No Cloud Files handle asks for write access.** Placeholder updates don't
+  need it, and Windows refuses it for a read-only file (git writes its objects
+  so, and anyone can mark a file so). With it, a downloaded read-only file
+  could neither take the server's version nor be freed up. Nextcloud opens
+  its Cloud Files handles without it too (`CF_OPEN_FILE_FLAG_NONE`). The
+  read-only attribute is the user's: it's kept, and a read-only file syncs
+  like any other.
 - **Metadata-only updates use a handle without data access.** A Cloud Files
   handle (`CfOpenFileWithOplock`) to a placeholder that is not fully on disk,
   exclusive or not, with write access or not, makes the platform download all
@@ -320,11 +327,12 @@ The invariants below spell out how.
 - **A file is made a placeholder through a handle without data access.**
   Windows leaves such a handle out of the sharing check, so it keeps no
   program out; Nextcloud converts a file the same way. The Cloud Files handle
-  with write access shares everything, but still refuses, at once and without
-  waiting, a program that opens the file without sharing writing (cmd's
-  `echo >`, .NET's `File` methods): an edit saved right after a file's first
-  upload failed as "in use" (`ConvertToPlaceholder_KeepsNoProgramOut`). A
-  folder is converted through the Cloud Files handle, as in Nextcloud.
+  it went through had write access then: it shares everything, but still
+  refused, at once and without waiting, a program that opens the file without
+  sharing writing (cmd's `echo >`, .NET's `File` methods), so an edit saved
+  right after a file's first upload failed as "in use"
+  (`ConvertToPlaceholder_KeepsNoProgramOut`). A folder is converted through
+  the Cloud Files handle, as in Nextcloud.
 - **A file not fully on disk is held too before a server change replaces it.**
   It holds nothing local: a program's write to it makes Windows download all
   of it first (see "A read returns once the whole file is downloaded" below).
@@ -467,10 +475,10 @@ them again:
   use" and a later run tries again). While it's held, another program's open
   waits for it, so nothing can write to the file between the check and the
   update (`TheExclusiveHandle_IsNotGivenWhileTheFileIsOpen_AndKeepsOthersOut`).
-  The plain write handle shares everything and is given even while the file
-  is open elsewhere. The update's own USN check (`UpdateUsn`) can't serve: the
-  platform refuses even the USN read just before the call, and Explorer
-  states written on the file change it too.
+  The handle that is not exclusive shares everything and is given even while
+  the file is open elsewhere. The update's own USN check (`UpdateUsn`) can't
+  serve: the platform refuses even the USN read just before the call, and
+  Explorer states written on the file change it too.
 - **Mock mode:** the file is opened sharing nothing, checked, then written.
 - A file that changed meanwhile is left as it is and recorded as a local
   change again. The check before its upload then finds the server's newer

@@ -257,11 +257,11 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
     /// size and write time UpdateFromRemote compares): that step runs through
     /// CfOpenFileWithOplock's exclusive handle, which shares nothing. The
     /// platform gives none while another program has the file open (even one
-    /// sharing everything, which the plain write handle does not refuse), and
-    /// while it is held another program cannot open the file. So between the
-    /// check and the replace no one can write to it. Attribute lookups (as
-    /// Explorer makes) still work meanwhile, and the handle can be asked the
-    /// file's size and write time.
+    /// sharing everything, which the handle that is not exclusive does not
+    /// refuse), and while it is held another program cannot open the file. So
+    /// between the check and the replace no one can write to it. Attribute
+    /// lookups (as Explorer makes) still work meanwhile, and the handle can be
+    /// asked the file's size and write time.
     /// </summary>
     [SkippableFact]
     public void TheExclusiveHandle_IsNotGivenWhileTheFileIsOpen_AndKeepsOthersOut()
@@ -272,7 +272,8 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
         {
             var path = Path.Combine(syncRoot, "file.txt");
             Assert.Equal("old-content", File.ReadAllText(path));
-            const CF_OPEN_FILE_FLAGS exclusive = CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS;
+            // As WithWin32Handle opens it: without write access.
+            const CF_OPEN_FILE_FLAGS exclusive = CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_EXCLUSIVE;
 
             foreach (var share in new[] { FileShare.ReadWrite | FileShare.Delete, FileShare.Read })
             {
@@ -385,6 +386,109 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.Equal(access == FileAccess.Write ? "edited" : "first", File.ReadAllText(path));
             Assert.Equal(0, fetches());
         });
+    }
+
+    /// <summary>
+    /// A read-only file (git writes its objects so, and anyone can mark a
+    /// file so) is made a placeholder after its first upload, and stays
+    /// read-only. Through a handle with write access, which Windows refuses
+    /// for a read-only file, it stayed a plain file, and every start found it
+    /// again as a change.
+    /// </summary>
+    [SkippableFact]
+    public void ConvertToPlaceholder_MakesAReadOnlyFileAPlaceholder()
+    {
+        RunInSyncRoot(() => [], (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "object");
+            File.WriteAllText(path, "blob");
+            WhileReadOnly(path, () =>
+            {
+                Assert.True(
+                    placeholders.ConvertToPlaceholder(path, CloudPlaceholderService.BuildFileIdentity("object"), markInSync: true),
+                    "A read-only file was not made a placeholder.");
+                Assert.True(placeholders.QueryState(path) is { IsPlaceholder: true, InSync: true }, "The file is not a placeholder in sync.");
+                Assert.True(IsReadOnly(path), "The file is no longer read-only.");
+            });
+
+            Assert.Equal("blob", File.ReadAllText(path));
+        });
+    }
+
+    /// <summary>
+    /// A downloaded read-only file takes the server's version, checked first
+    /// or not, and stays read-only. Windows refuses a Cloud Files handle with
+    /// write access to a read-only file (E_ACCESSDENIED), so the update goes
+    /// through one without it, as Nextcloud's does (CF_OPEN_FILE_FLAG_NONE).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UpdateFromRemote_ReplacesADownloadedReadOnlyFile_AndKeepsItReadOnly(bool checkedFirst)
+    {
+        var content = Encoding.UTF8.GetBytes("old-content");
+
+        RunInSyncRoot(() => content, (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "file.txt");
+            Assert.Equal("old-content", File.ReadAllText(path));
+            WhileReadOnly(path, () =>
+            {
+                var looked = CloudPlaceholderService.LocalVersion(path);
+                content = Encoding.UTF8.GetBytes("new-content-from-server");
+                var hr = placeholders.UpdateFromRemote(
+                    path, content.Length, DateTimeOffset.UtcNow, discardLocalChanges: true, unchangedFrom: checkedFirst ? looked : null);
+                output.WriteLine($"UpdateFromRemote on a downloaded read-only file (checked first: {checkedFirst}) -> {HResult.Describe(hr)}");
+                Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
+                Assert.True(placeholders.QueryState(path).InSync, "The replaced file is not in sync.");
+                Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+                Assert.True(IsReadOnly(path), "The file is no longer read-only.");
+                Assert.Equal("new-content-from-server", File.ReadAllText(path));
+            });
+        });
+    }
+
+    /// <summary>
+    /// Free up space frees a downloaded read-only file, as the engine asks
+    /// for it (with the file's size) and without it, and the file stays
+    /// read-only. Both went through a Cloud Files handle with write access.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Dehydrate_FreesADownloadedReadOnlyFile_AndKeepsItReadOnly(bool withSize)
+    {
+        var content = Encoding.UTF8.GetBytes("old-content");
+
+        RunInSyncRoot(() => content, (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "file.txt");
+            Assert.Equal("old-content", File.ReadAllText(path));
+            WhileReadOnly(path, () =>
+            {
+                var freed = withSize ? placeholders.Dehydrate(path, new FileInfo(path).Length) : placeholders.Dehydrate(path);
+                Assert.True(freed, $"Freeing up space failed for a read-only file (with its size: {withSize}).");
+                Assert.False(CloudPlaceholderService.HasLocalData(path), "Freeing up space left the file on disk.");
+                Assert.True(IsReadOnly(path), "The file is no longer read-only.");
+                Assert.Equal("old-content", File.ReadAllText(path));
+            });
+        });
+    }
+
+    private static bool IsReadOnly(string path) => (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+
+    /// <summary>Runs <paramref name="test"/> while the file is read-only; made writable again after, so the test drive can be deleted.</summary>
+    private static void WhileReadOnly(string path, Action test)
+    {
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        try
+        {
+            test();
+        }
+        finally
+        {
+            File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+        }
     }
 
     private static readonly int SharingViolation = unchecked((int)0x80070020);
