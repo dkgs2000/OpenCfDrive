@@ -202,17 +202,26 @@ public sealed class CorruptItemsRepairTests(ITestOutputHelper output)
             ITestOutputHelper output, RcloneTestEnvironment env, string folder, bool background, string? waitFor = null)
         {
             var drive = new Drive(output, env, folder);
-            var said = waitFor is null ? Task.CompletedTask : drive.Said(waitFor);
-            var status = await drive.Engine.InitializeAsync().WaitAsync(Timeout);
-            Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
-            if (background)
+            try
             {
-                drive.Engine.StartWatcher();
-                drive.Engine.StartBackgroundSync();
-            }
+                var said = waitFor is null ? Task.CompletedTask : drive.Said(waitFor);
+                var status = await drive.Engine.InitializeAsync().WaitAsync(Timeout);
+                Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
+                if (background)
+                {
+                    drive.Engine.StartWatcher();
+                    drive.Engine.StartBackgroundSync();
+                }
 
-            await said.WaitAsync(Timeout);
-            return drive;
+                await said.WaitAsync(Timeout);
+                return drive;
+            }
+            catch
+            {
+                // Closes the store, so the test's folder can be deleted.
+                await drive.DisposeAsync();
+                throw;
+            }
         }
 
         private Task Said(string text)
