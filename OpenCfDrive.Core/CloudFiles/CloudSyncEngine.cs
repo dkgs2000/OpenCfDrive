@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.IO.Enumeration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Models;
@@ -3542,28 +3543,49 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// every online-only file, and that must never delete them on the server.
     /// What is missing comes back from the server instead; the deletes made
     /// before the service stopped are in the journal.
+    /// It goes folder by folder, as Nextcloud's local discovery does: a folder
+    /// that cannot be listed (corrupt cloud metadata, no access) is told to
+    /// the user as a problem and left out with all in it; the rest is still
+    /// looked at.
     /// </summary>
     private void DiscoverLocalChanges()
     {
         int files = 0, folders = 0;
-        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-        foreach (var folder in Directory.EnumerateDirectories(_syncRootPath, "*", options))
-        {
-            if (_store.GetByRemotePath(RelativeOf(folder) + "/") is null && !_placeholders.QueryState(folder).IsPlaceholder)
-            {
-                _changes.Changed(folder);
-                _itemStates.WaitingToUpload(folder);
-                folders++;
-            }
-        }
 
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        // Parents first, in the order one recursive listing goes.
+        var pending = new Queue<string>([_syncRootPath]);
+        while (pending.TryDequeue(out var folder))
         {
-            if (!IsStateFile(file) && HasUnsyncedLocalChanges(file))
+            List<(string Path, bool IsFolder)> entries;
+            try
             {
-                _changes.Changed(file);
-                _itemStates.WaitingToUpload(file);
-                files++;
+                entries = ListLocalFolder(folder).ToList();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                var which = folder == _syncRootPath ? "the drive" : $"'{RelativeOf(folder)}'";
+                ReportProblem($"Looking for changes made while OpenCfDrive was not running skipped {which} and all in it: {ex.Message}");
+                continue;
+            }
+
+            foreach (var (path, isFolder) in entries)
+            {
+                if (isFolder)
+                {
+                    pending.Enqueue(path);
+                    if (_store.GetByRemotePath(RelativeOf(path) + "/") is null && !_placeholders.QueryState(path).IsPlaceholder)
+                    {
+                        _changes.Changed(path);
+                        _itemStates.WaitingToUpload(path);
+                        folders++;
+                    }
+                }
+                else if (!IsStateFile(path) && HasUnsyncedLocalChanges(path))
+                {
+                    _changes.Changed(path);
+                    _itemStates.WaitingToUpload(path);
+                    files++;
+                }
             }
         }
 
@@ -3575,6 +3597,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _log?.Invoke($"Changes made while OpenCfDrive was not running: {files} file(s) and {folders} folder(s) are sent to the server.");
         }
     }
+
+    /// <summary>
+    /// What is in one local folder, its folders marked, as the start lists it
+    /// (<see cref="DiscoverLocalChanges"/>). Tests make a folder fail here as
+    /// corrupt cloud metadata does.
+    /// </summary>
+    internal Func<string, IEnumerable<(string Path, bool IsFolder)>> ListLocalFolder { get; set; } = ListFolder;
+
+    // Hidden and system items too, and a folder without access is an error
+    // to tell, not an empty one.
+    private static readonly EnumerationOptions OneFolder = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
+
+    private static IEnumerable<(string Path, bool IsFolder)> ListFolder(string folder) =>
+        new FileSystemEnumerable<(string, bool)>(folder, (ref FileSystemEntry entry) => (entry.ToSpecifiedFullPath(), entry.IsDirectory), OneFolder);
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {

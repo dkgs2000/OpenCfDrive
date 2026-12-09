@@ -180,7 +180,10 @@ The invariants below spell out how.
   uploaded, new folders created. Deletes are not taken from it: unregistering
   the drive removes every online-only file, and that must never delete them on
   the server. What is missing comes back from the server instead; the deletes
-  made before the service stopped are in the journal.
+  made before the service stopped are in the journal. It goes folder by
+  folder: one that cannot be listed (corrupt cloud metadata, no access) is a
+  problem the app shows, and is left out with all in it, while the rest is
+  still looked at, as Nextcloud does with a folder it cannot open.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
