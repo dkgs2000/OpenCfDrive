@@ -390,6 +390,28 @@ The invariants below spell out how.
 - **One directory per answer.** `RelativeFileName` is a single name: the API
   rejects names containing path separators, so each `TRANSFER_PLACEHOLDERS`
   answer holds the entries of the one directory that was opened.
+- **One placeholder per call.** `CfCreatePlaceholders` and each
+  `TRANSFER_PLACEHOLDERS` call get one entry, the last call of an answer
+  carrying its flags. Given several, Windows reports every one created, yet
+  writes some unreadable ("The cloud file metadata is corrupt and unreadable",
+  363): once one has a long identity (133 bytes or more for a file, 148 for a
+  folder; the identity is the remote path), every later one with a shorter
+  identity. Seen on Windows 11 26300, and reported on Windows 10 19044
+  ([Microsoft Q&A](https://learn.microsoft.com/en-us/answers/questions/6057324/cfapi-cfcreateplaceholders-returns-s-ok-but-create)).
+  Such an item can be neither opened, listed, renamed nor deleted the usual
+  way. A folder listing for Windows of 10,000 items takes about 1.5 s this way.
+- **Unreadable items are removed, never sent as deletes.** Versions before
+  one per call left some on users' drives. Opening one for delete with
+  delete-on-close removes it without admin rights: Windows refuses the open as
+  corrupt, but only after the file system opened it, and closing that open
+  deletes it. Not documented, so it is best effort
+  (`CloudPlaceholderService.RemoveCorrupt`); Windows refuses it for a folder
+  holding anything, and a file whose data is here is left alone. The engine
+  looks through the drive for them once, at the first start of a version that
+  does this; a folder listing also removes one it meets in a folder's place,
+  or in a file's it has no row for. The delete is guarded
+  as the server's own, so the watcher never sends it; the server's copy comes
+  back with the folder's next listing.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also
@@ -420,6 +442,10 @@ The invariants below spell out how.
     re-registers the folder for a moment, connects a throwaway provider that
     only acknowledges deletes (not the sync engine, so nothing reaches a
     server), deletes those online-only placeholders, and unregisters again.
+    It walks the folder one folder at a time and removes unreadable items on
+    the way (see "Unreadable items are removed"), and unregisters again
+    whatever happens: before, one such folder stopped the walk and left the
+    folder registered with the driver.
     Running `--unregister` on a folder left behind by an earlier version cleans
     it the same way.
   - Never unregister to "reset" policies: unregistering permanently deletes

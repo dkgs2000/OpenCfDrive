@@ -1158,33 +1158,41 @@ public sealed class SyncRootConnection : IDisposable
                 CorrelationVector = IntPtr.Zero,
             };
 
-            var opParams = new CF_OPERATION_PARAMETERS_PLACEHOLDERS
+            // One entry per call, as CloudPlaceholderService.CreatePlaceholders
+            // creates them: several in one call can leave some unreadable.
+            // The last call marks the directory: a listed directory is marked
+            // fully populated for good (see OnFetchPlaceholders). An answer
+            // with nothing is one call with no entry.
+            var calls = Math.Max(1, entries.Count);
+            for (var call = 0; call < calls; call++)
             {
-                // Same framing rule as TRANSFER_DATA: offsetof(member) + sizeof(member).
-                ParamSize = 8 + (uint)Marshal.SizeOf<CF_OPERATION_TRANSFER_PLACEHOLDERS>(),
-                TransferPlaceholders = new CF_OPERATION_TRANSFER_PLACEHOLDERS
+                var last = call == calls - 1;
+                var opParams = new CF_OPERATION_PARAMETERS_PLACEHOLDERS
                 {
-                    // A listed directory is marked fully populated for good
-                    // (see OnFetchPlaceholders).
-                    Flags = populated && status == StatusSuccess
-                        ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
-                        : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
-                    CompletionStatus = status,
-                    PlaceholderTotalCount = entries.Count,
-                    PlaceholderArray = array,
-                    PlaceholderCount = (uint)entries.Count,
-                },
-            };
+                    // Same framing rule as TRANSFER_DATA: offsetof(member) + sizeof(member).
+                    ParamSize = 8 + (uint)Marshal.SizeOf<CF_OPERATION_TRANSFER_PLACEHOLDERS>(),
+                    TransferPlaceholders = new CF_OPERATION_TRANSFER_PLACEHOLDERS
+                    {
+                        Flags = last && populated && status == StatusSuccess
+                            ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+                            : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
+                        CompletionStatus = status,
+                        PlaceholderTotalCount = entries.Count,
+                        PlaceholderArray = entries.Count == 0 ? IntPtr.Zero : array + (call * stride),
+                        PlaceholderCount = entries.Count == 0 ? 0u : 1u,
+                    },
+                };
 
-            var hr = CfApi.CfExecute(ref opInfo, ref opParams);
+                var hr = CfApi.CfExecute(ref opInfo, ref opParams);
 
-            // As with CfCreatePlaceholders, ERROR_ALREADY_EXISTS only means
-            // some entry was already on disk; the rest were still created.
-            if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
-            {
-                throw new InvalidOperationException(
-                    $"CfExecute(TRANSFER_PLACEHOLDERS) failed with {HResult.Describe(hr)} " +
-                    $"({opParams.TransferPlaceholders.EntriesProcessed}/{entries.Count} processed).");
+                // As with CfCreatePlaceholders, ERROR_ALREADY_EXISTS only
+                // means the entry was already on disk.
+                if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
+                {
+                    throw new InvalidOperationException(
+                        $"CfExecute(TRANSFER_PLACEHOLDERS) failed with {HResult.Describe(hr)} " +
+                        $"(entry {call + 1} of {entries.Count}).");
+                }
             }
 
             for (var i = 0; i < marshalled; i++)

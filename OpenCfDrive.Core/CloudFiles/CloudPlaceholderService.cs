@@ -19,12 +19,18 @@ public sealed record PlaceholderEntry(
     string FileIdentity);
 
 /// <summary>
-/// Entries that all live in the same directory, so they can be created in one
-/// CfCreatePlaceholders call. <see cref="ParentRelativePath"/> is empty for the
+/// Entries that all live in the same directory: CfCreatePlaceholders takes
+/// names relative to one. <see cref="ParentRelativePath"/> is empty for the
 /// sync root itself.
 /// </summary>
 public sealed record PlaceholderBatch(string ParentRelativePath, IReadOnlyList<PlaceholderEntry> Entries);
 
+/// <param name="Corrupt">
+/// Windows can no longer read the item's cloud metadata: every open of it
+/// fails with "The cloud file metadata is corrupt and unreadable" (see
+/// <see cref="CloudPlaceholderService.IsCorrupt"/>). Nothing else is known
+/// of it then.
+/// </param>
 public sealed record PlaceholderState(
     bool Exists,
     bool IsPlaceholder,
@@ -33,7 +39,24 @@ public sealed record PlaceholderState(
     long FileId,
     uint RawAttributes,
     uint ReparseTag,
-    uint RawState = 0);
+    uint RawState = 0,
+    bool Corrupt = false);
+
+/// <summary>What <see cref="CloudPlaceholderService.RemoveCorrupt"/> did.</summary>
+public enum CorruptRemoval
+{
+    /// <summary>Windows reads the item (or it is gone): nothing was done.</summary>
+    NotCorrupt,
+
+    /// <summary>Removed.</summary>
+    Removed,
+
+    /// <summary>A file whose data is on this PC: left as it is.</summary>
+    KeptLocalData,
+
+    /// <summary>Still there: Windows did not remove it.</summary>
+    NotRemoved,
+}
 
 /// <summary>
 /// Implements Pillar 2: turn cloud metadata into real cfapi placeholders
@@ -56,6 +79,13 @@ public sealed class CloudPlaceholderService
     /// are created inside their parent.
     /// CfCreatePlaceholders takes names relative to one directory, so entries
     /// are grouped by parent instead of passing full relative paths.
+    /// One entry per call: given several, Windows reports every one created,
+    /// yet can write some of them unreadable ("The cloud file metadata is
+    /// corrupt and unreadable"), with no way to repair them in place. Once
+    /// one has a long identity (the remote path: 133 bytes or more for a
+    /// file, 148 for a folder), every later one with a shorter identity comes
+    /// out so. One per call never does (pinned by
+    /// CorruptPlaceholdersContractTest).
     /// </summary>
     public PlaceholderCreationResult CreatePlaceholders(
         string syncRootPath,
@@ -85,15 +115,18 @@ public sealed class CloudPlaceholderService
                 Directory.CreateDirectory(directoryPath);
             }
 
-            // Bound the native array size; large directories are common.
-            const int batchSize = 64;
-            for (var start = 0; start < batch.Entries.Count; start += batchSize)
+            foreach (var entry in batch.Entries)
             {
-                var slice = batch.Entries.Skip(start).Take(batchSize).ToList();
-                var (batchCreated, batchFailed, batchErrors) = CreateBatch(directoryPath, slice);
-                created += batchCreated;
-                failed += batchFailed;
-                errors.AddRange(batchErrors);
+                var error = CreateOne(directoryPath, entry);
+                if (error is null)
+                {
+                    created++;
+                }
+                else
+                {
+                    failed++;
+                    errors.Add(error);
+                }
             }
         }
 
@@ -499,83 +532,38 @@ public sealed class CloudPlaceholderService
             IntPtr.Zero)));
     }
 
-    private (int Created, int Failed, List<string> Errors) CreateBatch(
-        string directoryPath,
-        IReadOnlyList<PlaceholderEntry> batch)
+    /// <summary>Creates one placeholder (see <see cref="CreatePlaceholders"/>): null, or what went wrong.</summary>
+    private static string? CreateOne(string directoryPath, PlaceholderEntry entry)
     {
-        var infos = new CF_PLACEHOLDER_CREATE_INFO[batch.Count];
-        var allocations = new List<IntPtr>(batch.Count);
-        var created = 0;
-        var failed = 0;
-        var errors = new List<string>();
-
+        var identity = BuildFileIdentity(entry.FileIdentity);
+        var identityPtr = Marshal.AllocHGlobal(identity.Length == 0 ? 1 : identity.Length);
         try
         {
-            for (var i = 0; i < batch.Count; i++)
-            {
-                var entry = batch[i];
-                var identity = BuildFileIdentity(entry.FileIdentity);
-                var identityPtr = Marshal.AllocHGlobal(identity.Length == 0 ? 1 : identity.Length);
-                Marshal.Copy(identity, 0, identityPtr, identity.Length);
-                allocations.Add(identityPtr);
-
-                infos[i] = BuildCreateInfo(entry, identityPtr, (uint)identity.Length);
-            }
-
+            Marshal.Copy(identity, 0, identityPtr, identity.Length);
+            var infos = new[] { BuildCreateInfo(entry, identityPtr, (uint)identity.Length) };
             var hr = CfApi.CfCreatePlaceholders(
                 directoryPath,
                 infos,
-                (uint)infos.Length,
+                1,
                 CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE,
-                out var processed);
+                out _);
 
-            // ERROR_ALREADY_EXISTS from the batch call is not fatal: the API
-            // reports that at least one entry already existed, but it still
-            // processes the batch and records a per-entry result. Only a call
-            // that reports a different failure is a real batch failure.
-            if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
+            // ERROR_ALREADY_EXISTS: a previous run created it; the namespace
+            // is already as it should be, as long as it is there.
+            var result = CfApi.Succeeded(hr) ? infos[0].Result : hr;
+            if (!CfApi.Succeeded(result) && result != HRESULT_ALREADY_EXISTS)
             {
-                errors.Add($"CfCreatePlaceholders failed in '{directoryPath}' with {HResult.Describe(hr)} ({processed}/{infos.Length} processed).");
-                return (0, batch.Count, errors);
+                return $"{entry.RelativeName}: {HResult.Describe(result)}";
             }
 
-            for (var i = 0; i < infos.Length; i++)
-            {
-                var itemResult = infos[i].Result;
-                var localPath = Path.Combine(directoryPath, infos[i].RelativeFileName);
-                var isDirectory = batch[i].IsDirectory;
-                var present = isDirectory ? Directory.Exists(localPath) : File.Exists(localPath);
-
-                if (CfApi.Succeeded(itemResult) || itemResult == HRESULT_ALREADY_EXISTS)
-                {
-                    if (present)
-                    {
-                        // Already present means a previous run created the
-                        // placeholder; the namespace is already in the desired
-                        // state, so treat it as created.
-                        created++;
-                    }
-                    else
-                    {
-                        failed++;
-                        errors.Add($"{infos[i].RelativeFileName}: placeholder missing after creation ({HResult.Describe(itemResult)}).");
-                    }
-                }
-                else
-                {
-                    failed++;
-                    errors.Add($"{infos[i].RelativeFileName}: {HResult.Describe(itemResult)}");
-                }
-            }
-
-            return (created, failed, errors);
+            var localPath = Path.Combine(directoryPath, entry.RelativeName);
+            return (entry.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath))
+                ? null
+                : $"{entry.RelativeName}: placeholder missing after creation ({HResult.Describe(result)}).";
         }
         finally
         {
-            foreach (var ptr in allocations)
-            {
-                Marshal.FreeHGlobal(ptr);
-            }
+            Marshal.FreeHGlobal(identityPtr);
         }
     }
 
@@ -594,6 +582,94 @@ public sealed class CloudPlaceholderService
                (data.FileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0;
     }
 
+    /// <summary>ERROR_CLOUD_FILE_METADATA_CORRUPT: "The cloud file metadata is corrupt and unreadable."</summary>
+    public const int ErrorMetadataCorrupt = 363;
+
+    /// <summary>
+    /// Whether Windows can no longer read the item's cloud metadata: every
+    /// open of it fails, so it can be neither read, listed, renamed nor
+    /// deleted the usual way, by anyone. Windows writes items so when it is
+    /// given several in one call (see <see cref="CreatePlaceholders"/>), and
+    /// has nothing to repair them with. One attribute lookup, no handle kept.
+    /// </summary>
+    public static bool IsCorrupt(string localPath)
+    {
+        var data = new WIN32_FILE_ATTRIBUTE_DATA();
+        return !GetFileAttributesExW(localPath, 0, ref data) &&
+               Marshal.GetLastWin32Error() == ErrorMetadataCorrupt;
+    }
+
+    /// <summary>
+    /// Removes an item Windows can no longer read (<see cref="IsCorrupt"/>),
+    /// without admin rights. Its server copy is untouched: the folder's next
+    /// listing hands it out again.
+    /// <para>
+    /// It is opened for delete with delete-on-close. Windows still refuses
+    /// the open as corrupt, but only once the file system has opened it, and
+    /// closing that open carries out the delete it was asked for. This is not
+    /// documented: tested on Windows 11 26300 (CorruptPlaceholdersContractTest),
+    /// and treated as best effort. Windows refuses it for a folder that holds
+    /// anything, so nothing inside goes with it. A file whose data is on this
+    /// PC, as its folder's listing says, is left alone: its data could be an
+    /// edit not sent yet. Every unreadable item seen so far was online-only,
+    /// written so when it was created.
+    /// </para>
+    /// The Cloud Files provider is not told of the delete (no NOTIFY_DELETE);
+    /// a file watcher sees it.
+    /// </summary>
+    public static CorruptRemoval RemoveCorrupt(string localPath)
+    {
+        if (!IsCorrupt(localPath))
+        {
+            return CorruptRemoval.NotCorrupt;
+        }
+
+        if (ListedAttributes(localPath) is not { } attributes)
+        {
+            return CorruptRemoval.NotCorrupt;
+        }
+
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            (attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) == 0)
+        {
+            return CorruptRemoval.KeptLocalData;
+        }
+
+        var handle = CreateFileW(
+            localPath,
+            DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        // Opened after all (a Windows that lets such an open through): the
+        // close deletes it, the documented way.
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(handle);
+        }
+
+        return ListedAttributes(localPath) is null ? CorruptRemoval.Removed : CorruptRemoval.NotRemoved;
+    }
+
+    /// <summary>
+    /// The item's attributes as its folder's listing has them, which does not
+    /// open the item; null if it is not there.
+    /// </summary>
+    private static uint? ListedAttributes(string localPath)
+    {
+        var handle = FindFirstFileExW(localPath, FindExInfoBasic, out var data, FindExSearchNameMatch, IntPtr.Zero, 0);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            return null;
+        }
+
+        FindClose(handle);
+        return data.FileAttributes;
+    }
+
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
     public PlaceholderState QueryState(string localPath)
     {
@@ -604,7 +680,13 @@ public sealed class CloudPlaceholderService
             return new PlaceholderState(false, false, false, false, 0, 0, 0);
         }
 
-        GetAttributes(localPath, out var attributes, out var reparseTag);
+        // .NET says it exists (it falls back to the folder's listing), but
+        // Windows cannot open it.
+        if (GetAttributes(localPath, out var attributes, out var reparseTag) == ErrorMetadataCorrupt)
+        {
+            return new PlaceholderState(true, false, false, false, 0, 0, 0, Corrupt: true);
+        }
+
         var state = CfApi.CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag);
 
         // Deliberately metadata-only: opening the placeholder for data access
@@ -810,7 +892,8 @@ public sealed class CloudPlaceholderService
     private static long ToFileTime(DateTimeOffset? value) =>
         (value ?? DateTimeOffset.UnixEpoch).UtcDateTime.ToFileTimeUtc();
 
-    private static void GetAttributes(string path, out uint attributes, out uint reparseTag)
+    /// <summary>The item's attributes and reparse tag; 0, or the error of the attribute lookup.</summary>
+    private static int GetAttributes(string path, out uint attributes, out uint reparseTag)
     {
         attributes = 0;
         reparseTag = 0;
@@ -818,14 +901,14 @@ public sealed class CloudPlaceholderService
         var data = new WIN32_FILE_ATTRIBUTE_DATA();
         if (!GetFileAttributesExW(path, 0, ref data))
         {
-            return;
+            return Marshal.GetLastWin32Error();
         }
 
         attributes = data.FileAttributes;
 
         if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
         {
-            return;
+            return 0;
         }
 
         // WIN32_FILE_ATTRIBUTE_DATA carries no reparse tag; query it through a
@@ -841,7 +924,7 @@ public sealed class CloudPlaceholderService
 
         if (handle == INVALID_HANDLE_VALUE)
         {
-            return;
+            return Marshal.GetLastWin32Error() == ErrorMetadataCorrupt ? ErrorMetadataCorrupt : 0;
         }
 
         try
@@ -857,12 +940,19 @@ public sealed class CloudPlaceholderService
         {
             CloseHandle(handle);
         }
+
+        return 0;
     }
 
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint FILE_ATTRIBUTE_OFFLINE = 0x00001000;
     private const uint FILE_READ_ATTRIBUTES = 0x00000080;
     private const uint WRITE_DAC = 0x00040000;
     private const uint DELETE = 0x00010000;
+    private const uint SYNCHRONIZE = 0x00100000;
+    private const uint FILE_FLAG_DELETE_ON_CLOSE = 0x04000000;
+    private const int FindExInfoBasic = 1;
+    private const int FindExSearchNameMatch = 0;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
     private const uint FILE_SHARE_DELETE = 0x00000004;
@@ -973,6 +1063,38 @@ public sealed class CloudPlaceholderService
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW
+    {
+        public uint FileAttributes;
+        public uint CreationTimeLow;
+        public uint CreationTimeHigh;
+        public uint LastAccessTimeLow;
+        public uint LastAccessTimeHigh;
+        public uint LastWriteTimeLow;
+        public uint LastWriteTimeHigh;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint Reserved0;
+        public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string FileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string AlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileExW(
+        string fileName,
+        int infoLevel,
+        out WIN32_FIND_DATAW findData,
+        int searchOp,
+        IntPtr searchFilter,
+        uint additionalFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr findFile);
 }
 
 /// <summary>Metadata required to create a placeholder for one remote item.</summary>
