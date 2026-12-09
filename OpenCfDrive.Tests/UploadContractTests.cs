@@ -278,6 +278,57 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A folder that cannot be listed when the service starts (corrupt cloud
+    /// metadata, as Windows says of one on a user's PC) is a problem for the
+    /// user, and is left out with all in it, as Nextcloud's local discovery
+    /// does. What changed in the other folders while the service was not
+    /// running is still found and sent.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderThatCannotBeListedAtStart_IsSkipped_AndTheOtherChangesAreSent()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        foreach (var name in new[] { "a", "b" })
+        {
+            var uploaded = drive.Next($"Uploaded '{name}/note.txt'");
+            Directory.CreateDirectory(drive.PathOf(name));
+            File.WriteAllText(drive.PathOf($@"{name}\note.txt"), "first");
+            await uploaded.WaitAsync(Timeout);
+        }
+
+        await drive.StopAsync();
+        File.WriteAllText(drive.PathOf(@"a\note.txt"), "second");
+        File.WriteAllText(drive.PathOf(@"b\note.txt"), "second");
+        Directory.CreateDirectory(drive.PathOf(@"b\new"));
+        File.WriteAllText(drive.PathOf(@"b\new\more.txt"), "more");
+
+        var unreadable = drive.PathOf("a");
+        var found = drive.Next("Changes made while OpenCfDrive was not running");
+        var note = drive.Next("Uploaded 'b/note.txt'");
+        var more = drive.Next("Uploaded 'b/new/more.txt'");
+        await drive.StartAsync(engine =>
+        {
+            var list = engine.ListLocalFolder;
+            engine.ListLocalFolder = folder => folder == unreadable
+                ? throw new IOException("The cloud file metadata is corrupt and unreadable.")
+                : list(folder);
+        });
+
+        Assert.Contains("2 file(s) and 1 folder(s)", await found.WaitAsync(Timeout));
+        var problem = Assert.Single(drive.Problems);
+        Assert.Contains("'a'", problem);
+        Assert.Contains("The cloud file metadata is corrupt and unreadable.", problem);
+        await Task.WhenAll(note, more).WaitAsync(Timeout);
+        Assert.Equal("second", RcloneTestEnvironment.GetFile(env.WebDavUrl, "b/note.txt"));
+        Assert.Equal("more", RcloneTestEnvironment.GetFile(env.WebDavUrl, "b/new/more.txt"));
+    }
+
+    /// <summary>
     /// The server keeps the file's own time, where it keeps times, as
     /// Nextcloud's and OneDrive's clients have it; a stream got the time of
     /// its upload.
@@ -1023,10 +1074,12 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public string PathOf(string name) => Path.Combine(Root, name);
 
-        public async Task StartAsync()
+        /// <param name="prepare">What to set on the engine before it starts.</param>
+        public async Task StartAsync(Action<CloudSyncEngine>? prepare = null)
         {
             Directory.CreateDirectory(_folder);
             Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue);
+            prepare?.Invoke(Engine);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);
