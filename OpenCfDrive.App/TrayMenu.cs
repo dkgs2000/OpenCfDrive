@@ -1,5 +1,4 @@
 using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Updates;
 
@@ -119,11 +118,8 @@ internal sealed class TrayMenu : ContextMenuStrip
     {
         const int DwmwaWindowCornerPreference = 33;
         var round = 2;
-        return DwmSetWindowAttribute(window, DwmwaWindowCornerPreference, ref round, sizeof(int)) >= 0;
+        return Theme.DwmSetWindowAttribute(window, DwmwaWindowCornerPreference, ref round, sizeof(int)) >= 0;
     }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
     // The glyph goes in the item's Tag: the renderer draws it, so it takes
     // the item's colour and follows the menu's scale.
@@ -255,7 +251,7 @@ internal sealed class TrayMenu : ContextMenuStrip
 
             var bounds = new RectangleF(Inset + 0.5f, 0.5f, e.Item.Width - (Inset * 2) - 1, e.Item.Height - 1);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using var highlight = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Highlight : Theme.Blend(Theme.Card, SystemColors.ControlDark, 0.18f));
+            using var highlight = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Highlight : Theme.Shade(Theme.Card, 0.18f));
             using var path = Card.RoundRectangle(bounds, menu.LogicalToDeviceUnits(4));
             e.Graphics.FillPath(highlight, path);
         }

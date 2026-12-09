@@ -1,3 +1,7 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using OpenCfDrive.Core.Configuration;
+
 namespace OpenCfDrive.App;
 
 /// <summary>
@@ -5,28 +9,227 @@ namespace OpenCfDrive.App;
 /// window: a navigation pane and pages on the window colour, sections of
 /// white cards with a thin border, a semibold type ramp. Colours come from
 /// the system's where they can, so high contrast still works; every size
-/// is in 96 DPI units, scaled by the window, or follows the font.
+/// is in 96 DPI units, scaled by the window, or follows the font. Light or
+/// dark as Windows' app mode is, or as chosen in Settings (see <see cref="UseColorMode"/>).
 /// </summary>
 internal static class Theme
 {
-    // Windows' own text colours for success, caution and critical.
-    public static readonly Color Good = Color.FromArgb(0x0F, 0x7B, 0x0F);
-    public static readonly Color Busy = Color.FromArgb(0x9D, 0x5D, 0x00);
-    public static readonly Color Problem = Color.FromArgb(0xC4, 0x2B, 0x1C);
+    /// <summary>
+    /// True while the app draws dark: Windows' app mode is dark, on Windows 11,
+    /// without high contrast. WinForms then gives the system colours (and so
+    /// <see cref="Page"/>, <see cref="Card"/> and the text) their dark values.
+    /// </summary>
+    public static bool Dark { get; private set; }
+
+    /// <summary>
+    /// The mode the app draws in, as chosen in Settings: Windows' app mode
+    /// (<see cref="SystemColorMode.System"/>), always light
+    /// (<see cref="SystemColorMode.Classic"/>) or always dark.
+    /// </summary>
+    public static SystemColorMode Mode { get; private set; } = SystemColorMode.System;
+
+    /// <summary>The mode for a choice in Settings; none made is Windows' app mode.</summary>
+    public static SystemColorMode ModeFor(AppTheme? theme) => theme switch
+    {
+        AppTheme.Light => SystemColorMode.Classic,
+        AppTheme.Dark => SystemColorMode.Dark,
+        _ => SystemColorMode.System,
+    };
+
+    /// <summary>
+    /// Draws in <paramref name="mode"/>, from now on (<see cref="Mode"/>);
+    /// <see cref="SystemColorMode.System"/> follows Windows' app mode, read
+    /// again on each call. True when that turns the app light or dark:
+    /// windows already made follow with <see cref="FollowColorMode"/>.
+    /// </summary>
+    public static bool UseColorMode(SystemColorMode mode)
+    {
+        // Again with the same mode, it still sets the system colours to
+        // what Windows' app mode is now.
+        Mode = mode;
+        Application.SetColorMode(mode);
+        var before = Dark;
+        Dark = Application.IsDarkModeEnabled;
+        return Dark != before;
+    }
+
+    // Windows' own colours for success, caution and critical, on light
+    // backgrounds and on dark ones.
+    private static readonly Color LightGood = Color.FromArgb(0x0F, 0x7B, 0x0F);
+    private static readonly Color LightBusy = Color.FromArgb(0x9D, 0x5D, 0x00);
+    private static readonly Color LightProblem = Color.FromArgb(0xC4, 0x2B, 0x1C);
+    private static readonly Color DarkGood = Color.FromArgb(0x6C, 0xCB, 0x5F);
+    private static readonly Color DarkBusy = Color.FromArgb(0xFC, 0xE1, 0x00);
+    private static readonly Color DarkProblem = Color.FromArgb(0xFF, 0x99, 0xA4);
+
+    // On a dark card, and on a line under the pointer, the system's grey
+    // text is too faint to read easily.
+    private static readonly Color DarkSubtle = Color.FromArgb(0xB0, 0xB0, 0xB0);
+
+    // Links on a dark background as Windows 11 draws them with its default
+    // accent: the accent's lightest shade, the next one while pressed
+    // (WinUI's AccentTextFillColorPrimary and Tertiary). WinForms draws
+    // links blue, and red while pressed, in either mode.
+    private static readonly Color DarkLink = Color.FromArgb(0x99, 0xEB, 0xFF);
+    private static readonly Color DarkLinkPressed = Color.FromArgb(0x4C, 0xC2, 0xFF);
+
+    public static Color Good => Dark ? DarkGood : LightGood;
+
+    public static Color Busy => Dark ? DarkBusy : LightBusy;
+
+    public static Color Problem => Dark ? DarkProblem : LightProblem;
 
     public static Color Page => SystemColors.Control;
 
     public static Color Card => SystemColors.Window;
 
-    public static Color CardBorder => SystemInformation.HighContrast ? SystemColors.WindowText : Blend(Card, SystemColors.ControlDark, 0.3f);
+    /// <summary>A card's edge: a shade darker in light mode; in dark mode the page's darkness around it.</summary>
+    public static Color CardBorder =>
+        SystemInformation.HighContrast ? SystemColors.WindowText : Dark ? Blend(Card, Color.Black, 0.3f) : Blend(Card, SystemColors.ControlDark, 0.3f);
 
-    public static Color Subtle => SystemColors.GrayText;
+    public static Color Subtle => Dark ? DarkSubtle : SystemColors.GrayText;
 
-    public static Color Hover => Blend(Page, SystemColors.ControlDark, 0.12f);
+    public static Color Hover => Shade(Page, 0.12f);
 
-    public static Color Selected => SystemInformation.HighContrast ? SystemColors.Highlight : Blend(Page, SystemColors.ControlDark, 0.2f);
+    public static Color Selected => SystemInformation.HighContrast ? SystemColors.Highlight : Shade(Page, 0.2f);
 
     public static Color Accent => SystemColors.Highlight;
+
+    /// <summary>
+    /// <paramref name="back"/> marked by <paramref name="amount"/>, for what
+    /// is under the pointer or chosen: darker on a light background, lighter
+    /// on a dark one, as Windows 11 marks them.
+    /// </summary>
+    public static Color Shade(Color back, float amount) =>
+        Dark ? Blend(back, Color.White, amount / 2) : Blend(back, SystemColors.ControlDark, amount);
+
+    /// <summary>
+    /// The colour <paramref name="color"/> has in the mode the app draws in
+    /// now, when it is one of the theme's own for the other mode.
+    /// </summary>
+    public static Color Recolor(Color color) =>
+        color == LightGood || color == DarkGood ? Good
+        : color == LightBusy || color == DarkBusy ? Busy
+        : color == LightProblem || color == DarkProblem ? Problem
+        : color == DarkSubtle || color == SystemColors.GrayText ? Subtle
+        : color;
+
+    /// <summary>
+    /// The links in <paramref name="root"/> in the mode the app draws in now:
+    /// Windows' dark link colours, or WinForms' own (empty) in light mode and
+    /// in high contrast.
+    /// </summary>
+    public static void ColorLinks(Control root)
+    {
+        foreach (var link in Descendants(root).OfType<LinkLabel>())
+        {
+            link.LinkColor = Dark ? DarkLink : Color.Empty;
+            link.ActiveLinkColor = Dark ? DarkLinkPressed : Color.Empty;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="window"/>, made before the app turned light or dark
+    /// (see <see cref="UseColorMode"/>), in the new mode as it is: same page,
+    /// same scroll position, same text typed. The system colours follow by
+    /// themselves, but each control keeps a brush in its old background
+    /// colour until told its colour changed: each is told. The theme's own
+    /// colours on the controls are swapped, and every control's native
+    /// window is made again, as WinForms gives each its dark look (or not)
+    /// only when making it. The window itself is kept, so a dialog it owns
+    /// stays open; its title bar is told.
+    /// </summary>
+    public static void FollowColorMode(Form window)
+    {
+        using (OneLayout(window))
+        {
+            // Made anew, or moved to a parent made anew, a combo box shows its
+            // chosen item again, not what was typed over it.
+            var controls = Descendants(window).ToList();
+            var typed = controls.OfType<ComboBox>().Where(c => c.DropDownStyle != ComboBoxStyle.DropDownList).Select(c => (Box: c, c.Text)).ToList();
+
+            // In dark mode WinForms gives a text box this background as it makes
+            // it, and leaves it set: made anew in light mode, it must not have it.
+            foreach (var box in controls.OfType<TextBoxBase>().Where(b => b.BackColor == SystemColors.ControlLight))
+            {
+                box.ResetBackColor();
+            }
+
+            foreach (var control in controls.Prepend(window))
+            {
+                Call(OnBackColorChangedMethod, control, EventArgs.Empty);
+            }
+
+            foreach (var control in controls)
+            {
+                if (Recolor(control.ForeColor) is var fore && fore != control.ForeColor)
+                {
+                    control.ForeColor = fore;
+                }
+
+                if (control is ListView list)
+                {
+                    foreach (ListViewItem item in list.Items)
+                    {
+                        item.ForeColor = Recolor(item.ForeColor);
+                    }
+                }
+
+                if (control.IsHandleCreated)
+                {
+                    Call(RecreateHandleMethod, control);
+                }
+            }
+
+            ColorLinks(window);
+
+            foreach (var (box, text) in typed.Where(t => t.Box.Text != t.Text))
+            {
+                box.Text = text;
+            }
+
+            // Made anew, a control gets WinForms' dark theme for all controls;
+            // a combo box made the first time gets its own, for its text field.
+            foreach (var box in controls.OfType<ComboBox>().Where(c => c.IsHandleCreated && Dark))
+            {
+                _ = SetWindowTheme(box.Handle, "DarkMode_CFD", null);
+            }
+        }
+
+        if (window.IsHandleCreated)
+        {
+            DarkTitleBar(window.Handle, Dark);
+        }
+
+        window.Invalidate(invalidateChildren: true);
+    }
+
+    // Protected, so called as WinForms calls them itself: RecreateHandle when
+    // a control's look changes so much that its native window must be made
+    // anew, OnBackColorChanged when its background colour changed (it drops
+    // the cached brush, and a button checks again whether Windows draws it).
+    private static readonly MethodInfo RecreateHandleMethod = ControlMethod("RecreateHandle");
+    private static readonly MethodInfo OnBackColorChangedMethod = ControlMethod("OnBackColorChanged", typeof(EventArgs));
+
+    private static MethodInfo ControlMethod(string name, params Type[] parameters) =>
+        typeof(Control).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic, parameters)
+        ?? throw new MissingMethodException(nameof(Control), name);
+
+    private static void Call(MethodInfo method, Control control, params object[] arguments) => method.Invoke(control, arguments);
+
+    /// <summary>A dark title bar, or a light one; WinForms sets it only as a window shows.</summary>
+    public static void DarkTitleBar(IntPtr window, bool dark)
+    {
+        const int DwmwaUseImmersiveDarkMode = 20;
+        var value = dark ? 1 : 0;
+        _ = DwmSetWindowAttribute(window, DwmwaUseImmersiveDarkMode, ref value, sizeof(int));
+    }
+
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr window, string? subAppName, string? subIdList);
 
     /// <summary>The space between sections, between a heading and its card, and inside a card.</summary>
     public static readonly Padding PagePadding = new(24, 16, 24, 16);

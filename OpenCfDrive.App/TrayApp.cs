@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
@@ -52,6 +53,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     private bool _checking;
     private int _actions;
     private bool _exiting;
+    private bool _followingColors;
 
     public TrayApp(SingleInstance instance, bool showWindow)
     {
@@ -112,7 +114,47 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _timer.Start();
         _transfersTimer.Tick += async (_, _) => await RefreshTransfersAsync();
 
+        // Windows' app mode turned light or dark (or high contrast on or off).
+        SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
+
         _ui.Post(async _ => await StartupAsync(showWindow), null);
+    }
+
+    private void OnPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) => _ui.Post(_ => FollowColorMode(), null);
+
+    /// <summary>
+    /// Light or dark again as Windows' app mode is now, or as
+    /// <paramref name="mode"/> asks (a choice just saved), at once, as
+    /// OneDrive does: the window as it is, the flyout and the menu at their
+    /// next opening. A mode chosen as always light or always dark stays so.
+    /// </summary>
+    private void FollowColorMode(SystemColorMode? mode = null)
+    {
+        // Setting the colours tells the app's windows, which may call back here.
+        if (_exiting || _followingColors)
+        {
+            return;
+        }
+
+        _followingColors = true;
+        try
+        {
+            if (!Theme.UseColorMode(mode ?? Theme.Mode))
+            {
+                return;
+            }
+
+            CloseFlyout();
+            _menu.Close();
+            if (_window is { IsDisposed: false } window)
+            {
+                window.FollowColorMode();
+            }
+        }
+        finally
+        {
+            _followingColors = false;
+        }
     }
 
     public DriveMonitor Monitor { get; } = new();
@@ -805,6 +847,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             DriveSettingsFile.Save(settings);
+            FollowColorMode(Theme.ModeFor(settings.Theme));
             if (settings.StartAtSignIn == true)
             {
                 SignInStartup.Enable();
@@ -975,6 +1018,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
 
         _exiting = true;
+        SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
         _closing.Cancel();
         _timer.Stop();
         _service.Dispose();

@@ -52,6 +52,9 @@ internal sealed partial class MainForm
     private (int Count, DateTimeOffset Last) _shownActivity = (-1, default);
     private bool _fittingActivity;
 
+    /// <summary>The update's card: the card's colour with a touch of the accent, more of it on a dark card.</summary>
+    private static Color UpdateBarColor => Theme.Blend(Theme.Card, Theme.Accent, Theme.Dark ? 0.16f : 0.08f);
+
     private Panel BuildStatusPage()
     {
         var (page, column) = Page();
@@ -68,7 +71,7 @@ internal sealed partial class MainForm
         _updateNow.Click += async (_, _) => await _app.InstallUpdateAsync();
 
         // An update waiting to be installed, above everything else.
-        _updateBar.BackColor = Theme.Blend(Theme.Card, Theme.Accent, 0.08f);
+        _updateBar.BackColor = UpdateBarColor;
         _updateBar.AddRow(_updateText, _updateNow);
         _updateNow.Anchor = AnchorStyles.Right;
         _updateNow.Margin = new Padding(12, 0, 0, 0);

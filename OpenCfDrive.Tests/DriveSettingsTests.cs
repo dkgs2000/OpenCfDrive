@@ -32,6 +32,22 @@ public sealed class DriveSettingsTests : IDisposable
         Assert.False(File.Exists(SettingsPath + ".tmp"));
     }
 
+    /// <summary>The theme is kept by its name, which reads back, and a file from before it has none.</summary>
+    [Fact]
+    public void TheTheme_IsKeptByName()
+    {
+        foreach (var theme in Enum.GetValues<AppTheme>())
+        {
+            DriveSettingsFile.Save(new DriveSettings { Theme = theme }, SettingsPath);
+
+            Assert.Contains($"\"Theme\": \"{theme}\"", File.ReadAllText(SettingsPath));
+            Assert.Equal(theme, DriveSettingsFile.Load(SettingsPath).Theme);
+        }
+
+        File.WriteAllText(SettingsPath, """{ "Remote": "box:" }""");
+        Assert.Null(DriveSettingsFile.Load(SettingsPath).Theme);
+    }
+
     [Fact]
     public void Load_ABrokenFile_SaysWhichFile()
     {
