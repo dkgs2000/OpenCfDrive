@@ -183,7 +183,10 @@ The invariants below spell out how.
   made before the service stopped are in the journal. It goes folder by
   folder: one that cannot be listed (corrupt cloud metadata, no access) is a
   problem the app shows, and is left out with all in it, while the rest is
-  still looked at, as Nextcloud does with a folder it cannot open.
+  still looked at, as Nextcloud does with a folder it cannot open. Items
+  Windows can no longer read are removed before it, once (see "Unreadable
+  items are removed"); one left is never taken for a change made here: a
+  folder of them is no new folder, and a file of them nothing to upload.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
@@ -414,7 +417,9 @@ The invariants below spell out how.
   does this; a folder listing also removes one it meets in a folder's place,
   or in a file's it has no row for. The delete is guarded
   as the server's own, so the watcher never sends it; the server's copy comes
-  back with the folder's next listing.
+  back with the folder's next listing. One that cannot be removed is shown as
+  a problem, and the start's look for changes skips it (see "Changes made
+  while the service was not running").
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also

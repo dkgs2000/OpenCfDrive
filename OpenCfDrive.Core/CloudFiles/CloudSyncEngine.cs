@@ -2677,6 +2677,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// True when the local file holds something the server does not have: a
     /// placeholder edited since it was last in sync, or a plain local file
     /// (mock mode: a file that differs from when it last matched the server).
+    /// Never one Windows can no longer read: it was made unreadable, never
+    /// edited, and there is nothing in it to send (see RemoveCorruptItem).
     /// </summary>
     private bool HasUnsyncedLocalChanges(string localPath)
     {
@@ -2693,7 +2695,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var state = _placeholders.QueryState(localPath);
-        return !state.IsPlaceholder || !state.InSync || !MatchesLastSync(localPath, _store.GetByLocalPath(localPath));
+        return !state.Corrupt &&
+               (!state.IsPlaceholder || !state.InSync || !MatchesLastSync(localPath, _store.GetByLocalPath(localPath)));
     }
 
     /// <summary>
@@ -3573,7 +3576,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 if (isFolder)
                 {
                     pending.Enqueue(path);
-                    if (_store.GetByRemotePath(RelativeOf(path) + "/") is null && !_placeholders.QueryState(path).IsPlaceholder)
+                    // One Windows can no longer read is no folder made here
+                    // (see RemoveCorruptItem): its listing, next, says so.
+                    if (_store.GetByRemotePath(RelativeOf(path) + "/") is null &&
+                        _placeholders.QueryState(path) is { IsPlaceholder: false, Corrupt: false })
                     {
                         _changes.Changed(path);
                         _itemStates.WaitingToUpload(path);

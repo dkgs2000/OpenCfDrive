@@ -100,6 +100,42 @@ public sealed class CorruptItemsRepairTests(ITestOutputHelper output)
         }
     }
 
+    [SkippableFact]
+    public async Task UnreadableItemsLeft_TheStartSkipsTheFolder_AndSendsNoFile()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start(FolderA);
+        var server = Path.Combine(env.TempRoot, "server-data");
+        var folder = NewFolder();
+        try
+        {
+            await using (var before = await Drive.StartAsync(output, env, folder, background: false))
+            {
+                ListFromAnotherProgram(before.Root);
+                Skip.If(BreakItemsOfA(Path.Combine(before.Root, "a")).Count == 0, CorruptPlaceholders.NotOnThisWindows);
+            }
+
+            // As if the first start had looked already and left them, as it
+            // leaves one it cannot remove.
+            new SqliteMetadataStore(Path.Combine(folder, "state.db")).SetConfig("CorruptItemsChecked", "test");
+
+            await using var drive = await Drive.StartAsync(output, env, folder, background: true, waitFor: "skipped 'a/folder' and all in it");
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+            // The folder is left out, and the rest still looked at: the
+            // file beside it is no change of the user's to send.
+            var problem = Assert.Single(drive.Problems);
+            Assert.Contains("skipped 'a/folder' and all in it", problem, StringComparison.Ordinal);
+            Assert.DoesNotContain(drive.Lines, line => line.StartsWith("Changes made while OpenCfDrive was not running", StringComparison.Ordinal));
+            Assert.Equal("server", File.ReadAllText(Path.Combine(server, "a", "file.txt")));
+        }
+        finally
+        {
+            Clean(folder);
+        }
+    }
+
     /// <summary>On the server: a/&lt;opener&gt;/, a/folder/ (each with a file), a/file.txt.</summary>
     private static readonly Dictionary<string, byte[]> FolderA = new()
     {
