@@ -419,7 +419,10 @@ The invariants below spell out how.
   as the server's own, so the watcher never sends it; the server's copy comes
   back with the folder's next listing. One that cannot be removed is shown as
   a problem, and the start's look for changes skips it (see "Changes made
-  while the service was not running").
+  while the service was not running"). The look through the drive at the
+  first start is a migration for drives used by 0.6.4 and earlier (several
+  placeholders per call); once none upgrades from those, it can be removed
+  (`RemoveCorruptItemsOnce` says what goes with it). The rest stays.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also

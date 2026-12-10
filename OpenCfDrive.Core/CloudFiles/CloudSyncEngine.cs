@@ -1191,6 +1191,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// comes back from the server as its folder is next listed: the first
     /// run lists every folder it keeps current, and lets the others be listed
     /// from the server when next opened.
+    /// <para>
+    /// A migration: only drives used by a version that made several
+    /// placeholders per call (0.6.4 and earlier) can have such items. Once
+    /// none upgrades from those any more, this can be removed, with
+    /// <see cref="CorruptItemsCheckedKey"/>, its call in StartBackgroundSync
+    /// and its test (CorruptItemsRepairTests.TheFirstStart_...). The rest of
+    /// the removal stays: folder listings, the start's look for changes and
+    /// unregistering still meet one Windows might write some other way.
+    /// </para>
     /// </summary>
     private void RemoveCorruptItemsOnce()
     {
