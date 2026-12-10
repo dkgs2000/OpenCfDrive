@@ -181,12 +181,12 @@ The invariants below spell out how.
   the drive removes every online-only file, and that must never delete them on
   the server. What is missing comes back from the server instead; the deletes
   made before the service stopped are in the journal. It goes folder by
-  folder: one that cannot be listed (corrupt cloud metadata, no access) is a
-  problem the app shows, and is left out with all in it, while the rest is
-  still looked at, as Nextcloud does with a folder it cannot open. Items
-  Windows can no longer read are removed before it, once (see "Unreadable
-  items are removed"); one left is never taken for a change made here: a
-  folder of them is no new folder, and a file of them nothing to upload.
+  folder: one that cannot be listed (no access) is a problem the app shows,
+  and is left out with all in it, while the rest is still looked at, as
+  Nextcloud does with a folder it cannot open. It looks at every item anyway,
+  so it is also where items Windows can no longer read are found and removed
+  (see "Unreadable items are removed"): never taken for a change made here, a
+  folder of them for a new folder or a file of them for one to upload.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
@@ -412,17 +412,13 @@ The invariants below spell out how.
   corrupt, but only after the file system opened it, and closing that open
   deletes it. Not documented, so it is best effort
   (`CloudPlaceholderService.RemoveCorrupt`); Windows refuses it for a folder
-  holding anything, and a file whose data is here is left alone. The engine
-  looks through the drive for them once, at the first start of a version that
-  does this; a folder listing also removes one it meets in a folder's place,
-  or in a file's it has no row for. The delete is guarded
-  as the server's own, so the watcher never sends it; the server's copy comes
-  back with the folder's next listing. One that cannot be removed is shown as
-  a problem, and the start's look for changes skips it (see "Changes made
-  while the service was not running"). The look through the drive at the
-  first start is a migration for drives used by 0.6.4 and earlier (several
-  placeholders per call); once none upgrades from those, it can be removed
-  (`RemoveCorruptItemsOnce` says what goes with it). The rest stays.
+  holding anything, and a file whose data is here is left alone. The start's
+  look for changes removes those it meets, at every start, so no migration
+  is kept for them; a folder listing also removes one it meets in a
+  folder's place, or in a file's it has no row for, and so does
+  unregistering. The delete is guarded as the server's own, so the watcher
+  never sends it; the server's copy comes back with the folder's next
+  listing. One that cannot be removed is shown as a problem, and left out.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also

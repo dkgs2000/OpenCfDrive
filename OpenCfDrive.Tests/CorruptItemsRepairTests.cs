@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
-using OpenCfDrive.Core.Storage;
 using OpenCfDrive.Tests.TestSupport;
 using Xunit.Abstractions;
 
@@ -12,8 +11,8 @@ namespace OpenCfDrive.Tests;
 /// The drive repairs the items Windows wrote unreadable when earlier versions
 /// made several placeholders in one call (see CorruptPlaceholdersContractTest):
 /// it removes them, never as a delete on the server, and the server's copies
-/// are shown again. Once, at the first start; and wherever a folder's listing
-/// meets one.
+/// are shown again. At every start, which looks at every item anyway; and
+/// wherever a folder's listing meets one.
 /// </summary>
 public sealed class CorruptItemsRepairTests(ITestOutputHelper output)
 {
@@ -57,7 +56,7 @@ public sealed class CorruptItemsRepairTests(ITestOutputHelper output)
     }
 
     [SkippableFact]
-    public async Task TheFirstStart_RemovesUnreadableItems_NotOnTheServer_WhichShowsThemAgain()
+    public async Task TheStart_RemovesUnreadableItems_NotOnTheServer_WhichShowsThemAgain()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -78,57 +77,19 @@ public sealed class CorruptItemsRepairTests(ITestOutputHelper output)
             {
                 Assert.Contains(drive.Lines, line => line.StartsWith("Removed 2 item(s) Windows could no longer read", StringComparison.Ordinal));
 
-                // Gone from the disk, not from the server: the run that
-                // sends local changes sends none.
+                // Gone from the disk, not from the server, and no change made
+                // here: the run that sends local changes sends none.
                 Assert.Equal([Opener], Directory.GetFileSystemEntries(a).Select(Path.GetFileName));
                 await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+                Assert.DoesNotContain(drive.Lines, line => line.StartsWith("Changes made while OpenCfDrive was not running", StringComparison.Ordinal));
                 Assert.True(Directory.Exists(Path.Combine(server, "a", "folder")));
-                Assert.True(File.Exists(Path.Combine(server, "a", "file.txt")));
+                Assert.Equal("server", File.ReadAllText(Path.Combine(server, "a", "file.txt")));
 
                 // Shown again from the server.
                 Assert.Equal(new[] { "file.txt", "folder", Opener }.Order(), ListFromAnotherProgram(a).Order());
                 AssertReadablePlaceholders(a);
                 Assert.Empty(drive.Problems);
             }
-
-            // Once per drive: the store keeps that it was done.
-            Assert.NotEmpty(new SqliteMetadataStore(Path.Combine(folder, "state.db")).GetConfig("CorruptItemsChecked"));
-        }
-        finally
-        {
-            Clean(folder);
-        }
-    }
-
-    [SkippableFact]
-    public async Task UnreadableItemsLeft_TheStartSkipsTheFolder_AndSendsNoFile()
-    {
-        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
-        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
-        using var env = RcloneTestEnvironment.Start(FolderA);
-        var server = Path.Combine(env.TempRoot, "server-data");
-        var folder = NewFolder();
-        try
-        {
-            await using (var before = await Drive.StartAsync(output, env, folder, background: false))
-            {
-                ListFromAnotherProgram(before.Root);
-                Skip.If(BreakItemsOfA(Path.Combine(before.Root, "a")).Count == 0, CorruptPlaceholders.NotOnThisWindows);
-            }
-
-            // As if the first start had looked already and left them, as it
-            // leaves one it cannot remove.
-            new SqliteMetadataStore(Path.Combine(folder, "state.db")).SetConfig("CorruptItemsChecked", "test");
-
-            await using var drive = await Drive.StartAsync(output, env, folder, background: true, waitFor: "skipped 'a/folder' and all in it");
-            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-
-            // The folder is left out, and the rest still looked at: the
-            // file beside it is no change of the user's to send.
-            var problem = Assert.Single(drive.Problems);
-            Assert.Contains("skipped 'a/folder' and all in it", problem, StringComparison.Ordinal);
-            Assert.DoesNotContain(drive.Lines, line => line.StartsWith("Changes made while OpenCfDrive was not running", StringComparison.Ordinal));
-            Assert.Equal("server", File.ReadAllText(Path.Combine(server, "a", "file.txt")));
         }
         finally
         {
