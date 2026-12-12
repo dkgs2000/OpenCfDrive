@@ -199,25 +199,24 @@ public sealed class SyncWorker(
         _rcloneStatus = new RcloneStatus(
             true, "", program.Path, program.Source.ToString(), null, null, "Starting", "Starting rclone.", RcloneLogPath);
         SetState((_state, "Starting rclone."));
-        try
-        {
-            _daemon = await RcloneDaemon.StartAsync(
-                program,
-                settings.RcloneConfig,
-                RcloneLogPath,
-                message => logger.LogInformation("{Message}", message),
-                stoppingToken).ConfigureAwait(false);
-            SetState((_state, "Registering and connecting the drive."));
-            return _daemon.Endpoint;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            var why = $"rclone could not be started: {ex.Message}";
-            logger.LogError("{Why}", why);
-            _rcloneStatus = _rcloneStatus with { State = "Failed", Detail = why };
-            SetState((ServiceState.Failed, why));
-            return null;
-        }
+
+        // Until it answers: a start that fails is a problem the app shows,
+        // and is tried again (only the service's stop ends the waiting).
+        _daemon = await RcloneDaemon.StartUntilItAnswersAsync(
+            program,
+            settings.RcloneConfig,
+            RcloneLogPath,
+            message => logger.LogInformation("{Message}", message),
+            (failure, wait) =>
+            {
+                var why = $"rclone could not be started: {failure.TrimEnd('.')}. Trying again in {wait.TotalSeconds:0} s.";
+                logger.LogError("{Why}", why);
+                _rcloneStatus = _rcloneStatus with { State = "Failed", Detail = why };
+                SetState((ServiceState.Failed, why));
+            },
+            stoppingToken).ConfigureAwait(false);
+        SetState((ServiceState.Starting, "Registering and connecting the drive."));
+        return _daemon.Endpoint;
     }
 
     private RcloneStatus? RcloneNow() =>

@@ -23,7 +23,8 @@ public enum RcloneDaemonState
 /// up for this run (given through the environment, so it never shows in a
 /// process list). It runs in a job that ends it with the service, however the
 /// service ends; if it stops on its own, it is started again on the same port
-/// and login, so the engine's clients keep working.
+/// and login, so the engine's clients keep working. A first start that fails
+/// is tried again too, with the same waits (<see cref="StartUntilItAnswersAsync"/>).
 /// </summary>
 public sealed class RcloneDaemon : IAsyncDisposable
 {
@@ -38,6 +39,10 @@ public sealed class RcloneDaemon : IAsyncDisposable
     private readonly CancellationTokenSource _disposed = new();
     private Process? _process;
     private int _restarts;
+
+    // It answered once: from then on, an rclone that ends is started again.
+    // Before that, a start that fails is its caller's to retry.
+    private volatile bool _answered;
 
     private RcloneDaemon(RcloneProgram program, string? configPath, string logPath, int port, Action<string>? log)
     {
@@ -81,6 +86,41 @@ public sealed class RcloneDaemon : IAsyncDisposable
             throw;
         }
     }
+
+    /// <summary>
+    /// Starts rclone and waits until it answers, as <see cref="StartAsync"/>
+    /// does, but a start that fails is tried again after the waits of a
+    /// restart, until one answers: rclone can be slow to answer the first
+    /// time (just after Windows starts, or while an antivirus scans a new
+    /// rclone.exe), and the drive should not stay down for that.
+    /// <paramref name="failed"/> hears why each try failed and how long until the next.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> ended it.</exception>
+    public static async Task<RcloneDaemon> StartUntilItAnswersAsync(
+        RcloneProgram program,
+        string? configPath,
+        string logPath,
+        Action<string>? log,
+        Action<string, TimeSpan> failed,
+        CancellationToken cancellationToken)
+    {
+        for (var failures = 0; ; failures++)
+        {
+            try
+            {
+                return await StartAsync(program, configPath, logPath, log, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                var wait = RestartDelay(failures);
+                failed(ex.Message, wait);
+                await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>How long to wait before the next start, after this many failed in a row.</summary>
+    private static TimeSpan RestartDelay(int failures) => RestartDelays[Math.Min(failures, RestartDelays.Length - 1)];
 
     private async Task LaunchAsync(CancellationToken cancellationToken)
     {
@@ -153,6 +193,7 @@ public sealed class RcloneDaemon : IAsyncDisposable
                     using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
                     Version = body.RootElement.TryGetProperty("version", out var version) ? version.GetString() : null;
                     State = RcloneDaemonState.Running;
+                    _answered = true;
                     Detail = $"rclone {Version} runs (process {process.Id}).";
                     _log?.Invoke($"Started rclone {Version} from '{Program.Path}' at {Endpoint} (process {process.Id}).");
                     return;
@@ -171,10 +212,14 @@ public sealed class RcloneDaemon : IAsyncDisposable
         throw new InvalidOperationException($"rclone did not answer within {ReadyTimeout.TotalSeconds:0} seconds.");
     }
 
-    /// <summary>The rclone this daemon runs ended: start it again, unless the daemon is closing.</summary>
+    /// <summary>
+    /// The rclone this daemon runs ended: start it again, unless the daemon
+    /// is closing, or it never answered (its first start failed, which
+    /// <see cref="StartAsync"/> reports to its caller instead).
+    /// </summary>
     private void OnExited(Process process)
     {
-        if (_disposed.IsCancellationRequested || !ReferenceEquals(process, _process))
+        if (_disposed.IsCancellationRequested || !_answered || !ReferenceEquals(process, _process))
         {
             return;
         }
@@ -185,7 +230,7 @@ public sealed class RcloneDaemon : IAsyncDisposable
     /// <summary>One restart per failure, later each time it fails in a row.</summary>
     private void ScheduleRestart(string why)
     {
-        var delay = RestartDelays[Math.Min(_restarts, RestartDelays.Length - 1)];
+        var delay = RestartDelay(_restarts);
         _restarts++;
         State = RcloneDaemonState.Restarting;
         Detail = $"{why} Starting it again in {delay.TotalSeconds:0} s.";
