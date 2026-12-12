@@ -9,7 +9,8 @@ namespace OpenCfDrive.Tests;
 /// <summary>
 /// The rclone remote control the service runs for itself, against real
 /// rclone: it wants its login, it serves listings and byte ranges to the
-/// engine's clients, it comes back when it dies, and it ends with its owner.
+/// engine's clients, it comes back when it dies, a first start that fails is
+/// tried again, and it ends with its owner.
 /// </summary>
 public sealed class RcloneDaemonContractTests : IDisposable
 {
@@ -112,6 +113,67 @@ public sealed class RcloneDaemonContractTests : IDisposable
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => StartAsync(notRclone));
         Assert.Contains("stopped right away", error.Message);
+    }
+
+    [SkippableFact]
+    public async Task AFirstStartThatFails_IsTriedAgain_UntilRcloneAnswers()
+    {
+        Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
+        var program = Prepare();
+
+        // A folder where its log file goes: rclone cannot open it, and stops at once.
+        Directory.CreateDirectory(LogPath);
+        var failures = new List<(string Why, TimeSpan Wait)>();
+        var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
+
+        await using var daemon = await RcloneDaemon.StartUntilItAnswersAsync(
+            program,
+            ConfigPath,
+            LogPath,
+            logged.Enqueue,
+            (why, wait) =>
+            {
+                failures.Add((why, wait));
+
+                // Put right before the next try.
+                Directory.Delete(LogPath);
+            },
+            CancellationToken.None);
+
+        var (why, wait) = Assert.Single(failures);
+        Assert.Contains("stopped right away", why);
+        Assert.Equal(TimeSpan.FromSeconds(1), wait);
+
+        // The rclone that failed was not started again behind the retry.
+        Assert.DoesNotContain(logged, message => message.Contains("Starting it again"));
+
+        Assert.Equal(RcloneDaemonState.Running, daemon.State);
+        using var rc = new RcloneRcClient(daemon.Endpoint);
+        Assert.Contains(await rc.ListDirectoryAsync("files:", ""), item => item.Name == "hello.txt");
+    }
+
+    [SkippableFact]
+    public async Task StoppingWhileAFailedStartWaits_EndsTheTries()
+    {
+        Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
+        Prepare();
+        var notRclone = new RcloneProgram(Path.Combine(Environment.SystemDirectory, "whoami.exe"), RcloneSource.Chosen);
+        using var stop = new CancellationTokenSource();
+        var failures = 0;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RcloneDaemon.StartUntilItAnswersAsync(
+            notRclone,
+            ConfigPath,
+            LogPath,
+            null,
+            (_, _) =>
+            {
+                failures++;
+                stop.Cancel();
+            },
+            stop.Token));
+
+        Assert.Equal(1, failures);
     }
 
     [SkippableFact]

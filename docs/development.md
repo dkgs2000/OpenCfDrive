@@ -115,6 +115,9 @@ With **OpenCfDrive runs it** (the default), the service starts
   whenever the service ends, even if the service is killed.
 - If rclone stops on its own, the service starts it again, after 1 s, then 5,
   15 and 60 s, on the same port and with the same login.
+- If rclone does not answer within 30 s when the service starts, or stops
+  right away, the service tries again with the same waits until it answers.
+  Meanwhile the app shows the problem and why.
 - Its log is `%LOCALAPPDATA%\OpenCfDrive\logs\rclone.log`.
 
 With **I run rclone rcd myself**, the service uses the remote control at
