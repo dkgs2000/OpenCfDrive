@@ -4,7 +4,11 @@ using OpenCfDrive.Core.Interop;
 
 namespace OpenCfDrive.Core.CloudFiles;
 
-public sealed record PlaceholderCreationResult(int Created, int Failed, IReadOnlyList<string> Errors);
+/// <param name="Replaced">
+/// Of those created, how many took the place of an item Windows could no
+/// longer read (see <see cref="CloudPlaceholderService.ReplaceUnreadable"/>).
+/// </param>
+public sealed record PlaceholderCreationResult(int Created, int Failed, IReadOnlyList<string> Errors, int Replaced = 0);
 
 /// <summary>
 /// One entry passed to CfCreatePlaceholders. <see cref="RelativeName"/> must be a
@@ -29,7 +33,7 @@ public sealed record PlaceholderBatch(string ParentRelativePath, IReadOnlyList<P
 /// Windows can no longer read the item's cloud metadata: every open of it
 /// fails with "The cloud file metadata is corrupt and unreadable" (see
 /// <see cref="CloudPlaceholderService.IsCorrupt"/>). Nothing else is known
-/// of it then.
+/// of it then. Such an item counts as not there.
 /// </param>
 public sealed record PlaceholderState(
     bool Exists,
@@ -81,11 +85,13 @@ public sealed class CloudPlaceholderService
     /// are grouped by parent instead of passing full relative paths.
     /// One entry per call: given several, Windows reports every one created,
     /// yet can write some of them unreadable ("The cloud file metadata is
-    /// corrupt and unreadable"), with no way to repair them in place. Once
+    /// corrupt and unreadable"), and has nothing to repair them with. Once
     /// one has a long identity (the remote path: 133 bytes or more for a
     /// file, 148 for a folder), every later one with a shorter identity comes
     /// out so. One per call never does (pinned by
-    /// CorruptPlaceholdersContractTest).
+    /// CorruptPlaceholdersContractTest). An item of the same name that
+    /// Windows can no longer read counts as not there: the new one takes its
+    /// place (see <see cref="ReplaceUnreadable"/>).
     /// </summary>
     public PlaceholderCreationResult CreatePlaceholders(
         string syncRootPath,
@@ -98,6 +104,7 @@ public sealed class CloudPlaceholderService
 
         var created = 0;
         var failed = 0;
+        var replaced = 0;
         var errors = new List<string>();
 
         foreach (var batch in PlanBatches(items))
@@ -117,10 +124,11 @@ public sealed class CloudPlaceholderService
 
             foreach (var entry in batch.Entries)
             {
-                var error = CreateOne(directoryPath, entry);
+                var (error, replacedOne) = CreateOne(directoryPath, entry);
                 if (error is null)
                 {
                     created++;
+                    replaced += replacedOne ? 1 : 0;
                 }
                 else
                 {
@@ -130,7 +138,7 @@ public sealed class CloudPlaceholderService
             }
         }
 
-        return new PlaceholderCreationResult(created, failed, errors);
+        return new PlaceholderCreationResult(created, failed, errors, replaced);
     }
 
     /// <summary>
@@ -532,38 +540,167 @@ public sealed class CloudPlaceholderService
             IntPtr.Zero)));
     }
 
-    /// <summary>Creates one placeholder (see <see cref="CreatePlaceholders"/>): null, or what went wrong.</summary>
-    private static string? CreateOne(string directoryPath, PlaceholderEntry entry)
+    /// <summary>
+    /// Creates one placeholder (see <see cref="CreatePlaceholders"/>): null,
+    /// or what went wrong; and whether it took the place of an item Windows
+    /// could no longer read.
+    /// </summary>
+    private static (string? Error, bool Replaced) CreateOne(string directoryPath, PlaceholderEntry entry)
+    {
+        var result = Create(directoryPath, entry, CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_NONE);
+        var localPath = Path.Combine(directoryPath, entry.RelativeName);
+        if (!CfApi.Succeeded(result) && IsCorrupt(localPath))
+        {
+            var error = ReplaceUnreadable(directoryPath, entry);
+            return (error, error is null);
+        }
+
+        // ERROR_ALREADY_EXISTS: a previous run created it; the namespace
+        // is already as it should be, as long as it is there.
+        if (!CfApi.Succeeded(result) && result != HRESULT_ALREADY_EXISTS)
+        {
+            return ($"{entry.RelativeName}: {HResult.Describe(result)}", false);
+        }
+
+        return (IsThere(localPath, entry.IsDirectory)
+            ? null
+            : $"{entry.RelativeName}: placeholder missing after creation ({HResult.Describe(result)}).", false);
+    }
+
+    /// <summary>One CfCreatePlaceholders call for one entry: the entry's result.</summary>
+    private static int Create(string directoryPath, PlaceholderEntry entry, CF_PLACEHOLDER_CREATE_FLAGS flags)
     {
         var identity = BuildFileIdentity(entry.FileIdentity);
         var identityPtr = Marshal.AllocHGlobal(identity.Length == 0 ? 1 : identity.Length);
         try
         {
             Marshal.Copy(identity, 0, identityPtr, identity.Length);
-            var infos = new[] { BuildCreateInfo(entry, identityPtr, (uint)identity.Length) };
-            var hr = CfApi.CfCreatePlaceholders(
-                directoryPath,
-                infos,
-                1,
-                CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE,
-                out _);
-
-            // ERROR_ALREADY_EXISTS: a previous run created it; the namespace
-            // is already as it should be, as long as it is there.
-            var result = CfApi.Succeeded(hr) ? infos[0].Result : hr;
-            if (!CfApi.Succeeded(result) && result != HRESULT_ALREADY_EXISTS)
-            {
-                return $"{entry.RelativeName}: {HResult.Describe(result)}";
-            }
-
-            var localPath = Path.Combine(directoryPath, entry.RelativeName);
-            return (entry.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath))
-                ? null
-                : $"{entry.RelativeName}: placeholder missing after creation ({HResult.Describe(result)}).";
+            var info = BuildCreateInfo(entry, identityPtr, (uint)identity.Length);
+            info.Flags |= flags;
+            var infos = new[] { info };
+            var hr = CfApi.CfCreatePlaceholders(directoryPath, infos, 1, CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE, out _);
+            return CfApi.Succeeded(hr) ? infos[0].Result : hr;
         }
         finally
         {
             Marshal.FreeHGlobal(identityPtr);
+        }
+    }
+
+    /// <summary>
+    /// Whether a file or a folder, as asked, is at the path, as File.Exists
+    /// or Directory.Exists says, in the one attribute lookup they make; one
+    /// Windows can no longer read (see <see cref="IsCorrupt"/>) counts as not
+    /// there, where they take it for one that is.
+    /// </summary>
+    public static bool IsThere(string localPath, bool isDirectory)
+    {
+        var data = new WIN32_FILE_ATTRIBUTE_DATA();
+        if (GetFileAttributesExW(localPath, 0, ref data))
+        {
+            return ((data.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == isDirectory;
+        }
+
+        return Marshal.GetLastWin32Error() switch
+        {
+            ErrorMetadataCorrupt or ErrorFileNotFound or ErrorPathNotFound => false,
+            // Anything else (no access to look it up, ...): as .NET sees it.
+            _ => isDirectory ? Directory.Exists(localPath) : File.Exists(localPath),
+        };
+    }
+
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+
+    /// <summary>
+    /// Puts <paramref name="entry"/> in place of an item of the same name that
+    /// Windows can no longer read (see <see cref="IsCorrupt"/>). Nobody can
+    /// read such an item, so it counts as not there. Returns null, or why the
+    /// entry could not take its place.
+    /// <para>
+    /// A file is replaced in one call (CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE).
+    /// Windows refuses that for a folder: it answers that the folder already
+    /// exists. A folder, or a file Windows would not replace, is removed first
+    /// (see <see cref="RemoveCorrupt"/>) and then made. A file whose data is
+    /// on this PC, as its folder's listing says, is left as it is: the data
+    /// could be an edit not sent yet. Every unreadable item seen so far was
+    /// online-only, written so when it was created.
+    /// </para>
+    /// </summary>
+    public static string? ReplaceUnreadable(string directoryPath, PlaceholderEntry entry)
+    {
+        var localPath = Path.Combine(directoryPath, entry.RelativeName);
+        if (ListedAttributes(localPath) is { } attributes && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            if (HoldsData(attributes))
+            {
+                return $"{entry.RelativeName}: Windows can no longer read the file there, and its data is on this PC, so it was left as it is.";
+            }
+
+            if (!entry.IsDirectory &&
+                CfApi.Succeeded(Create(directoryPath, entry, CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE)) &&
+                IsThere(localPath, isDirectory: false))
+            {
+                return null;
+            }
+        }
+
+        if (RemoveCorrupt(localPath) == CorruptRemoval.NotRemoved)
+        {
+            return $"{entry.RelativeName}: Windows can no longer read the item there, and it could not be removed.";
+        }
+
+        var result = Create(directoryPath, entry, CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_NONE);
+        return CfApi.Succeeded(result) && IsThere(localPath, entry.IsDirectory)
+            ? null
+            : $"{entry.RelativeName}: Windows can no longer read the item there, and it could not be replaced ({HResult.Describe(result)}).";
+    }
+
+    /// <summary>
+    /// Deletes a file, or a folder with all in it, as File.Delete and
+    /// Directory.Delete do. An item Windows can no longer read (see
+    /// <see cref="IsCorrupt"/>), there or in it, is removed the one way it can
+    /// be (see <see cref="RemoveCorrupt"/>). Throws as they do, and an
+    /// IOException for an unreadable file whose data is on this PC, which is
+    /// left as it is.
+    /// </summary>
+    public static void Delete(string localPath)
+    {
+        switch (RemoveCorrupt(localPath))
+        {
+            case CorruptRemoval.Removed:
+                return;
+            case CorruptRemoval.KeptLocalData:
+                throw new IOException($"Windows can no longer read '{localPath}', and its data is on this PC, so it was left as it is.");
+            case CorruptRemoval.NotRemoved:
+                throw new IOException($"Windows can no longer read '{localPath}', and it could not be removed.");
+        }
+
+        if (File.Exists(localPath))
+        {
+            File.Delete(localPath);
+            return;
+        }
+
+        if (!Directory.Exists(localPath))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.Delete(localPath, recursive: true);
+        }
+        catch (IOException) when (Directory.Exists(localPath))
+        {
+            // Something in it Windows can no longer read, or that is in use:
+            // one by one, so the first is removed and the second throws again.
+            foreach (var entry in Directory.EnumerateFileSystemEntries(localPath).ToList())
+            {
+                Delete(entry);
+            }
+
+            Directory.Delete(localPath);
         }
     }
 
@@ -590,7 +727,10 @@ public sealed class CloudPlaceholderService
     /// open of it fails, so it can be neither read, listed, renamed nor
     /// deleted the usual way, by anyone. Windows writes items so when it is
     /// given several in one call (see <see cref="CreatePlaceholders"/>), and
-    /// has nothing to repair them with. One attribute lookup, no handle kept.
+    /// has nothing to repair them with. Such an item counts as not there: a
+    /// new one takes its place (see <see cref="ReplaceUnreadable"/>), and a
+    /// delete removes it (see <see cref="Delete"/>). One attribute lookup, no
+    /// handle kept.
     /// </summary>
     public static bool IsCorrupt(string localPath)
     {
@@ -601,8 +741,8 @@ public sealed class CloudPlaceholderService
 
     /// <summary>
     /// Removes an item Windows can no longer read (<see cref="IsCorrupt"/>),
-    /// without admin rights. Its server copy is untouched: the folder's next
-    /// listing hands it out again.
+    /// without admin rights, where it is to be replaced or deleted (see
+    /// <see cref="ReplaceUnreadable"/> and <see cref="Delete"/>).
     /// <para>
     /// It is opened for delete with delete-on-close. Windows still refuses
     /// the open as corrupt, but only once the file system has opened it, and
@@ -629,8 +769,7 @@ public sealed class CloudPlaceholderService
             return CorruptRemoval.NotCorrupt;
         }
 
-        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-            (attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) == 0)
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && HoldsData(attributes))
         {
             return CorruptRemoval.KeptLocalData;
         }
@@ -653,6 +792,14 @@ public sealed class CloudPlaceholderService
 
         return ListedAttributes(localPath) is null ? CorruptRemoval.Removed : CorruptRemoval.NotRemoved;
     }
+
+    /// <summary>
+    /// A file's data, or some of it, is on this PC, by the attributes its
+    /// folder's listing has: an online-only one has RECALL_ON_DATA_ACCESS or
+    /// OFFLINE.
+    /// </summary>
+    private static bool HoldsData(uint attributes) =>
+        (attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) == 0;
 
     /// <summary>
     /// The item's attributes as its folder's listing has them, which does not

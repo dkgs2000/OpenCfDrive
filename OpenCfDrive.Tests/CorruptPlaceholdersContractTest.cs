@@ -17,7 +17,9 @@ namespace OpenCfDrive.Tests;
 /// neither opened, listed, renamed nor deleted the usual way, and unregistering
 /// cannot remove it. What is pinned: items are made one per call, which never
 /// breaks one; an unreadable item is told apart and removed without admin
-/// rights; unregistering removes them and finishes.
+/// rights; it counts as not there, so one made with its name, by a listing
+/// for Windows too, takes its place, and a delete goes through it;
+/// unregistering removes them and finishes.
 /// </summary>
 public class CorruptPlaceholdersContractTest(ITestOutputHelper output)
 {
@@ -121,6 +123,87 @@ public class CorruptPlaceholdersContractTest(ITestOutputHelper output)
             [new RcloneItemMetadata(isDirectory ? "broken/" : "broken", "broken", isDirectory ? 0 : 5, DateTimeOffset.UtcNow, isDirectory)]);
         Assert.Equal(1, made.Created);
         Assert.True(new CloudPlaceholderService().QueryState(path).IsPlaceholder);
+    }
+
+    /// <summary>
+    /// An unreadable item counts as not there: one made with its name takes
+    /// its place. A file in one call; a folder once it is removed.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUnreadableItem_IsReplaced_ByOneMadeWithItsName(bool isDirectory)
+    {
+        using var root = TestRoot.Start(output);
+        var path = Path.Combine(root.Path, "broken");
+        Skip.IfNot(CorruptPlaceholders.Make(root.Path, "broken", isDirectory), CorruptPlaceholders.NotOnThisWindows);
+        Assert.False(CloudPlaceholderService.IsThere(path, isDirectory));
+
+        var made = new CloudPlaceholderService().CreatePlaceholders(
+            root.Path,
+            [new RcloneItemMetadata(isDirectory ? "broken/" : "broken", "broken", isDirectory ? 0 : 5, DateTimeOffset.UtcNow, isDirectory)]);
+
+        Assert.Equal((1, 1, 0), (made.Created, made.Replaced, made.Failed));
+        var state = new CloudPlaceholderService().QueryState(path);
+        Assert.True(state.IsPlaceholder && state.InSync && !state.Corrupt, $"{state}");
+        Assert.True(CloudPlaceholderService.IsThere(path, isDirectory));
+    }
+
+    /// <summary>
+    /// A folder's listing for Windows (FETCH_PLACEHOLDERS) over items of the
+    /// same names that Windows can no longer read: the listed ones take their
+    /// place, by the time the program that asked has its answer. The last
+    /// entry, whose call gives that answer, is one of them.
+    /// </summary>
+    [SkippableFact]
+    public void AListingForWindows_ReplacesUnreadableItems()
+    {
+        var now = DateTimeOffset.UtcNow;
+        IReadOnlyList<PlaceholderEntry> listing =
+        [
+            new("broken.txt", false, 5, now, "listed/broken.txt"),
+            new("new.txt", false, 5, now, "listed/new.txt"),
+            new("broken-folder", true, 0, now, "listed/broken-folder/"),
+        ];
+        using var root = TestRoot.Start(output, directory => directory switch
+        {
+            "" => [new PlaceholderEntry("listed", true, 0, now, "listed/")],
+            "listed" => listing,
+            _ => [],
+        });
+        TestRoot.ListFromAnotherProgram(root.Path);
+        var listed = Path.Combine(root.Path, "listed");
+        Skip.IfNot(CorruptPlaceholders.Make(listed, "broken.txt", isDirectory: false, opener: "o1"), CorruptPlaceholders.NotOnThisWindows);
+        Assert.True(CorruptPlaceholders.Make(listed, "broken-folder", isDirectory: true, opener: "o2"));
+
+        var names = TestRoot.ListFromAnotherProgram(listed);
+
+        Assert.Equal(new[] { "broken-folder", "broken.txt", "new.txt", "o1", "o2" }, names.Order());
+        Assert.All(listing, item =>
+        {
+            var state = new CloudPlaceholderService().QueryState(Path.Combine(listed, item.RelativeName));
+            Assert.True(state.IsPlaceholder && !state.Corrupt, $"{item.RelativeName}: {state}");
+        });
+    }
+
+    /// <summary>A delete goes through the unreadable items in a folder, and removes one on its own.</summary>
+    [SkippableFact]
+    public void Delete_RemovesUnreadableItems_AndWhatIsAroundThem()
+    {
+        using var root = TestRoot.Start(output);
+        var tree = Path.Combine(root.Path, "tree");
+        var sub = Path.Combine(tree, "sub");
+        Directory.CreateDirectory(sub);
+        File.WriteAllText(Path.Combine(tree, "plain.txt"), "plain");
+        Skip.IfNot(CorruptPlaceholders.Make(tree, "broken-folder", isDirectory: true), CorruptPlaceholders.NotOnThisWindows);
+        Assert.True(CorruptPlaceholders.Make(sub, "broken.txt", isDirectory: false));
+        Assert.True(CorruptPlaceholders.Make(root.Path, "alone.txt", isDirectory: false));
+
+        CloudPlaceholderService.Delete(tree);
+        CloudPlaceholderService.Delete(Path.Combine(root.Path, "alone.txt"));
+
+        Assert.False(Directory.Exists(tree));
+        Assert.DoesNotContain("alone.txt", Directory.GetFileSystemEntries(root.Path).Select(Path.GetFileName));
     }
 
     [SkippableFact]
