@@ -417,6 +417,26 @@ public sealed class SyncRootRegistrar
     private static bool IsWithoutLocalData(FileSystemInfo file) =>
         (file.Attributes & (RecallOnDataAccessAttribute | System.IO.FileAttributes.Offline)) != 0;
 
+    /// <summary>
+    /// Removes an item Windows can no longer read, where the walk failed on it
+    /// (see CloudPlaceholderService.RemoveCorrupt), and counts it.
+    /// </summary>
+    private static void RemoveUnreadable(string path, Cleanup cleanup)
+    {
+        switch (CloudPlaceholderService.RemoveCorrupt(path))
+        {
+            case CorruptRemoval.Removed:
+                cleanup.Unreadable++;
+                break;
+            case CorruptRemoval.KeptLocalData:
+                cleanup.Left.Add($"{path} (unreadable, holds data)");
+                break;
+            case CorruptRemoval.NotRemoved:
+                cleanup.Left.Add($"{path} (unreadable)");
+                break;
+        }
+    }
+
     /// <summary>What unregistering removed from the folder, and what it could not.</summary>
     private sealed class Cleanup
     {
@@ -463,10 +483,10 @@ public sealed class SyncRootRegistrar
     /// With a throwaway provider connected, deletes the files that have no
     /// local data. The provider acknowledges the deletes, and answers every
     /// folder listing with nothing new, so folders that were never fully
-    /// listed can be walked too. Walked folder by folder: an item Windows can
-    /// no longer read is removed (see CloudPlaceholderService.RemoveCorrupt)
-    /// instead of stopping the walk, and a folder that cannot be listed is
-    /// passed over.
+    /// listed can be walked too. Walked folder by folder: where a listing or a
+    /// delete fails on an item Windows can no longer read, it is removed (see
+    /// CloudPlaceholderService.RemoveCorrupt) instead of stopping the walk; a
+    /// folder that cannot be listed otherwise is passed over.
     /// </summary>
     private static void DeletePlaceholdersWithoutLocalData(string syncRootPath, Cleanup cleanup)
     {
@@ -550,25 +570,20 @@ public sealed class SyncRootRegistrar
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    cleanup.Left.Add($"{folder} ({ex.Message.Trim()})");
+                    if (folder != syncRootPath && CloudPlaceholderService.IsCorrupt(folder))
+                    {
+                        RemoveUnreadable(folder, cleanup);
+                    }
+                    else
+                    {
+                        cleanup.Left.Add($"{folder} ({ex.Message.Trim()})");
+                    }
+
                     continue;
                 }
 
                 foreach (var entry in entries)
                 {
-                    switch (CloudPlaceholderService.RemoveCorrupt(entry.FullName))
-                    {
-                        case CorruptRemoval.Removed:
-                            cleanup.Unreadable++;
-                            continue;
-                        case CorruptRemoval.KeptLocalData:
-                            cleanup.Left.Add($"{entry.FullName} (unreadable, holds data)");
-                            continue;
-                        case CorruptRemoval.NotRemoved:
-                            cleanup.Left.Add($"{entry.FullName} (unreadable)");
-                            continue;
-                    }
-
                     if (entry is DirectoryInfo)
                     {
                         folders.Push(entry.FullName);
@@ -582,6 +597,10 @@ public sealed class SyncRootRegistrar
                             File.Delete(entry.FullName);
                             cleanup.OnlineOnly++;
                         }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && CloudPlaceholderService.IsCorrupt(entry.FullName))
+                    {
+                        RemoveUnreadable(entry.FullName, cleanup);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {

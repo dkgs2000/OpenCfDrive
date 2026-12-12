@@ -658,27 +658,25 @@ public sealed class CloudPlaceholderService
 
     /// <summary>
     /// Deletes a file, or a folder with all in it, as File.Delete and
-    /// Directory.Delete do. An item Windows can no longer read (see
-    /// <see cref="IsCorrupt"/>), there or in it, is removed the one way it can
-    /// be (see <see cref="RemoveCorrupt"/>). Throws as they do, and an
-    /// IOException for an unreadable file whose data is on this PC, which is
-    /// left as it is.
+    /// Directory.Delete do. Only when that fails is an item Windows can no
+    /// longer read (see <see cref="IsCorrupt"/>) looked for, there or in it,
+    /// and removed the one way it can be (see <see cref="RemoveCorrupt"/>).
+    /// Throws as they do, and an IOException for an unreadable file whose
+    /// data is on this PC, which is left as it is.
     /// </summary>
     public static void Delete(string localPath)
     {
-        switch (RemoveCorrupt(localPath))
-        {
-            case CorruptRemoval.Removed:
-                return;
-            case CorruptRemoval.KeptLocalData:
-                throw new IOException($"Windows can no longer read '{localPath}', and its data is on this PC, so it was left as it is.");
-            case CorruptRemoval.NotRemoved:
-                throw new IOException($"Windows can no longer read '{localPath}', and it could not be removed.");
-        }
-
         if (File.Exists(localPath))
         {
-            File.Delete(localPath);
+            try
+            {
+                File.Delete(localPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && IsCorrupt(localPath))
+            {
+                RemoveUnreadable(localPath);
+            }
+
             return;
         }
 
@@ -691,6 +689,10 @@ public sealed class CloudPlaceholderService
         {
             Directory.Delete(localPath, recursive: true);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && IsCorrupt(localPath))
+        {
+            RemoveUnreadable(localPath);
+        }
         catch (IOException) when (Directory.Exists(localPath))
         {
             // Something in it Windows can no longer read, or that is in use:
@@ -701,6 +703,21 @@ public sealed class CloudPlaceholderService
             }
 
             Directory.Delete(localPath);
+        }
+    }
+
+    /// <summary>
+    /// Removes an item Windows can no longer read (see <see cref="RemoveCorrupt"/>),
+    /// where the usual delete failed on it; throws when it is still there.
+    /// </summary>
+    private static void RemoveUnreadable(string localPath)
+    {
+        switch (RemoveCorrupt(localPath))
+        {
+            case CorruptRemoval.KeptLocalData:
+                throw new IOException($"Windows can no longer read '{localPath}', and its data is on this PC, so it was left as it is.");
+            case CorruptRemoval.NotRemoved:
+                throw new IOException($"Windows can no longer read '{localPath}', and it could not be removed.");
         }
     }
 

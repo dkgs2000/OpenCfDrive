@@ -2117,8 +2117,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         foreach (var (directory, _) in tree.Where(entry => entry.IsFolder).OrderByDescending(entry => entry.Path.Length))
         {
-            // One Windows can no longer read has nothing in it.
-            if (CloudPlaceholderService.IsCorrupt(directory) || !Directory.EnumerateFileSystemEntries(directory).Any())
+            if (HoldsNothing(directory))
             {
                 var remotePath = RelativeOf(directory) + "/";
                 _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
@@ -3537,6 +3536,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                 yield return entry;
             }
+        }
+    }
+
+    /// <summary>
+    /// Whether a local folder is empty. One Windows can no longer read, which
+    /// cannot be listed, is: Windows can put nothing in such a folder.
+    /// </summary>
+    private static bool HoldsNothing(string folder)
+    {
+        try
+        {
+            return !Directory.EnumerateFileSystemEntries(folder).Any();
+        }
+        catch (IOException) when (CloudPlaceholderService.IsCorrupt(folder))
+        {
+            return true;
         }
     }
 

@@ -409,7 +409,10 @@ The invariants below spell out how.
 - **Unreadable items count as not there.** Versions before one per call left
   some on users' drives, and nothing says no other cause can make one. Nobody
   can read such an item, so it holds nothing to keep, and one rule covers it
-  everywhere:
+  everywhere. The usual way runs first, as if there were none; only where
+  Windows fails on an item is it looked at (one attribute lookup: error 363
+  means unreadable, `CloudPlaceholderService.IsCorrupt`). The one place that
+  looks first is the last entry of a listing for Windows (below).
   - Whatever asks whether an item is here (`CloudPlaceholderService.IsThere`,
     the folder listings, the start's look for changes) takes an unreadable one
     for missing. A folder listing hands the server's item out again, and the
@@ -432,8 +435,9 @@ The invariants below spell out how.
       through a replacement; so the last entry's place is looked at before
       its call.
   - The server's delete of a file or a folder (`CloudPlaceholderService.Delete`),
-    and unregistering, remove the unreadable items in their way the same way.
-    Walks of local folders give an unreadable folder but do not go into it.
+    and unregistering, delete the usual way; where that fails on an
+    unreadable item, it is removed the same way. Walks of local folders give
+    an unreadable folder, whose listing fails, but do not go into it.
   - A file whose data is on this PC, as its folder's listing says, is left as
     it is, and said to be one that could not be shown. Every one seen so far
     was online-only.
