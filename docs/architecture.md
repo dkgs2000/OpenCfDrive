@@ -402,6 +402,14 @@ The invariants below spell out how.
   10,000 items, a folder listing for Windows took about 1.5 s (Windows waits
   60 s), and `CfCreatePlaceholders` took 9.6 s one per call against 5.5 s in
   slices of 64.
+  - Temporary: the items earlier versions left unreadable are removed at
+    each start (`UnreadableItemsCleanup`), before the file watcher starts.
+    It looks up each database row's path, so nothing is listed. An
+    unreadable item can be neither opened, renamed nor deleted the usual
+    way; opened for delete with delete-on-close, it goes (undocumented, so
+    best effort: what is left is a problem). One whose data is on this PC
+    is left. The folder's next listing makes it again, readable. Remove it
+    once users have moved past those versions.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also

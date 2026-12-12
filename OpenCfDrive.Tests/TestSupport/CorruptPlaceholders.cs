@@ -97,26 +97,38 @@ internal static class CorruptPlaceholders
 
         foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
         {
-            if (IsUnreadable(entry))
-            {
-                var handle = CreateFileW(
-                    entry,
-                    DELETE | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                    IntPtr.Zero);
-                if (handle != INVALID_HANDLE_VALUE)
-                {
-                    CloseHandle(handle);
-                }
-            }
-            else if (Directory.Exists(entry))
+            if (!Remove(entry) && Directory.Exists(entry))
             {
                 RemoveAll(entry);
             }
         }
+    }
+
+    /// <summary>
+    /// Removes the item at <paramref name="path"/> if it is unreadable (see
+    /// <see cref="RemoveAll"/>); false if it is not.
+    /// </summary>
+    public static bool Remove(string path)
+    {
+        if (!IsUnreadable(path))
+        {
+            return false;
+        }
+
+        var handle = CreateFileW(
+            path,
+            DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(handle);
+        }
+
+        return true;
     }
 
     private const uint DELETE = 0x00010000;
