@@ -661,7 +661,7 @@ public sealed class SyncRootConnection : IDisposable
             // is local and stays unlisted, so opening it once the server
             // answers lists it.
             var populated = listed || fromDisk || IsListedRecently(directory);
-            TransferPlaceholders(info, entries, StatusSuccess, populated);
+            TransferPlaceholders(info, entries, StatusSuccess, populated, localDirectory);
             // Only a slow one: Windows asks again at once for a folder left
             // unlisted, so quick ones come by the hundred.
             if (notListed is not null && clock.Elapsed >= SlowAnswer)
@@ -904,6 +904,7 @@ public sealed class SyncRootConnection : IDisposable
             _log?.Invoke(
                 $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows stopped waiting for it -> " +
                 $"{listing.Entries.Count} new, handed out as placeholders" +
+                (created.Replaced > 0 ? $" ({created.Replaced} in place of an item Windows could no longer read)" : "") +
                 (created.Failed > 0 ? $" ({created.Failed} could not be: {string.Join("; ", created.Errors)})" : "") +
                 (populated ? "." : "; the folder could not be marked fully populated."));
             DirectoryListed?.Invoke(directory);
@@ -1126,7 +1127,15 @@ public sealed class SyncRootConnection : IDisposable
     }
 
     /// <param name="populated">Marks the directory fully populated (see OnFetchPlaceholders).</param>
-    private void TransferPlaceholders(CF_CALLBACK_INFO info, IReadOnlyList<PlaceholderEntry> entries, int status, bool populated)
+    /// <param name="localDirectory">
+    /// Where the entries go. The transfer leaves an item of the same name
+    /// there that Windows can no longer read, and only reports the entry
+    /// failed; the entry takes its place (see
+    /// <see cref="CloudPlaceholderService.ReplaceUnreadable"/>) before the
+    /// last call, which answers the program that asked.
+    /// </param>
+    private void TransferPlaceholders(
+        CF_CALLBACK_INFO info, IReadOnlyList<PlaceholderEntry> entries, int status, bool populated, string? localDirectory = null)
     {
         const int HRESULT_ALREADY_EXISTS = unchecked((int)0x800700B7);
 
@@ -1158,42 +1167,60 @@ public sealed class SyncRootConnection : IDisposable
                 CorrelationVector = IntPtr.Zero,
             };
 
-            var opParams = new CF_OPERATION_PARAMETERS_PLACEHOLDERS
+            // One entry per call, as CloudPlaceholderService.CreatePlaceholders
+            // creates them: several in one call can leave some unreadable.
+            // The last call marks the directory: a listed directory is marked
+            // fully populated for good (see OnFetchPlaceholders). An answer
+            // with nothing is one call with no entry.
+            //
+            // The last call answers the program that asked, which goes on at
+            // once: an item Windows can no longer read in that entry's way is
+            // replaced before it, so the program never finds the place empty.
+            // The other entries' are replaced once their own call reports them
+            // failed, so nothing is looked up while none fails.
+            var calls = Math.Max(1, entries.Count);
+            for (var call = 0; call < calls; call++)
             {
-                // Same framing rule as TRANSFER_DATA: offsetof(member) + sizeof(member).
-                ParamSize = 8 + (uint)Marshal.SizeOf<CF_OPERATION_TRANSFER_PLACEHOLDERS>(),
-                TransferPlaceholders = new CF_OPERATION_TRANSFER_PLACEHOLDERS
+                var last = call == calls - 1;
+                var entry = entries.Count == 0 ? null : entries[call];
+                var replaced = last && entry is not null && ReplaceIfUnreadable(entry, localDirectory);
+                var opParams = new CF_OPERATION_PARAMETERS_PLACEHOLDERS
                 {
-                    // A listed directory is marked fully populated for good
-                    // (see OnFetchPlaceholders).
-                    Flags = populated && status == StatusSuccess
-                        ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
-                        : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
-                    CompletionStatus = status,
-                    PlaceholderTotalCount = entries.Count,
-                    PlaceholderArray = array,
-                    PlaceholderCount = (uint)entries.Count,
-                },
-            };
+                    // Same framing rule as TRANSFER_DATA: offsetof(member) + sizeof(member).
+                    ParamSize = 8 + (uint)Marshal.SizeOf<CF_OPERATION_TRANSFER_PLACEHOLDERS>(),
+                    TransferPlaceholders = new CF_OPERATION_TRANSFER_PLACEHOLDERS
+                    {
+                        Flags = last && populated && status == StatusSuccess
+                            ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+                            : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
+                        CompletionStatus = status,
+                        PlaceholderTotalCount = entries.Count,
+                        PlaceholderArray = entries.Count == 0 ? IntPtr.Zero : array + (call * stride),
+                        PlaceholderCount = entries.Count == 0 ? 0u : 1u,
+                    },
+                };
 
-            var hr = CfApi.CfExecute(ref opInfo, ref opParams);
+                var hr = CfApi.CfExecute(ref opInfo, ref opParams);
 
-            // As with CfCreatePlaceholders, ERROR_ALREADY_EXISTS only means
-            // some entry was already on disk; the rest were still created.
-            if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
-            {
-                throw new InvalidOperationException(
-                    $"CfExecute(TRANSFER_PLACEHOLDERS) failed with {HResult.Describe(hr)} " +
-                    $"({opParams.TransferPlaceholders.EntriesProcessed}/{entries.Count} processed).");
-            }
-
-            for (var i = 0; i < marshalled; i++)
-            {
-                var result = Marshal.PtrToStructure<CF_PLACEHOLDER_CREATE_INFO>(array + (i * stride)).Result;
-                if (!CfApi.Succeeded(result) && result != HRESULT_ALREADY_EXISTS)
+                // As with CfCreatePlaceholders, ERROR_ALREADY_EXISTS only
+                // means the entry was already on disk.
+                if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
                 {
-                    _log?.Invoke($"  placeholder error: {entries[i].RelativeName}: {HResult.Describe(result)}");
-                    _problem?.Invoke($"'{entries[i].RelativeName}' on the server could not be shown in the drive: {HResult.Describe(result)}");
+                    throw new InvalidOperationException(
+                        $"CfExecute(TRANSFER_PLACEHOLDERS) failed with {HResult.Describe(hr)} " +
+                        $"(entry {call + 1} of {entries.Count}).");
+                }
+
+                if (entry is null || replaced)
+                {
+                    continue;
+                }
+
+                var result = Marshal.PtrToStructure<CF_PLACEHOLDER_CREATE_INFO>(array + (call * stride)).Result;
+                if (!CfApi.Succeeded(result) && !ReplaceIfUnreadable(entry, localDirectory) && result != HRESULT_ALREADY_EXISTS)
+                {
+                    _log?.Invoke($"  placeholder error: {entry.RelativeName}: {HResult.Describe(result)}");
+                    _problem?.Invoke($"'{entry.RelativeName}' on the server could not be shown in the drive: {HResult.Describe(result)}");
                 }
             }
         }
@@ -1214,6 +1241,34 @@ public sealed class SyncRootConnection : IDisposable
                 Marshal.FreeHGlobal(ptr);
             }
         }
+    }
+
+    /// <summary>
+    /// Puts the entry in place of an item of its name in
+    /// <paramref name="localDirectory"/> that Windows can no longer read (see
+    /// <see cref="CloudPlaceholderService.ReplaceUnreadable"/>), and says so;
+    /// one that cannot be replaced is a problem. False when no such item is
+    /// there.
+    /// </summary>
+    private bool ReplaceIfUnreadable(PlaceholderEntry entry, string? localDirectory)
+    {
+        if (localDirectory is null || !CloudPlaceholderService.IsCorrupt(Path.Combine(localDirectory, entry.RelativeName)))
+        {
+            return false;
+        }
+
+        var why = CloudPlaceholderService.ReplaceUnreadable(localDirectory, entry);
+        if (why is null)
+        {
+            _log?.Invoke($"  '{entry.RelativeName}' took the place of an item Windows could no longer read.");
+        }
+        else
+        {
+            _log?.Invoke($"  placeholder error: {why}");
+            _problem?.Invoke($"'{entry.RelativeName}' on the server could not be shown in the drive: {why}");
+        }
+
+        return true;
     }
 
     /// <summary>

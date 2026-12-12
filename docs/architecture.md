@@ -180,7 +180,13 @@ The invariants below spell out how.
   uploaded, new folders created. Deletes are not taken from it: unregistering
   the drive removes every online-only file, and that must never delete them on
   the server. What is missing comes back from the server instead; the deletes
-  made before the service stopped are in the journal.
+  made before the service stopped are in the journal. It goes folder by
+  folder: one that cannot be listed (no access) is a problem the app shows,
+  and is left out with all in it, while the rest is still looked at, as
+  Nextcloud does with a folder it cannot open. An item Windows can no longer
+  read counts as not there (see "Unreadable items count as not there"): no
+  change made here, no new folder or file to upload, and no problem; a folder
+  of them is not gone into.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
@@ -390,6 +396,53 @@ The invariants below spell out how.
 - **One directory per answer.** `RelativeFileName` is a single name: the API
   rejects names containing path separators, so each `TRANSFER_PLACEHOLDERS`
   answer holds the entries of the one directory that was opened.
+- **One placeholder per call.** `CfCreatePlaceholders` and each
+  `TRANSFER_PLACEHOLDERS` call get one entry, the last call of an answer
+  carrying its flags. Given several, Windows reports every one created, yet
+  writes some unreadable ("The cloud file metadata is corrupt and unreadable",
+  363): once one has a long identity (133 bytes or more for a file, 148 for a
+  folder; the identity is the remote path), every later one with a shorter
+  identity. Seen on Windows 11 26300, and reported on Windows 10 19044
+  ([Microsoft Q&A](https://learn.microsoft.com/en-us/answers/questions/6057324/cfapi-cfcreateplaceholders-returns-s-ok-but-create)).
+  Such an item can be neither opened, listed, renamed nor deleted the usual
+  way. A folder listing for Windows of 10,000 items takes about 1.5 s this way.
+- **Unreadable items count as not there.** Versions before one per call left
+  some on users' drives, and nothing says no other cause can make one. Nobody
+  can read such an item, so it holds nothing to keep, and one rule covers it
+  everywhere. The usual way runs first, as if there were none; only where
+  Windows fails on an item is it looked at (one attribute lookup: error 363
+  means unreadable, `CloudPlaceholderService.IsCorrupt`). The one place that
+  looks first is the last entry of a listing for Windows (below).
+  - Whatever asks whether an item is here (`CloudPlaceholderService.IsThere`,
+    the folder listings, the start's look for changes) takes an unreadable one
+    for missing. A folder listing hands the server's item out again, and the
+    start sends nothing of it.
+  - Making an item (`CfCreatePlaceholders`, or a listing for Windows) where an
+    unreadable one has its name puts the new one in its place
+    (`CloudPlaceholderService.ReplaceUnreadable`).
+    - A file is replaced in one call with
+      `CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE`. Windows refuses that for a folder
+      (it answers that it exists), and renames and deletes of either.
+    - So a folder is removed first: opening it for delete with delete-on-close
+      removes it without admin rights. Windows refuses the open as corrupt,
+      but only after the file system opened it, and closing that open deletes
+      it. Not documented, so it is best effort
+      (`CloudPlaceholderService.RemoveCorrupt`). Windows can put nothing in
+      such a folder, so nothing goes with it.
+    - A listing for Windows learns of one when its entry's transfer fails, and
+      replaces it before the last call. That call answers the program that
+      asked, which goes on at once and would find the place empty halfway
+      through a replacement; so the last entry's place is looked at before
+      its call.
+  - The server's delete of a file or a folder (`CloudPlaceholderService.Delete`),
+    and unregistering, delete the usual way; where that fails on an
+    unreadable item, it is removed the same way. Walks of local folders give
+    an unreadable folder, whose listing fails, but do not go into it.
+  - A file whose data is on this PC, as its folder's listing says, is left as
+    it is, and said to be one that could not be shown. Every one seen so far
+    was online-only.
+  - Nothing of it reaches the server: the listing wrote the item's row before
+    it is replaced, so the watcher takes the replacement for the drive's own.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also
@@ -420,6 +473,10 @@ The invariants below spell out how.
     re-registers the folder for a moment, connects a throwaway provider that
     only acknowledges deletes (not the sync engine, so nothing reaches a
     server), deletes those online-only placeholders, and unregisters again.
+    It walks the folder one folder at a time and removes unreadable items on
+    the way (see "Unreadable items count as not there"), and unregisters again
+    whatever happens: before, one such folder stopped the walk and left the
+    folder registered with the driver.
     Running `--unregister` on a folder left behind by an earlier version cleans
     it the same way.
   - Never unregister to "reset" policies: unregistering permanently deletes

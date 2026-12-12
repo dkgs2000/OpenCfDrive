@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.IO.Enumeration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Models;
@@ -928,10 +929,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 continue;
             }
 
+            // An item Windows can no longer read counts as not there, here as
+            // everywhere: it is handed out, and the server's takes its place
+            // (see CloudPlaceholderService.ReplaceUnreadable).
+            //
             // A server folder that is on disk as a plain folder (unregistering
             // leaves them so) would never be asked for its contents. Made a
             // placeholder again, it is listed when it is opened.
-            if (item.IsDirectory && Directory.Exists(localPath) && !_placeholders.QueryState(localPath).IsPlaceholder)
+            var folderState = item.IsDirectory && Directory.Exists(localPath) ? _placeholders.QueryState(localPath) : null;
+            if (folderState is { IsPlaceholder: false, Corrupt: false })
             {
                 var converted = _placeholders.ConvertToPlaceholder(
                     localPath,
@@ -959,8 +965,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // A file made here and not uploaded yet, where the server got one
             // of its own: never taken for the server's. Its upload finds the
             // server's and keeps both.
-            var onDisk = !isKnown && !item.IsDirectory && File.Exists(localPath);
-            if (onDisk && !_placeholders.QueryState(localPath).IsPlaceholder)
+            var fileState = !isKnown && !item.IsDirectory && File.Exists(localPath) ? _placeholders.QueryState(localPath) : null;
+            var onDisk = fileState is { Corrupt: false };
+            if (fileState is { IsPlaceholder: false, Corrupt: false })
             {
                 _changes.Changed(localPath);
                 _itemStates.WaitingToUpload(localPath);
@@ -969,8 +976,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             if (isKnown)
             {
-                var present = item.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath);
-                if (present)
+                if (CloudPlaceholderService.IsThere(localPath, item.IsDirectory))
                 {
                     if (!item.IsDirectory && !record!.IsDirectory)
                     {
@@ -988,7 +994,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     continue;
                 }
 
-                // Known, but its placeholder is gone: handed out again below.
+                // Known, but its placeholder is gone, or Windows can no longer
+                // read it: handed out again below.
             }
 
             var size = item.IsDirectory ? 0 : item.Size;
@@ -1878,6 +1885,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var result = _placeholders.CreatePlaceholders(_syncRootPath, items);
             _log?.Invoke(
                 $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
+                (result.Replaced > 0 ? $" ({result.Replaced} in place of an item Windows could no longer read)" : "") +
                 (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
 
             // A window open on the folder would not show them: Explorer is
@@ -1985,7 +1993,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (File.Exists(record.LocalPath))
             {
-                File.Delete(record.LocalPath);
+                CloudPlaceholderService.Delete(record.LocalPath);
             }
 
             _store.DeleteByRemotePath(record.RemotePath);
@@ -2036,9 +2044,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var edited = new List<string>();
         if (Directory.Exists(record.LocalPath))
         {
-            // Only enumerations by other processes are forwarded to the
-            // provider, so this sees exactly what is on disk.
-            foreach (var file in Directory.EnumerateFiles(record.LocalPath, "*", SearchOption.AllDirectories))
+            foreach (var file in LocalFilesUnder(record.LocalPath))
             {
                 if (IsOwnChangeInFlight(file, RelativeOf(file), listedAt))
                 {
@@ -2064,7 +2070,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (Directory.Exists(record.LocalPath))
             {
-                Directory.Delete(record.LocalPath, recursive: true);
+                CloudPlaceholderService.Delete(record.LocalPath);
             }
 
             _store.DeleteTree(prefix);
@@ -2087,7 +2093,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void KeepEditedInDeletedFolder(FileRecord record, string prefix, IReadOnlyList<string> edited)
     {
         var keep = new HashSet<string>(edited, StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(record.LocalPath, "*", SearchOption.AllDirectories).ToList())
+        var tree = LocalTree(record.LocalPath).ToList();
+        foreach (var (file, _) in tree.Where(entry => !entry.IsFolder))
         {
             if (keep.Contains(file))
             {
@@ -2098,7 +2105,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
             try
             {
-                File.Delete(file);
+                CloudPlaceholderService.Delete(file);
                 _store.DeleteByRemotePath(remotePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2108,17 +2115,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        foreach (var directory in Directory.EnumerateDirectories(record.LocalPath, "*", SearchOption.AllDirectories)
-                     .OrderByDescending(path => path.Length)
-                     .ToList())
+        foreach (var (directory, _) in tree.Where(entry => entry.IsFolder).OrderByDescending(entry => entry.Path.Length))
         {
-            if (!Directory.EnumerateFileSystemEntries(directory).Any())
+            if (HoldsNothing(directory))
             {
                 var remotePath = RelativeOf(directory) + "/";
                 _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
                 try
                 {
-                    Directory.Delete(directory);
+                    CloudPlaceholderService.Delete(directory);
                     _store.DeleteByRemotePath(remotePath);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2550,6 +2555,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// True when the local file holds something the server does not have: a
     /// placeholder edited since it was last in sync, or a plain local file
     /// (mock mode: a file that differs from when it last matched the server).
+    /// Never one Windows can no longer read: it counts as not there, and
+    /// there is nothing in it anyone can read to send (see
+    /// <see cref="CloudPlaceholderService.IsCorrupt"/>).
     /// </summary>
     private bool HasUnsyncedLocalChanges(string localPath)
     {
@@ -2565,9 +2573,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                      synced == (info.Length, info.LastWriteTimeUtc));
         }
 
-        var state = _placeholders.QueryState(localPath);
-        return !state.IsPlaceholder || !state.InSync || !MatchesLastSync(localPath, _store.GetByLocalPath(localPath));
+        return HasUnsyncedLocalChanges(localPath, _placeholders.QueryState(localPath));
     }
+
+    /// <summary>The same, from the placeholder state already read.</summary>
+    private bool HasUnsyncedLocalChanges(string localPath, PlaceholderState state) =>
+        !state.Corrupt &&
+        (!state.IsPlaceholder || !state.InSync || !MatchesLastSync(localPath, _store.GetByLocalPath(localPath)));
 
     /// <summary>
     /// Whether a file still has the size and write time it had when it was
@@ -2836,7 +2848,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             try
             {
                 var files = (attributes & FileAttributes.Directory) != 0
-                    ? Directory.EnumerateFiles(localPath, "*", SearchOption.AllDirectories)
+                    ? LocalFilesUnder(localPath)
                     : [localPath];
 
                 foreach (var file in files)
@@ -3416,39 +3428,136 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// every online-only file, and that must never delete them on the server.
     /// What is missing comes back from the server instead; the deletes made
     /// before the service stopped are in the journal.
+    /// It goes folder by folder, as Nextcloud's local discovery does: a folder
+    /// that cannot be listed (no access) is told to the user as a problem and
+    /// left out with all in it; the rest is still looked at.
+    /// An item Windows can no longer read counts as not there: no change made
+    /// here, and nothing to look into (Windows can put nothing in such a
+    /// folder). The server's takes its place when its folder is next listed
+    /// (see <see cref="CloudPlaceholderService.ReplaceUnreadable"/>).
     /// </summary>
     private void DiscoverLocalChanges()
     {
         int files = 0, folders = 0;
-        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-        foreach (var folder in Directory.EnumerateDirectories(_syncRootPath, "*", options))
-        {
-            if (_store.GetByRemotePath(RelativeOf(folder) + "/") is null && !_placeholders.QueryState(folder).IsPlaceholder)
-            {
-                _changes.Changed(folder);
-                _itemStates.WaitingToUpload(folder);
-                folders++;
-            }
-        }
 
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        // Parents first, in the order one recursive listing goes.
+        var pending = new Queue<string>([_syncRootPath]);
+        while (pending.TryDequeue(out var folder))
         {
-            if (!IsStateFile(file) && HasUnsyncedLocalChanges(file))
+            List<(string Path, bool IsFolder)> entries;
+            try
             {
-                _changes.Changed(file);
-                _itemStates.WaitingToUpload(file);
-                files++;
+                entries = ListLocalFolder(folder).ToList();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (folder == _syncRootPath || !CloudPlaceholderService.IsCorrupt(folder))
+                {
+                    var which = folder == _syncRootPath ? "the drive" : $"'{RelativeOf(folder)}'";
+                    ReportProblem($"Looking for changes made while OpenCfDrive was not running skipped {which} and all in it: {ex.Message}");
+                }
+
+                continue;
+            }
+
+            foreach (var (path, isFolder) in entries)
+            {
+                if (isFolder)
+                {
+                    pending.Enqueue(path);
+                    if (_store.GetByRemotePath(RelativeOf(path) + "/") is null &&
+                        _placeholders.QueryState(path) is { IsPlaceholder: false, Corrupt: false })
+                    {
+                        _changes.Changed(path);
+                        _itemStates.WaitingToUpload(path);
+                        folders++;
+                    }
+                }
+                else if (!IsStateFile(path) && HasUnsyncedLocalChanges(path, _placeholders.QueryState(path)))
+                {
+                    _changes.Changed(path);
+                    _itemStates.WaitingToUpload(path);
+                    files++;
+                }
             }
         }
 
         // What was not sent before, and need not be now.
         _transfers.RemoveNotSent(path => LocalPathOf(path) is var local && !(File.Exists(local) && HasUnsyncedLocalChanges(local)));
 
-        if (files + folders > 0)
+        _log?.Invoke(files + folders > 0
+            ? $"Changes made while OpenCfDrive was not running: {files} file(s) and {folders} folder(s) are sent to the server."
+            : "Changes made while OpenCfDrive was not running: none.");
+    }
+
+    /// <summary>
+    /// What is in one local folder, its folders marked, as the start lists it
+    /// (<see cref="DiscoverLocalChanges"/>). Tests make a folder fail here as
+    /// corrupt cloud metadata does.
+    /// </summary>
+    internal Func<string, IEnumerable<(string Path, bool IsFolder)>> ListLocalFolder { get; set; } = ListFolder;
+
+    // Hidden and system items too, and a folder without access is an error
+    // to tell, not an empty one.
+    private static readonly EnumerationOptions OneFolder = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
+
+    private static IEnumerable<(string Path, bool IsFolder)> ListFolder(string folder) =>
+        new FileSystemEnumerable<(string, bool)>(folder, (ref FileSystemEntry entry) => (entry.ToSpecifiedFullPath(), entry.IsDirectory), OneFolder);
+
+    /// <summary>
+    /// Everything under a local folder, parents first, as the folders'
+    /// listings have it (only other processes' listings are forwarded to the
+    /// provider, so this is exactly what is on disk). A folder Windows can no
+    /// longer read is given, but not gone into: nothing can be in it. Any
+    /// other folder that cannot be listed throws, as
+    /// Directory.EnumerateFileSystemEntries does.
+    /// </summary>
+    private static IEnumerable<(string Path, bool IsFolder)> LocalTree(string folder)
+    {
+        var pending = new Queue<string>([folder]);
+        while (pending.TryDequeue(out var current))
         {
-            _log?.Invoke($"Changes made while OpenCfDrive was not running: {files} file(s) and {folders} folder(s) are sent to the server.");
+            List<(string Path, bool IsFolder)> entries;
+            try
+            {
+                entries = ListFolder(current).ToList();
+            }
+            catch (IOException) when (CloudPlaceholderService.IsCorrupt(current))
+            {
+                continue;
+            }
+
+            foreach (var entry in entries)
+            {
+                if (entry.IsFolder)
+                {
+                    pending.Enqueue(entry.Path);
+                }
+
+                yield return entry;
+            }
         }
     }
+
+    /// <summary>
+    /// Whether a local folder is empty. One Windows can no longer read, which
+    /// cannot be listed, is: Windows can put nothing in such a folder.
+    /// </summary>
+    private static bool HoldsNothing(string folder)
+    {
+        try
+        {
+            return !Directory.EnumerateFileSystemEntries(folder).Any();
+        }
+        catch (IOException) when (CloudPlaceholderService.IsCorrupt(folder))
+        {
+            return true;
+        }
+    }
+
+    /// <summary>The files under a local folder (see <see cref="LocalTree"/>).</summary>
+    private static IEnumerable<string> LocalFilesUnder(string folder) =>
+        LocalTree(folder).Where(entry => !entry.IsFolder).Select(entry => entry.Path);
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {

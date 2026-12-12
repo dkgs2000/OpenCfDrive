@@ -325,6 +325,10 @@ public sealed class SyncRootRegistrar
         //     acknowledges the delete, so the folder is registered again for a
         //     moment with a throwaway connection that only acknowledges. It
         //     is not the sync engine, so nothing reaches a server.
+        //  4. Items Windows can no longer read (see
+        //     CloudPlaceholderService.IsCorrupt) survive all of that, and a
+        //     walk cannot enter such a folder: they are removed on the way.
+        //     The folder is unregistered again whatever happens.
         var shellId = ShellSyncRootId(syncRootPath);
         var shellRegistered = IsShellRegistered(shellId);
 
@@ -333,21 +337,37 @@ public sealed class SyncRootRegistrar
 
         var shellRemoved = shellRegistered && UnregisterFromShell(shellId);
 
-        var cleaned = 0;
+        var cleanup = new Cleanup();
         if (Directory.Exists(syncRootPath) && ContainsPlaceholders(syncRootPath) &&
             RegisterWithDriverOnly(syncRootPath, Guid.NewGuid(), Guid.NewGuid()).Success)
         {
-            cleaned = DeletePlaceholdersWithoutLocalData(syncRootPath);
-            CfApi.CfUnregisterSyncRoot(syncRootPath);
+            try
+            {
+                DeletePlaceholdersWithoutLocalData(syncRootPath, cleanup);
+            }
+            finally
+            {
+                CfApi.CfUnregisterSyncRoot(syncRootPath);
+            }
         }
 
         var success = wasRegistered && (CfApi.Succeeded(hr) || shellRemoved);
         var message = wasRegistered
             ? $"Unregistered sync root '{syncRootPath}'" + (shellRemoved ? $" ('{shellId}')" : string.Empty) + "."
             : $"'{syncRootPath}' was not registered.";
-        if (cleaned > 0)
+        if (cleanup.OnlineOnly > 0)
         {
-            message += $" Removed {cleaned} online-only placeholder(s) left in the folder.";
+            message += $" Removed {cleanup.OnlineOnly} online-only placeholder(s) left in the folder.";
+        }
+
+        if (cleanup.Unreadable > 0)
+        {
+            message += $" Removed {cleanup.Unreadable} item(s) Windows could no longer read.";
+        }
+
+        if (cleanup.Left.Count > 0)
+        {
+            message += $" Could not remove: {string.Join("; ", cleanup.Left)}.";
         }
 
         if (shellRegistered && !shellRemoved)
@@ -394,8 +414,38 @@ public sealed class SyncRootRegistrar
 
     private const System.IO.FileAttributes RecallOnDataAccessAttribute = (System.IO.FileAttributes)0x00400000;
 
-    private static bool IsWithoutLocalData(string file) =>
-        (File.GetAttributes(file) & (RecallOnDataAccessAttribute | System.IO.FileAttributes.Offline)) != 0;
+    private static bool IsWithoutLocalData(FileSystemInfo file) =>
+        (file.Attributes & (RecallOnDataAccessAttribute | System.IO.FileAttributes.Offline)) != 0;
+
+    /// <summary>
+    /// Removes an item Windows can no longer read, where the walk failed on it
+    /// (see CloudPlaceholderService.RemoveCorrupt), and counts it.
+    /// </summary>
+    private static void RemoveUnreadable(string path, Cleanup cleanup)
+    {
+        switch (CloudPlaceholderService.RemoveCorrupt(path))
+        {
+            case CorruptRemoval.Removed:
+                cleanup.Unreadable++;
+                break;
+            case CorruptRemoval.KeptLocalData:
+                cleanup.Left.Add($"{path} (unreadable, holds data)");
+                break;
+            case CorruptRemoval.NotRemoved:
+                cleanup.Left.Add($"{path} (unreadable)");
+                break;
+        }
+    }
+
+    /// <summary>What unregistering removed from the folder, and what it could not.</summary>
+    private sealed class Cleanup
+    {
+        public int OnlineOnly { get; set; }
+
+        public int Unreadable { get; set; }
+
+        public List<string> Left { get; } = [];
+    }
 
     /// <summary>
     /// True if anything under the folder is still a placeholder (a reparse
@@ -433,11 +483,13 @@ public sealed class SyncRootRegistrar
     /// With a throwaway provider connected, deletes the files that have no
     /// local data. The provider acknowledges the deletes, and answers every
     /// folder listing with nothing new, so folders that were never fully
-    /// listed can be walked too.
+    /// listed can be walked too. Walked folder by folder: where a listing or a
+    /// delete fails on an item Windows can no longer read, it is removed (see
+    /// CloudPlaceholderService.RemoveCorrupt) instead of stopping the walk; a
+    /// folder that cannot be listed otherwise is passed over.
     /// </summary>
-    private static int DeletePlaceholdersWithoutLocalData(string syncRootPath)
+    private static void DeletePlaceholdersWithoutLocalData(string syncRootPath, Cleanup cleanup)
     {
-        var deleted = 0;
         CF_CALLBACK answerListing = (infoPtr, _) =>
         {
             try
@@ -506,19 +558,54 @@ public sealed class SyncRootRegistrar
             syncRootPath, table, IntPtr.Zero, CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE, out var key));
         try
         {
-            foreach (var file in Directory.EnumerateFiles(syncRootPath, "*", SearchOption.AllDirectories))
+            var folders = new Stack<string>(new[] { syncRootPath });
+            while (folders.TryPop(out var folder))
             {
+                List<FileSystemInfo> entries;
                 try
                 {
-                    if (IsWithoutLocalData(file))
-                    {
-                        File.Delete(file);
-                        deleted++;
-                    }
+                    entries = new DirectoryInfo(folder)
+                        .EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false })
+                        .ToList();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // Best effort; CfUnregisterSyncRoot gets the next chance.
+                    if (folder != syncRootPath && CloudPlaceholderService.IsCorrupt(folder))
+                    {
+                        RemoveUnreadable(folder, cleanup);
+                    }
+                    else
+                    {
+                        cleanup.Left.Add($"{folder} ({ex.Message.Trim()})");
+                    }
+
+                    continue;
+                }
+
+                foreach (var entry in entries)
+                {
+                    if (entry is DirectoryInfo)
+                    {
+                        folders.Push(entry.FullName);
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (IsWithoutLocalData(entry))
+                        {
+                            File.Delete(entry.FullName);
+                            cleanup.OnlineOnly++;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && CloudPlaceholderService.IsCorrupt(entry.FullName))
+                    {
+                        RemoveUnreadable(entry.FullName, cleanup);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Best effort; CfUnregisterSyncRoot gets the next chance.
+                    }
                 }
             }
         }
@@ -532,8 +619,6 @@ public sealed class SyncRootRegistrar
             GC.KeepAlive(answerListing);
             GC.KeepAlive(acknowledgeDelete);
         }
-
-        return deleted;
     }
 
 
