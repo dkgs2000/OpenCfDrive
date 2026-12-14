@@ -88,7 +88,12 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
                 Assert.False(CorruptPlaceholders.IsUnreadable(Path.Combine(a, "folder")));
                 Assert.False(CorruptPlaceholders.IsUnreadable(Path.Combine(a, "file.txt")));
 
-                // Windows asks the drive for the folder's contents.
+                // Windows asks the drive for the folder's contents. Listed
+                // before, it is answered from disk at once, and the listing
+                // that follows in the background makes them again.
+                var listed = drive.Logged(line => line.Contains("Listing 'a' ended after Windows had its answer from this PC", StringComparison.Ordinal));
+                CorruptPlaceholdersContractTest.TestRoot.ListFromAnotherProgram(a);
+                await listed.WaitAsync(Timeout);
                 Assert.Equal(new[] { "file.txt", "folder", Opener }.Order(), CorruptPlaceholdersContractTest.TestRoot.ListFromAnotherProgram(a).Order());
                 foreach (var name in new[] { "folder", "file.txt" })
                 {
@@ -186,6 +191,25 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
 
         public ConcurrentQueue<string> Lines { get; } = new();
 
+        private readonly object _gate = new();
+        private readonly List<(Func<string, bool> Match, TaskCompletionSource Done)> _waiters = [];
+
+        /// <summary>Completes once a line <paramref name="match"/> holds for is logged; at once if one was.</summary>
+        public Task Logged(Func<string, bool> match)
+        {
+            lock (_gate)
+            {
+                if (Lines.Any(match))
+                {
+                    return Task.CompletedTask;
+                }
+
+                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Add((match, done));
+                return done.Task;
+            }
+        }
+
         public static async Task<Drive> StartAsync(ITestOutputHelper output, RcloneTestEnvironment env, string folder)
         {
             var drive = new Drive(output, env, folder);
@@ -205,7 +229,16 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
 
         private void Log(string message)
         {
-            Lines.Enqueue(message);
+            lock (_gate)
+            {
+                Lines.Enqueue(message);
+                foreach (var waiter in _waiters.Where(waiter => waiter.Match(message)).ToList())
+                {
+                    _waiters.Remove(waiter);
+                    waiter.Done.TrySetResult();
+                }
+            }
+
             try
             {
                 _output.WriteLine(message);
