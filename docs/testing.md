@@ -203,7 +203,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S40`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S41`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -288,13 +288,17 @@ drive, after which the server is expected to match:
   meanwhile. An edit saved in place offline is uploaded once it answers
 - online-only folders are not re-listed by background sync; folders holding
   local files are refreshed, failed listings fall back to their disk contents,
-  and an unopened folder is listed when Explorer opens it. A sync run marks an
-  online-only folder to be listed when next opened, and opening it shows what
-  the server changed meanwhile (the E2E sets `OPENCFDRIVE_RELIST_SECONDS=0`,
-  so every run marks them)
+  and an unopened folder is listed when Explorer opens it. A sync run marks
+  every listed folder to be listed when next read, a folder holding a
+  downloaded file too, and reading it shows what is on disk at once and what
+  the server changed meanwhile once its background listing ends (the E2E sets
+  `OPENCFDRIVE_RELIST_SECONDS=0`, so every run marks them)
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)
+- such a folder, marked by a run and read again (opened, or F5 in Explorer),
+  shows what is on this PC at once and what the server added once its
+  background listing ends, without "sync now" (S41)
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one

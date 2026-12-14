@@ -49,13 +49,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// When each listed folder was last listed from the server, by server
-    /// path. A folder that holds nothing local is not listed every run: once
-    /// it is older than the poll interval it is given on-demand population
-    /// again, and Windows lists it when it is next opened. Missing here (a
-    /// restart), every online-only folder is marked on the first pass.
+    /// path. Once a listing is older than the relist age the folder is given
+    /// on-demand population again, and Windows lists it when a program next
+    /// reads it (see <see cref="RelistTimers"/>). Missing here (a restart),
+    /// every listed folder is marked on the first pass.
     /// </summary>
     private readonly ConcurrentDictionary<string, DateTimeOffset> _listedAt =
         new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Marks each folder to be listed again on access a relist age after its listing (cloud mode).</summary>
+    private RelistTimers? _relistTimers;
 
     /// <summary>
     /// When each folder the background sync keeps current is next listed: one
@@ -589,6 +592,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     }
                 };
                 _scheduler = new SyncScheduler(RunAsync, SyncScheduler.ConfiguredInterval());
+                // At 0 (tests) every full run marks every listed folder, and
+                // nothing else does: a folder stays listed between runs.
+                var relistAge = SyncScheduler.ConfiguredRelistAge();
+                _relistTimers = relistAge > TimeSpan.Zero ? new RelistTimers(relistAge, MarkForRelisting) : null;
 
                 _connection = new SyncRootConnection(
                     _store,
@@ -732,7 +739,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (!IsSimulated)
         {
-            _log?.Invoke($"{ListedDirectories().Count()} folder(s) listed on this PC; the background sync keeps them current.");
+            _log?.Invoke($"{ListedDirectories().Count} folder(s) listed on this PC; the background sync keeps them current.");
             return 0;
         }
 
@@ -1053,15 +1060,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             fingerprint,
             changed: changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r)));
 
-        // A folder listed from the server is not marked for population again
-        // until the interval has passed (see SyncRemoteAsync). A folder
-        // renamed here was listed where the server still had it; the folder
-        // its entries landed in is the one Windows will next open.
+        // A folder listed from the server is marked to be listed again on
+        // its next opening once the relist age has passed (RelistTimers). A
+        // folder renamed here was listed where the server still had it; the
+        // folder its entries landed in is the one Windows will next open.
+        var opened = landingDirectory is null ? relativeDirectory : RelativeOf(landingDirectory);
         _listedAt[relativeDirectory] = listedAt;
-        if (landingDirectory is not null)
-        {
-            _listedAt[RelativeOf(landingDirectory)] = listedAt;
-        }
+        _listedAt[opened] = listedAt;
+        _relistTimers?.Listed(opened);
 
         // Also kept in the store, which an empty folder has no other row in:
         // one listed before is answered from disk when it cannot be listed.
@@ -1626,11 +1632,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// listed less and less often, and at every run again once it changes or
     /// is used here (<see cref="FolderPollSchedule"/>). "Sync now" and coming
     /// back online list them all. A folder that holds nothing local
-    /// is online-only: it is not listed; once it is older than the poll
-    /// interval it is given on-demand population again, and Windows lists it
-    /// from the server when it is next opened. Folders never opened are left
-    /// to be listed when they are. Offline, nothing is asked; the connection
-    /// check runs instead.
+    /// is online-only: it is not listed by the run. Every listed folder, kept
+    /// current or not, is also listed when a program reads it once its last
+    /// listing is older than the relist age (<see cref="RelistTimers"/>; the
+    /// run marks any the timers left unmarked, after a restart for one).
+    /// Folders never opened are left to be listed when they are. Offline,
+    /// nothing is asked; the connection check runs instead.
     /// </summary>
     private async Task SyncRemoteAsync(CancellationToken cancellationToken)
     {
@@ -1644,7 +1651,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // what they change for the server's current state.
         var relistAge = SyncScheduler.ConfiguredRelistAge();
         var local = LocalDirectories();
-        var listed = ListedDirectories().ToList();
+        var listedFolders = ListedDirectories();
+        var listed = listedFolders.Select(folder => folder.Directory).ToList();
         var keptCurrent = listed.Where(directory => local.Contains(directory) || IsPinnedFolder(directory)).ToList();
         _keptCurrent = keptCurrent;
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
@@ -1661,23 +1669,47 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        foreach (var directory in listed.Except(keptCurrent, StringComparer.Ordinal))
+        // Each listed folder is marked by its timer once its listing is
+        // older than the relist age; this marks those the timers did not: a
+        // folder listed before a restart, or one Windows Search was answered
+        // for from disk (which leaves it fully populated).
+        foreach (var folder in listedFolders)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            // Online-only: nothing here would be lost by asking the server
-            // only when it is opened. Leave it fully populated until it is
-            // older than the relist age, then let the next opening list it.
-            if (_listedAt.TryGetValue(directory, out var listedAt) &&
-                DateTimeOffset.UtcNow - listedAt < relistAge)
+            if (folder.Marked ||
+                (_listedAt.TryGetValue(folder.Directory, out var listedAt) && DateTimeOffset.UtcNow - listedAt < relistAge))
             {
                 continue;
             }
 
-            if (_placeholders.EnableOnDemandPopulation(LocalPathOf(directory)))
+            MarkForRelisting(folder.Directory);
+        }
+    }
+
+    /// <summary>
+    /// Gives a listed folder on-demand population again, so that a program
+    /// reading it next (Explorer opening or refreshing it) has it listed from
+    /// the server (see <see cref="RelistTimers"/>). What it holds stays, its
+    /// downloaded files included. Not a folder "Always keep on this device":
+    /// it is kept current by the background sync, and Explorer would show it
+    /// as online-only meanwhile.
+    /// </summary>
+    private void MarkForRelisting(string directory)
+    {
+        try
+        {
+            var localDirectory = LocalPathOf(directory);
+            if (IsSimulated || IsPinnedFolder(directory) || !Directory.Exists(localDirectory) ||
+                _placeholders.QueryState(localDirectory) is not { IsPlaceholder: true, Partial: false })
             {
-                _log?.Invoke($"'{RelativeOf(LocalPathOf(directory))}' holds nothing local; it is listed from the server when it is next opened.");
+                return;
             }
+
+            _placeholders.EnableOnDemandPopulation(localDirectory);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Left fully populated: the next run tries again.
         }
     }
 
@@ -1799,20 +1831,45 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// The folders Windows has had listed (fully populated directory
-    /// placeholders; the platform keeps that state on disk), parents first.
+    /// The folders Windows has had listed, parents first: directory
+    /// placeholders that are fully populated (the platform keeps that state on
+    /// disk), and those marked to be listed again on access that were listed
+    /// before (<see cref="RelistTimers"/>). A folder never opened is not one.
     /// </summary>
-    private IEnumerable<string> ListedDirectories() =>
-        _store.GetDirectories()
-            .Select(row => row.RemotePath.TrimEnd('/'))
-            .Prepend(string.Empty)
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(directory => directory.Length == 0 ? 0 : directory.Count(c => c == '/') + 1)
-            .Where(directory => IsListed(LocalPathOf(directory)));
+    private List<ListedFolder> ListedDirectories()
+    {
+        var folders = new List<ListedFolder>();
+        var rows = _store.GetDirectories()
+            .Select(row => (Directory: row.RemotePath.TrimEnd('/'), row.Listed))
+            .Prepend((Directory: string.Empty, Listed: false))
+            .DistinctBy(row => row.Directory, StringComparer.Ordinal)
+            .OrderBy(row => row.Directory.Length == 0 ? 0 : row.Directory.Count(c => c == '/') + 1);
+        foreach (var (directory, listed) in rows)
+        {
+            var localDirectory = LocalPathOf(directory);
+            if (!Directory.Exists(localDirectory) ||
+                _placeholders.QueryState(localDirectory) is not { IsPlaceholder: true } state)
+            {
+                continue;
+            }
 
-    private bool IsListed(string localDirectory) =>
-        Directory.Exists(localDirectory) &&
-        _placeholders.QueryState(localDirectory) is { IsPlaceholder: true, Partial: false };
+            if (!state.Partial)
+            {
+                folders.Add(new ListedFolder(directory, Marked: false));
+            }
+            else if (listed || _listedAt.ContainsKey(directory) || _store.HasRowsBelow(directory))
+            {
+                // Marked to be listed again; listed before (marked so in the
+                // store, or, for a store from before that mark, by its rows).
+                folders.Add(new ListedFolder(directory, Marked: true));
+            }
+        }
+
+        return folders;
+    }
+
+    /// <summary>A folder listed before; <paramref name="Marked"/> when it is to be listed again on access.</summary>
+    private sealed record ListedFolder(string Directory, bool Marked);
 
     private string LocalPathOf(string relative) =>
         relative.Length == 0
@@ -3696,6 +3753,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         _scheduler?.Dispose();
         _scheduler = null;
+
+        _relistTimers?.Dispose();
+        _relistTimers = null;
 
         _watcher?.Dispose();
         _watcher = null;

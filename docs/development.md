@@ -90,7 +90,7 @@ set.
 | Check for updates | `CheckForUpdates` | | on |
 | Background sync interval | | `OPENCFDRIVE_REMOTE_POLL_SECONDS` | 30 s |
 | Longest wait between two listings of a folder whose listing does not change | | `OPENCFDRIVE_REMOTE_POLL_MAX_SECONDS` | 30 min |
-| Age at which a folder holding nothing local is marked to be listed on its next opening | | `OPENCFDRIVE_RELIST_SECONDS` | the sync interval |
+| Age at which a listed folder is marked to be listed when next read (opened or refreshed); 0 marks every listed folder at every sync run, and only then | | `OPENCFDRIVE_RELIST_SECONDS` | 10 s |
 
 The three in seconds give at most 30 days: a larger number counts as that.
 

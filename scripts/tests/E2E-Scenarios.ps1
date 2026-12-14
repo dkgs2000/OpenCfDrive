@@ -1052,6 +1052,48 @@ function Get-E2EScenarios {
             Assert-Local "s36-dir/f.txt" "s36-version-two"
         }
 
+        # The case of a change made from another PC: a folder holding a
+        # downloaded file is kept current by sync runs, less and less often
+        # while it does not change (S36). Read again (opened, or refreshed in
+        # Explorer) once its listing is older than the relist age, it shows
+        # what is on this PC at once and is listed in the background, and
+        # what the server added shows without "sync now". (The E2E's relist
+        # age is 0: every full run marks every listed folder.)
+        New-E2EScenario "S41" "a folder holding a downloaded file, read again, shows what the server added without sync now" -Budget @{ DownloadBytes = 4 } -CloudOnly {
+            Set-RemoteFile "s41-dir/f.txt" "s41"
+            Wait-Local "" { Test-Local "s41-dir" } "s41-dir did not appear locally."
+            Wait-Local "s41-dir" { Test-Local "s41-dir/f.txt" } "s41-dir\f.txt did not appear locally."
+            Assert-Local "s41-dir/f.txt" "s41"
+            # Holding a downloaded file now, it is listed by "sync now", and
+            # then not due for a while.
+            Sync-Remote
+            Set-RemoteFile "s41-dir/g.txt" "g"
+            $from = Get-LogLength $script:E2ERcloneLog
+            Sync-Scheduled
+            if (@(Get-RcloneListings $from "s41-dir").Count -gt 0) { throw "The scheduled run listed s41-dir, which was not due." }
+            # Read from its parent's entry, so it does not read the folder.
+            if (-not (Test-OnlineOnlyFolder "s41-dir")) { throw "s41-dir, which holds a downloaded file, was not marked to be listed when next read." }
+
+            $serviceFrom = Get-LogLength $script:E2EServiceLog
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            Update-LocalFolder "s41-dir"
+            $readMs = $clock.ElapsedMilliseconds
+            if (Test-OnlineOnlyFolder "s41-dir") { throw "Read again, s41-dir was left to be listed." }
+            $added = Get-LocalPath "s41-dir/g.txt"
+            if (-not (Wait-ForAttributes $added { Test-Path -LiteralPath $added } -NotifyFilter FileName -EventName Created -TimeoutSeconds 20)) {
+                throw "s41-dir\g.txt, added on the server, did not show after s41-dir was read again."
+            }
+            Write-E2ELog "  s41-dir read again in $readMs ms; g.txt shown after $($clock.ElapsedMilliseconds) ms"
+            $listings = @(Get-RcloneListings $from "s41-dir")
+            if ($listings.Count -ne 1) { throw "s41-dir was listed $($listings.Count) times after being read again; once is enough." }
+            $log = Read-LogSlice $script:E2EServiceLog $serviceFrom (Get-LogLength $script:E2EServiceLog)
+            if ($log -notmatch "Listing 's41-dir' ended after Windows had its answer from this PC -> 1 new, handed out as placeholders: g\.txt\.") {
+                throw "The service did not log that s41-dir's background listing handed out g.txt."
+            }
+            Assert-Local "s41-dir/g.txt" "g"
+            Assert-Local "s41-dir/f.txt" "s41"
+        }
+
         # On S3 each file's time costs a request (a HEAD) and the MD5 tells
         # what changed, so a folder is listed without times the first time it
         # is opened too: a big folder opens as fast as its listing. Its files

@@ -131,10 +131,16 @@ The invariants below spell out how.
   there, or a folder above it was, and those above may not be due for a
   while: they are listed at once, nearest first, until one is found, and its
   listing removes what is gone. A folder that holds nothing local is online-only:
-  it is not listed every run; once it is older than the poll interval it is
-  given on-demand population again, and Windows lists it from the server when
-  it is next opened. Folders never opened are not listed until they are. The
-  client never relies on server notifications.
+  it is not listed by the runs. Any listed folder, online-only or not, is also
+  listed when a program reads it (Explorer opening or refreshing it) once its
+  last listing is older than the relist age (10 s): a timer per folder
+  (`RelistTimers`) gives it on-demand population again then, which is the only
+  way Windows asks the provider about a folder (it reports no folder opens).
+  A folder listed before is answered from disk at once and listed in the
+  background, at most four at a time; what that finds is handed out when it
+  ends, and Explorer is told. Only a folder never listed waits for the server.
+  Folders never opened are not listed until they are. The client never relies
+  on server notifications.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened
@@ -578,10 +584,16 @@ move exist on only some remotes, so they aren't used either.
   keeps changing or is used here. One that has been quiet is listed less and
   less often, so a change there can take up to 30 min to show (the price of a
   server that cannot say cheaply that nothing changed).
-  A purely online-only folder picks up server changes when it is next opened
-  after the relist age (the poll interval; `OPENCFDRIVE_RELIST_SECONDS`
-  overrides it): a sync run then marks it, and its next opening, F5 included,
-  lists it. Before that, F5 doesn't ask the server sooner. Requests from
+  Any opened folder also picks up server changes when it is read after the
+  relist age (10 s; `OPENCFDRIVE_RELIST_SECONDS` overrides it): opening it, or
+  F5 in a window showing it, shows what is on this PC at once and lists it in
+  the background; what the server changed appears a moment later without
+  another F5. A window left open on a folder lists it once per relist age.
+  Within the relist age of a listing, F5 doesn't ask the server again.
+  While a folder is marked (from the relist age until it is read) Explorer
+  shows it as online-only, also when it holds downloaded files; reading it
+  shows it as available again. Folders kept with "Always keep on this device"
+  are never marked: the background sync keeps them current. Requests from
   Windows Search for a folder listed before are answered from disk, so the
   indexer never brings the per-folder listings back. Folders never opened are
   listed when they are, and are empty while the server can't be reached.
@@ -589,9 +601,10 @@ move exist on only some remotes, so they aren't used either.
   every 30 s at most - but only while the folder holds something local (a
   downloaded, kept or edited file, a pinned folder, or the root), and less
   and less often while its listing does not change. A folder holding only
-  online-only placeholders is not re-listed; it is marked for on-demand
-  population once the relist age passes, and listed from the server when
-  opened. Which folders hold something local is worked out once per run, in
+  online-only placeholders is not re-listed by the runs; like every listed
+  folder, it is marked for on-demand population once the relist age passes,
+  and listed from the server when next read. Which folders hold something
+  local is worked out once per run, in
   one pass over the store with one attribute lookup per file (no handle
   opened). On remotes that count requests (cloud APIs with quotas), many
   opened folders no longer mean many listings every 30 s.

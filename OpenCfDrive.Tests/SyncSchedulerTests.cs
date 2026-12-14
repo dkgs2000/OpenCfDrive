@@ -243,7 +243,7 @@ public sealed class SyncSchedulerTests : IDisposable
     }
 
     [Fact]
-    public void TheRelistAge_CanBeZero_AndIsTheIntervalWhenNotSet()
+    public void TheRelistAge_CanBeZero_AndIsTenSecondsWhenNotSet_WhateverTheInterval()
     {
         var interval = Environment.GetEnvironmentVariable(SyncScheduler.IntervalVariable);
         var relist = Environment.GetEnvironmentVariable(SyncScheduler.RelistVariable);
@@ -254,10 +254,10 @@ public sealed class SyncSchedulerTests : IDisposable
             Assert.Equal(TimeSpan.Zero, SyncScheduler.ConfiguredRelistAge());
 
             Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, "-1");
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
+            Assert.Equal(TimeSpan.FromSeconds(10), SyncScheduler.ConfiguredRelistAge());
 
             Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, null);
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
+            Assert.Equal(TimeSpan.FromSeconds(10), SyncScheduler.ConfiguredRelistAge());
         }
         finally
         {
