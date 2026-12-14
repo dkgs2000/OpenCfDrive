@@ -423,6 +423,15 @@ The invariants below spell out how.
   - Registering an existing id updates it in place, which is how upgrades
     re-apply policies. Roots registered by earlier versions through
     `CfRegisterSyncRoot` alone are upgraded the same way.
+  - The name is the user's `DriveName`, else `OpenCfDrive` (or
+    `OpenCfDrive - <folder name>`). The service registers at every start, so
+    a new name takes effect when the app restarts it: the navigation pane
+    entry keeps its CLSID and takes the new name. The running Explorer keeps
+    showing the old name, in every window, until told: after registering, the
+    service sends `SHCNE_UPDATEITEM` for `::{NamespaceCLSID}`
+    (`ShellNotify.NavigationEntryChanged`). Windows refuses a name that
+    starts with `@` (it reads it as a resource reference, `E_FAIL`), so such a
+    name is never used.
   - A failed registration is tried twice more (it failed once on a fresh
     machine) before falling back to `CfRegisterSyncRoot` alone, with
     `CF_REGISTER_FLAG_UPDATE` retries: the drive then syncs, but has no
