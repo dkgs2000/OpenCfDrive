@@ -1,0 +1,639 @@
+using System.Text;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Tests.TestSupport;
+using Xunit.Abstractions;
+using static OpenCfDrive.Tests.UploadContractTests;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>
+/// "Always keep on this device" and the server: a kept file takes the
+/// server's new version, and is on this PC all the while.
+/// </summary>
+public sealed class KeptFilesContractTests(ITestOutputHelper output)
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    private const FileAttributes Pinned = (FileAttributes)0x00080000;
+    private const FileAttributes Unpinned = (FileAttributes)0x00100000;
+
+    /// <summary>Marked itself, or only the folder it is in (as <c>attrib +P</c> on a folder does).</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AServerChange_ReachesAKeptFile_WhichStaysOnThisPC(bool byItsFolder)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive, byItsFolder);
+
+        // More than one 4 MB chunk, and an odd size.
+        var version = new byte[9 * 1024 * 1024 + 123];
+        Random.Shared.NextBytes(version);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", version);
+        var applied = drive.Next("the new version is on this PC");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+
+        Assert.True(CloudPlaceholderService.HasLocalData(file), "The kept file is online-only now.");
+        Assert.True(version.AsSpan().SequenceEqual(File.ReadAllBytes(file)), "The kept file does not hold the server's version.");
+        Assert.Equal(!byItsFolder, (File.GetAttributes(file) & Pinned) != 0);
+        Assert.True(new CloudPlaceholderService().QueryState(file).InSync, "The kept file is not in sync.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A file the server adds to a kept folder is downloaded too, as OneDrive does.</summary>
+    [SkippableFact]
+    public async Task AFileTheServerAdds_ToAKeptFolder_IsDownloaded()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await KeepAsync(drive, byItsFolder: true);
+
+        var downloaded = drive.Next("Always keep on this device: downloaded 'docs/added.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/added.txt", "added"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await downloaded.WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(Path.Combine(drive.PathOf("docs"), "added.txt")));
+    }
+
+    /// <summary>
+    /// Until the new version is here, the old one is, whole: as offline, a
+    /// program never finds a kept file missing or half replaced.
+    /// </summary>
+    [SkippableFact]
+    public async Task AKeptFile_IsTheOldVersion_UntilTheNewOneIsHere()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+
+        Assert.True(CloudPlaceholderService.HasLocalData(file), "The old version is gone before the new one is here.");
+        Assert.Equal("old", File.ReadAllText(file));
+        var coming = Assert.Single((await drive.Engine.GetTransfersAsync()).Active);
+        Assert.Equal("docs/kept.txt", coming.Path);
+        Assert.Equal(1, drive.Engine.Activity.Downloading);
+
+        // Nor does the download keep another sync run waiting, or start again in it.
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        var applied = drive.Next("the new version is on this PC");
+        server.ReleaseDownloads();
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("new version", File.ReadAllText(file));
+        Assert.Equal(2, server.Downloads.Count); // the old version, and the new one once
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// The server changed it, and so did the user, before or while the new
+    /// version is on its way: both versions are kept, and the user's is on the
+    /// server without waiting for that download.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AKeptFileEditedHereToo_KeepsBothVersions(bool whileDownloading)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "the server's"u8.ToArray());
+        if (whileDownloading)
+        {
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await server.DownloadHeld.Task.WaitAsync(Timeout);
+        }
+
+        var copied = drive.Next("Uploaded 'docs/kept (conflicted copy");
+        File.WriteAllText(file, "this PC's edit");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+        await copied.WaitAsync(Timeout);
+        Assert.Equal("this PC's edit", File.ReadAllText(file));
+
+        var applied = drive.Next("the new version is on this PC");
+        server.ReleaseDownloads();
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("the server's", File.ReadAllText(file));
+        Assert.Equal("the server's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/kept.txt"));
+        var copy = Assert.Single(Directory.GetFiles(drive.PathOf("docs"), "kept (conflicted copy*"));
+        Assert.Equal("this PC's edit", File.ReadAllText(copy));
+    }
+
+    /// <summary>
+    /// Added here and on the server at the same path, in a kept folder: both
+    /// are kept, and the server's is on this PC too.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileAddedOnBothSides_ToAKeptFolder_KeepsBothHere()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await KeepAsync(drive, byItsFolder: true);
+        var file = Path.Combine(drive.PathOf("docs"), "both.txt");
+
+        var copied = drive.Next("Uploaded 'docs/both (conflicted copy");
+        var downloaded = drive.Next("Always keep on this device: downloaded 'docs/both.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/both.txt", "the server's"u8.ToArray());
+        File.WriteAllText(file, "this PC's");
+        await copied.WaitAsync(Timeout);
+        await downloaded.WaitAsync(Timeout);
+
+        Assert.True(CloudPlaceholderService.HasLocalData(file));
+        Assert.Equal("the server's", File.ReadAllText(file));
+        Assert.Equal("the server's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/both.txt"));
+        Assert.Equal("this PC's", File.ReadAllText(Assert.Single(Directory.GetFiles(drive.PathOf("docs"), "both (conflicted copy*"))));
+    }
+
+    /// <summary>A download that fails leaves the old version, is told once, and is tried again.</summary>
+    [SkippableFact]
+    public async Task ANewVersionThatCannotBeDownloaded_LeavesTheOldOne_AndComesLater()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.Refuses = "GET";
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        var failed = drive.Next("could not be downloaded");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await failed.WaitAsync(Timeout);
+        Assert.Equal("old", File.ReadAllText(file));
+        Assert.Single(drive.Problems);
+
+        server.Refuses = null;
+        var applied = drive.Next("the new version is on this PC");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("new version", File.ReadAllText(file));
+        Assert.Single(drive.Problems);
+    }
+
+    /// <summary>
+    /// An edit of a file the server changed too is not left waiting for a
+    /// version that can't be downloaded: it is uploaded as a conflict copy,
+    /// and the file says that it isn't synced. One copy, not one for each
+    /// save until the next try.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task AnEdit_WhoseServerVersionCannotBeDownloaded_IsUploadedAsACopy(bool editedFirst, bool editedAgain)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.Refuses = "GET";
+        var copied = drive.Next("Uploaded 'docs/kept (conflicted copy");
+        var failed = drive.Next("could not be downloaded");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "the server's"u8.ToArray());
+        if (editedFirst)
+        {
+            File.WriteAllText(file, "first edit");
+        }
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await failed.WaitAsync(Timeout);
+        if (!editedFirst)
+        {
+            File.WriteAllText(file, "first edit");
+        }
+
+        await copied.WaitAsync(Timeout);
+        var copy = Assert.Single(Directory.GetFiles(drive.PathOf("docs"), "kept (conflicted copy*"));
+        Assert.Equal("first edit", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/" + Path.GetFileName(copy)));
+        Assert.Equal("first edit", File.ReadAllText(file));
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(1, drive.Engine.Activity.Failing);
+
+        // Cleared by the run after the one that replaces the file, which is a
+        // change the watcher reports too.
+        var clean = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        drive.Engine.ActivityChanged += () =>
+        {
+            if (drive.Engine.Activity.Failing == 0)
+            {
+                clean.TrySetResult();
+            }
+        };
+
+        // The server's version can be had again: what was saved since is kept
+        // too, and what has its copy is not copied again.
+        string[] edits = editedAgain ? ["first edit", "second edit, longer"] : ["first edit"];
+        if (editedAgain)
+        {
+            File.WriteAllText(file, edits[^1]);
+        }
+
+        server.Refuses = null;
+        var applied = drive.Next("the new version is on this PC");
+        var copiedToo = editedAgain ? drive.Next("Uploaded 'docs/kept (conflicted copy") : Task.CompletedTask;
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        await copiedToo.WaitAsync(Timeout);
+        Assert.Equal("the server's", File.ReadAllText(file));
+        Assert.Equal("the server's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/kept.txt"));
+        Assert.Equal(
+            edits,
+            Directory.GetFiles(drive.PathOf("docs"), "kept (conflicted copy*").Select(File.ReadAllText).Order());
+        await clean.Task.WaitAsync(Timeout);
+    }
+
+    /// <summary>The server's file changes again while it is downloaded: the newest is taken at once, and that is no failure to tell.</summary>
+    [SkippableFact]
+    public async Task AKeptFileThatChangesAgain_WhileItIsDownloaded_TakesTheNewest()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "version two"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "version three, longer"u8.ToArray());
+
+        var applied = drive.Next("the new version is on this PC");
+        server.ReleaseDownloads();
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("version three, longer", File.ReadAllText(file));
+        Assert.Empty(drive.Problems);
+        Assert.Equal(0, drive.Engine.Activity.Downloading);
+    }
+
+    /// <summary>A version that could not be downloaded waits; the one the server has after it does not.</summary>
+    [SkippableFact]
+    public async Task AnotherVersion_DoesNotWaitForTheOneThatFailed()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        server.Refuses = "GET";
+        var failed = drive.Next("It is tried again in 25 s");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "version two"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await failed.WaitAsync(Timeout);
+
+        // Looked at for an edit here, not by "Sync now", which waits for nothing.
+        server.Refuses = null;
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "version three, longer"u8.ToArray());
+        var applied = drive.Next("the new version is on this PC");
+        File.WriteAllText(file, "this PC's edit");
+        await applied.WaitAsync(TimeSpan.FromSeconds(20)); // sooner than the first one's next try
+        Assert.Equal("version three, longer", File.ReadAllText(file));
+    }
+
+    /// <summary>A new version that would fill the disk is not downloaded, told once, and comes once there is room.</summary>
+    [SkippableFact]
+    public async Task ANewVersion_ThatWouldFillTheDisk_WaitsForRoom()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        drive.Engine.NewVersions.RoomOf = _ => new DiskSpace.Room(@"X:\", DiskSpace.Reserve + 5);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        var refused = drive.Next("Not enough space on X:");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await refused.WaitAsync(Timeout);
+
+        // Every run looks again, and says nothing more.
+        var looked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        drive.Engine.NewVersions.RoomOf = _ =>
+        {
+            looked.TrySetResult();
+            return new DiskSpace.Room(@"X:\", DiskSpace.Reserve + 5);
+        };
+        var said = drive.Next("Not enough space on X:");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await looked.Task.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(said.IsCompleted, "The same want of space was told or logged again.");
+        Assert.Equal("old", File.ReadAllText(file));
+        Assert.Single(server.Downloads); // the old version
+        Assert.Single(drive.Problems);
+
+        drive.Engine.NewVersions.RoomOf = DiskSpace.Of;
+        var applied = drive.Next("the new version is on this PC");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("new version", File.ReadAllText(file));
+    }
+
+    /// <summary>A program has the file open: it keeps the old version, and the new one is not downloaded again for the next try.</summary>
+    [SkippableFact]
+    public async Task AKeptFileInUse_TakesTheNewVersionLater_FromTheSameDownload()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+            var inUse = drive.Next("the local copy could not be updated");
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await inUse.WaitAsync(Timeout);
+        }
+
+        Assert.Equal("old", File.ReadAllText(file));
+        var applied = drive.Next("the new version is on this PC");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("new version", File.ReadAllText(file));
+        Assert.Equal(2, server.Downloads.Count); // the old version, and the new one once
+    }
+
+    /// <summary>Kept while the server could not send it: a later run downloads it. Told once, by its name, not at each try.</summary>
+    [SkippableFact]
+    public async Task AFileKeptWhileItCannotBeDownloaded_ComesLater()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = Path.Combine(drive.PathOf("docs"), "kept.txt");
+
+        server.Refuses = "GET";
+        var failed = drive.Next("Always keep on this device: could not download");
+        File.SetAttributes(file, File.GetAttributes(file) | Pinned);
+        await failed.WaitAsync(Timeout);
+        var again = drive.Next("'docs/kept.txt' is always kept on this device, but could not be downloaded");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await again.WaitAsync(Timeout);
+        Assert.Contains("'docs/kept.txt'", Assert.Single(drive.Problems));
+
+        server.Refuses = null;
+        var downloaded = drive.Next("Always keep on this device: downloaded 'docs/kept.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await downloaded.WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(file));
+        Assert.Equal("old", File.ReadAllText(file));
+    }
+
+    /// <summary>
+    /// Added by the server to a kept folder, and gone there before its turn
+    /// (another PC's temporary file): it goes here too, and is no failure to tell.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileTheServerRemoves_BeforeItIsDownloaded_IsNoProblem()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await KeepAsync(drive, byItsFolder: true);
+
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/passing.tmp", "for a moment"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "docs/passing.tmp");
+        var changed = drive.Next("'docs/passing.tmp' changed on the server before it was downloaded");
+        server.ReleaseDownloads();
+        await changed.WaitAsync(Timeout);
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(File.Exists(Path.Combine(drive.PathOf("docs"), "passing.tmp")), "It is still here.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A file freed up on its own in a kept folder stays online-only, also after the server changes it.</summary>
+    [SkippableFact]
+    public async Task AFileFreedInAKeptFolder_StaysOnlineOnly_WhenTheServerChangesIt()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive, byItsFolder: true);
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
+        File.SetAttributes(file, (File.GetAttributes(file) & ~Pinned) | Unpinned);
+        await freed.WaitAsync(Timeout);
+
+        var changed = drive.Next("Server changed 'docs/kept.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await changed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        // The next file of the folder comes; had this one been asked for, it would have been first.
+        var next = drive.Next("Always keep on this device: downloaded 'docs/next.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/next.txt", "next"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await next.WaitAsync(Timeout);
+        Assert.Equal("new version".Length, new FileInfo(file).Length);
+        Assert.False(CloudPlaceholderService.HasLocalData(file), "The freed file was downloaded again.");
+        Assert.Equal(["/docs/kept.txt", "/docs/next.txt"], server.Downloads);
+    }
+
+    /// <summary>An empty file added to a kept folder is here at once: not asked for at every run.</summary>
+    [SkippableFact]
+    public async Task AnEmptyFileInAKeptFolder_IsNotDownloadedAgainAndAgain()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await KeepAsync(drive, byItsFolder: true);
+
+        var next = drive.Next("Always keep on this device: downloaded 'docs/next.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/empty.txt", []);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/next.txt", "next"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await next.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        var again = drive.Next("'docs/empty.txt'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(again.IsCompleted, "The empty file was asked for again.");
+        Assert.True(CloudPlaceholderService.HasLocalData(Path.Combine(drive.PathOf("docs"), "empty.txt")));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>Files waiting for their turn are not downloaded once their folder isn't kept any more.</summary>
+    [SkippableFact]
+    public async Task AFolderNotKeptAnyMore_StopsTheDownloadsStillToCome()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start(Enumerable.Range(0, 30).ToDictionary(i => $"many/f{i:00}.txt", i => new byte[10]));
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var folder = drive.PathOf("many");
+        Run($"/c dir /b \"{folder}\"");
+        server.HoldDownloads();
+        File.SetAttributes(folder, File.GetAttributes(folder) | Pinned);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // all of them are waiting
+
+        File.SetAttributes(folder, File.GetAttributes(folder) & ~Pinned);
+        server.ReleaseDownloads();
+
+        // One that has its turn after them all.
+        var kept = await KeepAsync(drive);
+        var applied = drive.Next("the new version is on this PC");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(kept));
+        Assert.True(server.Downloads.Count < 10, $"{server.Downloads.Count} files were downloaded.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>Renamed here, itself or its folder, while its new version is on its way: the server gets the name, and this PC the version.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AKeptFileRenamed_WhileItsNewVersionComes_TakesItUnderTheNewName(bool itsFolder)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+
+        // By another program: Windows does not report the drive's own.
+        var renamed = drive.Next("Renamed remote");
+        Run(itsFolder ? $"/c ren \"{drive.PathOf("docs")}\" docs2" : $"/c ren \"{file}\" renamed.txt");
+        await renamed.WaitAsync(Timeout);
+        var applied = drive.Next("the new version is on this PC");
+        server.ReleaseDownloads();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+
+        var now = itsFolder ? "docs2/kept.txt" : "docs/renamed.txt";
+        Assert.Equal("new version", File.ReadAllText(drive.PathOf(now.Replace('/', '\\'))));
+        Assert.Equal("new version", RcloneTestEnvironment.GetFile(env.WebDavUrl, now));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/kept.txt"));
+        Assert.Empty(server.Uploads);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>Files that are not kept sync as ever while a kept one's download hangs, and none of them is downloaded unasked.</summary>
+    [SkippableFact]
+    public async Task OtherFiles_SyncAsEver_WhileAKeptFilesDownloadHangs()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        foreach (var name in new[] { "opened", "online", "edited", "both", "goes" })
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, $"docs/{name}.txt", "1"u8.ToArray());
+        }
+
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await KeepAsync(drive);
+        string Local(string name) => Path.Combine(drive.PathOf("docs"), name + ".txt");
+        foreach (var name in new[] { "opened", "edited", "both", "goes" })
+        {
+            Assert.Equal("1", File.ReadAllText(Local(name)));
+        }
+
+        server.HoldDownloads();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "new version"u8.ToArray());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+
+        Task<string>[] done =
+        [
+            drive.Next("Server changed 'docs/opened.txt'"),
+            drive.Next("Server changed 'docs/online.txt'"),
+            drive.Next("Server changed 'docs/both.txt'"),
+            drive.Next("Server deleted 'docs/goes.txt'"),
+            drive.Next("Uploaded 'docs/edited.txt'"),
+            drive.Next("Uploaded 'docs/made.txt'"),
+            drive.Next("Uploaded 'docs/both (conflicted copy"),
+        ];
+        foreach (var name in new[] { "opened", "online", "both" })
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, $"docs/{name}.txt", "the server's"u8.ToArray());
+        }
+
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "docs/goes.txt");
+        File.WriteAllText(Local("edited"), "edited here");
+        File.WriteAllText(Local("both"), "edited here too");
+        File.WriteAllText(Local("made"), "made here");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await Task.WhenAll(done).WaitAsync(Timeout);
+
+        foreach (var name in new[] { "opened", "online", "both" })
+        {
+            Assert.Equal("the server's".Length, new FileInfo(Local(name)).Length);
+            Assert.False(CloudPlaceholderService.HasLocalData(Local(name)), $"'{name}' was downloaded, though nobody asked for it.");
+        }
+
+        Assert.False(File.Exists(Local("goes")));
+        Assert.Equal("edited here", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
+        Assert.Equal("made here", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/made.txt"));
+        Assert.Equal("old", File.ReadAllText(Local("kept")));
+        Assert.Empty(drive.Problems);
+        server.ReleaseDownloads();
+    }
+
+    private static void SkipIfUnavailable()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+    }
+
+    private async Task<Drive> StartDriveAsync(RcloneTestEnvironment env, TamperingServer server)
+    {
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "old"u8.ToArray());
+        var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        Run($"/c dir /b \"{drive.PathOf("docs")}\"");
+        return drive;
+    }
+
+    /// <summary>docs\kept.txt, set to "Always keep on this device" as Explorer does, and downloaded by that.</summary>
+    private static async Task<string> KeepAsync(Drive drive, bool byItsFolder = false)
+    {
+        var file = Path.Combine(drive.PathOf("docs"), "kept.txt");
+        var downloaded = drive.Next("Always keep on this device: downloaded 'docs/kept.txt'");
+        var marked = byItsFolder ? drive.PathOf("docs") : file;
+        File.SetAttributes(marked, File.GetAttributes(marked) | Pinned);
+        await downloaded.WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(file));
+        return file;
+    }
+}

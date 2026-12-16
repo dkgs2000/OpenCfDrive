@@ -1053,7 +1053,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     /// <summary>Through another process: what a program does to a file of the drive.</summary>
     private static void Edit(string path, string content) => Run($"/c echo {content}> \"{path}\"");
 
-    private static void Run(string arguments) => Assert.Equal(0, TryRun(arguments));
+    internal static void Run(string arguments) => Assert.Equal(0, TryRun(arguments));
 
     /// <summary>Through another process, as <see cref="Run"/>, which may fail: its exit code.</summary>
     private static int TryRun(string arguments)
@@ -1071,7 +1071,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>A WebDAV remote that takes streams and keeps times (ownCloud's kind), unlike the environment's own; or a plain one ("other").</summary>
-    private static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
+    internal static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
     {
         using var client = new HttpClient();
         var json = System.Text.Json.JsonSerializer.Serialize(new
@@ -1086,7 +1086,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>A drive of its own, run by the engine in this process.</summary>
-    private sealed class Drive(ITestOutputHelper output, RcloneEndpoint endpoint, string remote) : IAsyncDisposable
+    internal sealed class Drive(ITestOutputHelper output, RcloneEndpoint endpoint, string remote) : IAsyncDisposable
     {
         private readonly string _folder = Path.Combine(Path.GetTempPath(), "opencfdrive-upload", Guid.NewGuid().ToString("N"));
         private readonly ConcurrentDictionary<TaskCompletionSource<string>, string> _awaited = new();

@@ -417,7 +417,8 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 
 # Counts what the client did: every call it made to rclone (from rclone's own
 # debug log, so nothing the client leaves unlogged is missed), plus the bytes
-# Windows asked it to download and any error it logged.
+# Windows asked it to download, those of a kept file's new version (which it
+# downloads by itself) and any error it logged.
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
@@ -451,9 +452,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 
     foreach ($line in ($ServiceLog -split "`r?`n")) {
         $text = $line.Trim()
-        if ($text -match "FETCH_DATA '[^']*' (for .+ )?offset=\d+ length=(?<length>\d+)") {
+        if ($text -match "FETCH_DATA '[^']*' (for .+ )?offset=\d+ length=(?<length>\d+)|downloading the new version, length=(?<length>\d+)") {
             $activity.DownloadBytes += [long]$Matches['length']
-        } elseif ($text -match "FETCH_DATA failed|propagation failed|Upload failed|reported failure|handler failed|Could not delete remote|Skipped upload|remote listing failed") {
+        } elseif ($text -match "FETCH_DATA failed|but could not be downloaded|propagation failed|Upload failed|reported failure|handler failed|Could not delete remote|Skipped upload|remote listing failed") {
             $activity.Errors++
         } else {
             continue
@@ -1070,6 +1071,36 @@ function Get-E2EScenarios {
                 $shown = (Get-Item -LiteralPath (Get-LocalPath "s40-dir/$name") -Force).LastWriteTimeUtc
                 if ($shown.Year -lt 2000) { throw "s40-dir\$name shows $shown as its time." }
             }
+        }
+
+        # "Always keep on this device": the server's new version replaces the
+        # old one only once it is here, and nothing has to open the file for
+        # it. What the server adds to a kept folder is downloaded as well.
+        New-E2EScenario "S41" "server updates a file that is always kept on this device, and adds one to a kept folder" -Budget (Get-Budget @{ DownloadBytes = 34 } -HashesLocal) -CloudOnly {
+            Set-RemoteFile "s41-dir/kept.txt" "s41-v1"
+            Wait-Local "" { Test-Local "s41-dir" } "s41-dir did not appear locally."
+            Wait-Local "s41-dir" { Test-Local "s41-dir/kept.txt" } "s41-dir\kept.txt did not appear locally."
+            $pinned = 0x00080000
+            $recall = 0x00400000
+            # By attributes and size alone: reading the file would download it.
+            $isHere = {
+                param([string]$Relative, [int]$Length)
+                $item = Get-Item -LiteralPath (Get-LocalPath $Relative) -Force -ErrorAction SilentlyContinue
+                $item -and $item.Length -eq $Length -and ([int]$item.Attributes -band $recall) -eq 0
+            }
+            $kept = Get-LocalPath "s41-dir/kept.txt"
+            & attrib.exe +P $kept | Out-Null
+            & attrib.exe +P (Get-LocalPath "s41-dir") | Out-Null
+            if (-not (Wait-ForAttributes $kept { & $isHere "s41-dir/kept.txt" 6 })) { throw "Always keep on this device did not download s41-dir\kept.txt." }
+
+            Set-RemoteFile "s41-dir/kept.txt" "s41-v2-from-the-server"
+            Wait-Local "s41-dir" { & $isHere "s41-dir/kept.txt" 22 } "The kept file did not get the server's new version."
+            if (([int](Get-Item -LiteralPath $kept -Force).Attributes -band $pinned) -eq 0) { throw "s41-dir\kept.txt is not kept on this device any more." }
+            Assert-Local "s41-dir/kept.txt" "s41-v2-from-the-server"
+
+            Set-RemoteFile "s41-dir/new.txt" "s41-v1"
+            Wait-Local "s41-dir" { & $isHere "s41-dir/new.txt" 6 } "The file the server added to a kept folder was not downloaded."
+            Assert-Local "s41-dir/new.txt" "s41-v1"
         }
 
         # ---------------- client side -> server ----------------

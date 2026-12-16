@@ -45,6 +45,7 @@ public sealed class CloudPlaceholderService
     private const uint FILE_ATTRIBUTE_ARCHIVE = 0x00000020;
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
     private const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
+    private const uint FILE_ATTRIBUTE_PINNED = 0x00080000;
     private const int HRESULT_ALREADY_EXISTS = unchecked((int)0x800700B7);
 
     /// <summary>Identity blob attached to every placeholder; this is what cfapi hands back in callbacks.</summary>
@@ -216,16 +217,44 @@ public sealed class CloudPlaceholderService
     /// <see cref="ChangedSinceLookedAt"/>, in the same step that replaces
     /// it, so nothing written after that is thrown away.
     /// </param>
+    /// <param name="evenKept">
+    /// Also a file set to "Always keep on this device", which stays so.
+    /// Without it Windows refuses one (ERROR_CLOUD_FILE_PINNED, 0x80070188),
+    /// as it must when space is to be freed.
+    /// </param>
+    /// <param name="refilling">
+    /// Given, the new content is downloaded before the file is let go, so a
+    /// program that opens it waits and then reads it. This is called before
+    /// that, once the file is the new version, which stands also if the
+    /// download fails or breaks off. For a file all on disk, with
+    /// <paramref name="unchangedFrom"/>.
+    /// </param>
     public int UpdateFromRemote(
         string localPath,
         long size,
         DateTimeOffset? modifiedUtc,
         bool discardLocalChanges = false,
-        (long Length, DateTime WriteUtc)? unchangedFrom = null)
+        (long Length, DateTime WriteUtc)? unchangedFrom = null,
+        bool evenKept = false,
+        Action? refilling = null)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
             return -1;
+        }
+
+        int Replace(IntPtr handle)
+        {
+            var hr = evenKept
+                ? WhileNotPinned(handle, () => UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges))
+                : UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges);
+            if (refilling is not null && CfApi.Succeeded(hr))
+            {
+                refilling();
+                CfApi.CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAGS.CF_HYDRATE_FLAG_NONE, IntPtr.Zero);
+            }
+
+            return hr;
         }
 
         // A file that is not fully on disk (online-only, or a download that
@@ -234,10 +263,9 @@ public sealed class CloudPlaceholderService
         // first just to drop it.
         if (QueryState(localPath).Partial)
         {
-            Func<IntPtr, int> replace = handle => UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges);
             if (unchangedFrom is not { } before)
             {
-                return WithMetadataHandle(localPath, replace);
+                return WithMetadataHandle(localPath, Replace);
             }
 
             // Such a file holds nothing local: a program's write makes the
@@ -250,12 +278,12 @@ public sealed class CloudPlaceholderService
             // UpdateFromRemote_UnchangedFrom_RefusesAFileNotFullyOnDiskWhileOpenInAnotherProgram).
             return WithSoleHandle(
                 localPath,
-                held => LocalVersion(held) == before ? WithMetadataHandle(localPath, replace) : ChangedSinceLookedAt);
+                held => LocalVersion(held) == before ? WithMetadataHandle(localPath, Replace) : ChangedSinceLookedAt);
         }
 
         if (unchangedFrom is not { } expected)
         {
-            return WithWin32Handle(localPath, handle => UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges));
+            return WithWin32Handle(localPath, Replace);
         }
 
         // Checked and replaced through one handle that shares nothing: the
@@ -266,9 +294,38 @@ public sealed class CloudPlaceholderService
         return WithWin32Handle(
             localPath,
             handle => LocalVersion(handle) == expected
-                ? UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges)
+                ? Replace(handle)
                 : ChangedSinceLookedAt,
             exclusive: true);
+    }
+
+    /// <summary>
+    /// Windows drops the local data of no file that is pinned ("Always keep on
+    /// this device"), not even to replace it. So the pin is taken off and put
+    /// back through the same handle (an update tends to lose it anyway, says
+    /// Nextcloud, which sets it again after each).
+    /// </summary>
+    private static int WhileNotPinned(IntPtr handle, Func<int> action)
+    {
+        if (!GetFileInformationByHandle(handle, out var info) || (info.FileAttributes & FILE_ATTRIBUTE_PINNED) == 0)
+        {
+            return action();
+        }
+
+        var hr = CfApi.CfSetPinState(handle, CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAGS.CF_SET_PIN_FLAG_NONE, IntPtr.Zero);
+        if (!CfApi.Succeeded(hr))
+        {
+            return hr;
+        }
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            CfApi.CfSetPinState(handle, CF_PIN_STATE.CF_PIN_STATE_PINNED, CF_SET_PIN_FLAGS.CF_SET_PIN_FLAG_NONE, IntPtr.Zero);
+        }
     }
 
     /// <summary>
@@ -578,12 +635,18 @@ public sealed class CloudPlaceholderService
     /// placeholder's data is not all here; a plain file never has it.
     /// For checks that run over many files.
     /// </summary>
-    public static bool HasLocalData(string localPath)
+    public static bool HasLocalData(string localPath) =>
+        AttributesOf(localPath) is { } attributes && HasLocalData(attributes);
+
+    /// <summary>The same, of a file's attributes already looked up.</summary>
+    public static bool HasLocalData(FileAttributes attributes) =>
+        ((uint)attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) == 0;
+
+    /// <summary>A file's or folder's attributes, by one lookup with no handle opened; null if it is not there.</summary>
+    public static FileAttributes? AttributesOf(string localPath)
     {
         var data = new WIN32_FILE_ATTRIBUTE_DATA();
-        return GetFileAttributesExW(localPath, 0, ref data) &&
-               (data.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-               (data.FileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0;
+        return GetFileAttributesExW(localPath, 0, ref data) ? (FileAttributes)data.FileAttributes : null;
     }
 
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>

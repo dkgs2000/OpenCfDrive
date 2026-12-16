@@ -135,6 +135,9 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     public sealed record DownloadSource(string RemotePath, IDisposable? Hold);
 
+    private readonly Func<string, string?>? _localCopyOf;
+    private readonly Func<string, bool>? _askedForHere;
+
     /// <param name="localDelete">Records a delete for the next sync run; called before it is let happen.</param>
     /// <param name="localRename">Records a rename for the next sync run; called before it is let happen.</param>
     /// <param name="listDirectory">Answers FETCH_PLACEHOLDERS (see <see cref="ListDirectory"/>).</param>
@@ -153,6 +156,15 @@ public sealed class SyncRootConnection : IDisposable
     /// Tells Explorer a folder's contents changed, after placeholders are put
     /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
     /// </param>
+    /// <param name="localCopyOf">
+    /// Asked before each download, by the server path: a file on this PC that
+    /// holds the content already, or null to read it from the server.
+    /// </param>
+    /// <param name="askedForHere">
+    /// Whether the client itself asked for this file's download, by its local
+    /// path: then it tells of the failure (<see cref="DownloadFailed"/>), not
+    /// <paramref name="problem"/>.
+    /// </param>
     public SyncRootConnection(
         SqliteMetadataStore store,
         RcloneServeClient serve,
@@ -165,8 +177,12 @@ public sealed class SyncRootConnection : IDisposable
         PrepareDownload? prepareDownload = null,
         Action<string>? problem = null,
         TimeProvider? time = null,
-        Action<string>? folderChanged = null)
+        Action<string>? folderChanged = null,
+        Func<string, string?>? localCopyOf = null,
+        Func<string, bool>? askedForHere = null)
     {
+        _localCopyOf = localCopyOf;
+        _askedForHere = askedForHere;
         _time = time ?? TimeProvider.System;
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _store = store;
@@ -287,6 +303,7 @@ public sealed class SyncRootConnection : IDisposable
         CF_CALLBACK_FETCH_DATA_PARAMETERS fetch = default;
         var delivered = 0L;
         DownloadSource? download = null;
+        var askedForHere = false;
         try
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
@@ -297,6 +314,16 @@ public sealed class SyncRootConnection : IDisposable
             {
                 _log?.Invoke($"FETCH_DATA for unknown file id {info.FileId}; completing with failure.");
                 CompleteWithFailure(info, fetch.RequiredFileOffset, fetch.RequiredLength);
+                return;
+            }
+
+            // Its content is here already (a kept file's new version): no
+            // download, for the server or for the user.
+            if (_localCopyOf?.Invoke(remotePath) is { } localCopy)
+            {
+                askedForHere = true;
+                FillFrom(localCopy, info, remotePath, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered);
+                _store.MarkHydrated(remotePath);
                 return;
             }
 
@@ -333,6 +360,7 @@ public sealed class SyncRootConnection : IDisposable
             // Keyed by the full path, which is what IsHydrating is asked about
             // (NormalizedPath has no drive letter).
             var guardKey = string.IsNullOrEmpty(normalizedPath) ? remotePath : ToLocalPath(normalizedPath);
+            askedForHere = _askedForHere?.Invoke(guardKey) == true;
             _hydratingPaths.AddOrUpdate(guardKey, 1, (_, active) => active + 1);
             DownloadStarted?.Invoke(guardKey);
 
@@ -368,7 +396,7 @@ public sealed class SyncRootConnection : IDisposable
                 // Told once, as the drive going offline.
                 _server?.Failed(ex.Message);
             }
-            else
+            else if (!askedForHere)
             {
                 _problem?.Invoke($"Download failed for {DescribeFile(info)}: {ex.Message}");
             }
@@ -426,7 +454,30 @@ public sealed class SyncRootConnection : IDisposable
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();
+        TransferRange(info, source, remotePath, localPath, offset, length, ref delivered);
+    }
 
+    /// <summary>One required range from a file on this PC, sent as a download's is.</summary>
+    private void FillFrom(string localCopy, CF_CALLBACK_INFO info, string remotePath, long offset, long length, ref long delivered)
+    {
+        if (length <= 0)
+        {
+            return;
+        }
+
+        using var source = new FileStream(localCopy, FileMode.Open, FileAccess.Read, FileShare.Read);
+        source.Position = offset;
+        TransferRange(info, source, remotePath, localCopy, offset, length, ref delivered);
+    }
+
+    private void TransferRange(
+        CF_CALLBACK_INFO info,
+        Stream source,
+        string remotePath, string localPath,
+        long offset,
+        long length,
+        ref long delivered)
+    {
         var clock = Stopwatch.StartNew();
         var executeMs = 0L;
         var chunks = 0;
