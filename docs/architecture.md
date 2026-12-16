@@ -206,7 +206,9 @@ The invariants below spell out how.
   beside the sync runs. Only then is the old one replaced: through one handle
   that keeps other programs out, the file is compared with what it was, unpinned,
   given the new size and time, pinned again and filled from that download, so
-  the server isn't needed any more. If the download fails, the old version stays
+  the server isn't needed any more. The store has the new version before that
+  last step, so a stop in the middle of it leaves a file that is known for what
+  it is. If the download fails, the old version stays
   and it is tried again, after the same waits as an upload; that is told once,
   not at each try. Another version than the one that failed doesn't wait. A file
   that changes on the server while it is downloaded is downloaded again at once,
@@ -215,18 +217,20 @@ The invariants below spell out how.
   file open, the download is kept for the next try. Kept is what is pinned
   itself or, unless it was freed up on its own, in a pinned folder. A file kept
   but not here (added by the server to a kept folder, or a download that failed)
-  is downloaded by the next run.
+  is downloaded by the next run. One the server has no more by its turn, or has
+  in another version, is no failure to tell: its folder is listed again.
 - **The downloads the client starts itself leave 1000 MB free** (`DiskSpace`,
   Nextcloud's limit), on the drive's disk and on the state database's, counting
-  what the new versions under way are still to write. A file there is no room for
-  is told once, and looked at again by every run. What a program or Explorer asks
-  Windows for isn't held back.
-- **An edit of a kept file that the server changed too waits for the server's
-  version,** as in Nextcloud, and then becomes a conflict copy. If that version
-  can't be downloaded, the copy is made and uploaded right away, so the edit
-  isn't only on this PC. That is once for each failed try, not for each save.
-  Until the server's version is in place the file says it waits to upload, or why
-  it can't be synced.
+  what the new versions under way are still to write. The first file there is no
+  room for is told, and every run looks again. What a program asks Windows for
+  isn't held back.
+- **An edit of a kept file that the server changed too is copied aside at once,**
+  as for any other file, and the conflict copy is uploaded. Nextcloud makes the
+  copy after it has the server's version, but here that can be behind a long
+  queue of downloads, and the edit would be only on this PC until then. The copy
+  is made once until that version is in place or its download fails, not for
+  each save meanwhile. Until then the file keeps the edit, and says it waits to
+  upload, or why it can't be synced.
 - **"Always keep on this device" downloads through a handle without data
   access.** A write handle is refused while a program has the file open
   sharing reads only, and refuses such a program for a moment after the file

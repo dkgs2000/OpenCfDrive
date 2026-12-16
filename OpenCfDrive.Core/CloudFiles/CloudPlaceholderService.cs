@@ -222,10 +222,12 @@ public sealed class CloudPlaceholderService
     /// Without it Windows refuses one (ERROR_CLOUD_FILE_PINNED, 0x80070188),
     /// as it must when space is to be freed.
     /// </param>
-    /// <param name="refill">
-    /// Downloads the new content before the file is let go, so a program that
-    /// opens it waits and then reads it. For a file all on disk, with
-    /// <paramref name="unchangedFrom"/>. The update stands if this fails.
+    /// <param name="refilling">
+    /// Given, the new content is downloaded before the file is let go, so a
+    /// program that opens it waits and then reads it. This is called before
+    /// that, once the file is the new version, which stands also if the
+    /// download fails or breaks off. For a file all on disk, with
+    /// <paramref name="unchangedFrom"/>.
     /// </param>
     public int UpdateFromRemote(
         string localPath,
@@ -234,7 +236,7 @@ public sealed class CloudPlaceholderService
         bool discardLocalChanges = false,
         (long Length, DateTime WriteUtc)? unchangedFrom = null,
         bool evenKept = false,
-        bool refill = false)
+        Action? refilling = null)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
@@ -246,8 +248,9 @@ public sealed class CloudPlaceholderService
             var hr = evenKept
                 ? WhileNotPinned(handle, () => UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges))
                 : UpdateFromRemote(handle, size, modifiedUtc, discardLocalChanges);
-            if (refill && CfApi.Succeeded(hr))
+            if (refilling is not null && CfApi.Succeeded(hr))
             {
+                refilling();
                 CfApi.CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAGS.CF_HYDRATE_FLAG_NONE, IntPtr.Zero);
             }
 

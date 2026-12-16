@@ -481,9 +481,14 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.False(placeholders.Dehydrate(path, new FileInfo(path).Length), "A kept file was freed up.");
             Assert.Equal(downloaded, CloudPlaceholderService.HasLocalData(path));
 
+            // Told of the new version before its content is there: if the
+            // download breaks off, the file is known for what it is.
             var before = fetches();
+            (long Size, int Fetches)? told = null;
             hr = placeholders.UpdateFromRemote(
-                path, content.Length, DateTimeOffset.UtcNow, discardLocalChanges: true, unchangedFrom: looked, evenKept: true, refill: downloaded);
+                path, content.Length, DateTimeOffset.UtcNow, discardLocalChanges: true, unchangedFrom: looked, evenKept: true,
+                refilling: downloaded ? () => told = (new FileInfo(path).Length, fetches() - before) : null);
+            Assert.Equal(downloaded ? (content.Length, 0) : null, told);
             output.WriteLine($"...asked for -> {HResult.Describe(hr)}, fetches {fetches() - before}");
             Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
             Assert.True((File.GetAttributes(path) & pinned) != 0, "The file is not kept on this device any more.");
