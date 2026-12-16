@@ -36,6 +36,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly ItemStates _itemStates;
     private readonly Action<string> _folderChanged;
+    private readonly Action<string> _itemChanged;
 
     private RcloneRcClient? _rc;
     private RcloneServeClient? _serve;
@@ -231,6 +232,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
     /// </param>
     /// <param name="driveName">The drive's name in Explorer, or null for the default.</param>
+    /// <param name="itemChanged">
+    /// Tells Explorer to look at the sync state of a file or folder again, once
+    /// it is sent, or what was in it is (default <see cref="ShellNotify.ItemChanged"/>).
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -239,9 +244,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Action<string>? log = null,
         bool forceSimulation = false,
         Action<string>? folderChanged = null,
-        string? driveName = null)
+        string? driveName = null,
+        Action<string>? itemChanged = null)
     {
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
+        _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
         _driveName = driveName;
         _syncRootPath = syncRootPath;
         _remote = remote;
@@ -1279,23 +1286,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         SetWaiting(0);
 
+        // Explorer shows an item, and the folder it is in, as syncing until it
+        // is told that they are done (in mock mode it shows no states).
+        var underWay = new ItemsUnderWay(path =>
+        {
+            if (!IsSimulated)
+            {
+                _itemChanged(path);
+            }
+        });
+
         // "Waiting to upload" is shown where the plan has something to send,
         // not for every file event: most of those are the client's own writes,
         // which the plan drops.
         foreach (var move in plan.Moves)
         {
             _itemStates.WaitingToUpload(move.NewLocalPath);
+            underWay.Add(move.NewLocalPath);
         }
 
         // A folder made here is no placeholder until the server has it.
         foreach (var folder in plan.Folders.Where(f => Directory.Exists(f.LocalPath) && !_placeholders.QueryState(f.LocalPath).IsPlaceholder))
         {
             _itemStates.WaitingToUpload(folder.LocalPath);
+            underWay.Add(folder.LocalPath);
         }
 
         foreach (var upload in changedUploads)
         {
             _itemStates.WaitingToUpload(upload.LocalPath);
+            underWay.Add(upload.LocalPath);
         }
 
         // New items found on the way (a folder moved in, or renamed before the
@@ -1307,11 +1327,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (Directory.Exists(localPath))
             {
                 folders.Enqueue(new PlannedItem(localPath, []));
+                underWay.Add(localPath);
                 AddSending(1);
             }
             else if (File.Exists(localPath) && !uploads.Any(u => LocalChanges.Same(u.LocalPath, localPath)))
             {
                 uploads.Add(new PlannedItem(localPath, []));
+                underWay.Add(localPath);
                 AddSending(1);
             }
         }
@@ -1351,6 +1373,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         ForgetNotSent(move.OldLocalPath);
                     }
                 }).ConfigureAwait(false);
+                underWay.Done(move.NewLocalPath);
             }
 
             foreach (var delete in plan.Deletes)
@@ -1371,6 +1394,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         Follow(inside);
                     }
                 }, folder.LocalPath).ConfigureAwait(false);
+                underWay.Done(folder.LocalPath);
             }
 
             using var slots = new SemaphoreSlim(ParallelUploads);
@@ -1392,6 +1416,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed or deleted here while it was sent; the next run sends that change.");
                         }
                     }, upload.LocalPath).ConfigureAwait(false);
+                    underWay.Done(upload.LocalPath);
                 }
                 finally
                 {

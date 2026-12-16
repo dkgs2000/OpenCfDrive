@@ -18,7 +18,8 @@ namespace OpenCfDrive.Tests;
 /// set with StorageProviderItemProperties.SetAsync, and the platform reports
 /// it back (system property System.StorageProviderCustomStates). Pinned here:
 /// it works for a placeholder and for a plain file, it survives reconnecting
-/// the sync root, and setting an empty list clears it again.
+/// the sync root, and setting an empty list clears it again. Explorer is told
+/// of the item each time the drive sets or clears one.
 /// </summary>
 public class ItemStateContractTest(ITestOutputHelper output)
 {
@@ -111,6 +112,15 @@ public class ItemStateContractTest(ITestOutputHelper output)
             output.WriteLine($"after clearing: {DescribeStates(cleared)}; shell: {ShellReport(placeholder)}");
             Assert.False(Contains(cleared, StateValue), "The state was not cleared.");
             Assert.False(Contains(cleared, Icon), "The state's icon was not cleared.");
+
+            // As the drive sets and clears it: Explorer is told of the item
+            // each time, once the state is there to be read.
+            var waiting = ItemState.WaitingToUpload;
+            var told = new List<(string Path, bool Waiting)>();
+            var writer = new ShellItemStateWriter(path => told.Add((path, Contains(CustomStates(path), waiting.Value))));
+            writer.ApplyAsync(placeholder, waiting, CancellationToken.None).GetAwaiter().GetResult();
+            writer.ApplyAsync(placeholder, null, CancellationToken.None).GetAwaiter().GetResult();
+            Assert.Equal([(placeholder, true), (placeholder, false)], told);
         }
         finally
         {

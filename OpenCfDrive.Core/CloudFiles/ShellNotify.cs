@@ -32,6 +32,15 @@ public static class ShellNotify
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, folderPath, IntPtr.Zero);
 
     /// <summary>
+    /// Explorer looks at the file or folder <paramref name="path"/> itself
+    /// again, its sync state included, where a window shows it; not at what is
+    /// in it, so no folder is listed for it. Returns without waiting for it.
+    /// See <see cref="ItemsUnderWay"/> and <see cref="ShellItemStateWriter"/>.
+    /// </summary>
+    public static void ItemChanged(string path) =>
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path, IntPtr.Zero);
+
+    /// <summary>
     /// Explorer reads the navigation pane entry ::<paramref name="clsid"/>
     /// again: its name and icon. A drive registered again under a new name
     /// keeps its entry, and Explorer, every window of it, keeps showing the
