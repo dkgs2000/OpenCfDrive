@@ -54,6 +54,50 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The server's file is empty now. Windows skips a size of 0 unless told
+    /// not to (CF_UPDATE_FLAG_PASSTHROUGH_FS_METADATA): the file then kept its
+    /// old size, with nothing on the server to fill it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UpdateFromRemote_ToAnEmptyFile_LeavesItEmpty(bool downloaded)
+    {
+        var content = Encoding.UTF8.GetBytes("old-content");
+
+        RunInSyncRoot(() => content, (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "file.txt");
+            if (downloaded)
+            {
+                Assert.Equal("old-content", File.ReadAllText(path));
+            }
+
+            content = [];
+            var modified = DateTimeOffset.UtcNow.AddMinutes(-5);
+            var attributes = File.GetAttributes(path) & (FileAttributes.Archive | FileAttributes.ReadOnly | FileAttributes.Hidden);
+            var before = fetches();
+            var hr = placeholders.UpdateFromRemote(
+                path, 0, modified, discardLocalChanges: true, unchangedFrom: CloudPlaceholderService.LocalVersion(path));
+            output.WriteLine($"UpdateFromRemote to 0 bytes -> {HResult.Describe(hr)}");
+            Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
+
+            Assert.Equal(0, new FileInfo(path).Length);
+            Assert.Equal("", File.ReadAllText(path));
+            Assert.Equal(before, fetches());
+            Assert.Equal(modified.UtcDateTime, File.GetLastWriteTimeUtc(path));
+            Assert.Equal(attributes, File.GetAttributes(path) & (FileAttributes.Archive | FileAttributes.ReadOnly | FileAttributes.Hidden));
+            var state = placeholders.QueryState(path);
+            Assert.True(state.IsPlaceholder && state.InSync, "The emptied file is no placeholder in sync.");
+
+            // And it takes the next version as any file does.
+            content = Encoding.UTF8.GetBytes("filled again");
+            Assert.True(CfApi.Succeeded(placeholders.UpdateFromRemote(path, content.Length, DateTimeOffset.UtcNow)));
+            Assert.Equal("filled again", File.ReadAllText(path));
+        });
+    }
+
+    /// <summary>
     /// A read returns only once the whole file is here: on disk, and no
     /// longer marked to be downloaded (RECALL_ON_DATA_ACCESS). The drive
     /// registers FULL hydration, as Nextcloud and OneDrive do. With PARTIAL
