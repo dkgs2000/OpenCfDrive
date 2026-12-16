@@ -270,9 +270,11 @@ already downloaded.
   the server instead.
 - **Files are downloaded when opened.** **Free up space** removes the local copy
   and keeps the file online. **Always keep on this device** downloads it and
-  keeps it local. On a folder, both apply to everything inside. Freeing up
-  space on a file with an edit that hasn't been uploaded yet uploads the edit
-  first, so it isn't lost.
+  keeps it local: when the file changes on the server, the new version is
+  downloaded by itself, and the old one stays until it's here. On a folder, both
+  apply to everything inside, and keeping a folder also downloads what is added
+  to it on the server. Freeing up space on a file with an edit that hasn't been
+  uploaded yet uploads the edit first, so it isn't lost.
 
 ## Offline
 

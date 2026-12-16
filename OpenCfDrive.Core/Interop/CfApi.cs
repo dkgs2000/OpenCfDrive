@@ -120,6 +120,14 @@ internal static class CfApi
         CF_DEHYDRATE_FLAGS dehydrateFlags,
         IntPtr overlapped);
 
+    /// <summary>A handle with no more than attribute access will do.</summary>
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    internal static extern int CfSetPinState(
+        IntPtr fileHandle,
+        CF_PIN_STATE pinState,
+        CF_SET_PIN_FLAGS pinFlags,
+        IntPtr overlapped);
+
     [DllImport("cldapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     internal static extern int CfHydratePlaceholder(
         IntPtr fileHandle,
@@ -554,6 +562,21 @@ internal enum CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS : uint
 internal enum CF_OPERATION_RETRIEVE_DATA_FLAGS : uint
 {
     CF_OPERATION_RETRIEVE_DATA_FLAG_NONE = 0x00000000,
+}
+
+internal enum CF_PIN_STATE
+{
+    CF_PIN_STATE_UNSPECIFIED = 0,
+    CF_PIN_STATE_PINNED = 1,
+    CF_PIN_STATE_UNPINNED = 2,
+    CF_PIN_STATE_EXCLUDED = 3,
+    CF_PIN_STATE_INHERIT = 4,
+}
+
+[Flags]
+internal enum CF_SET_PIN_FLAGS : uint
+{
+    CF_SET_PIN_FLAG_NONE = 0x00000000,
 }
 
 [Flags]

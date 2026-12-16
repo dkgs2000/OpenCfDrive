@@ -202,6 +202,20 @@ The invariants below spell out how.
   access.** A write handle is refused while a program has the file open
   sharing reads only, and refuses such a program for a moment after the file
   already shows as downloaded (`HydratePlaceholderContractTest`).
+- **A file set to "Always keep on this device" is on this PC all the while,
+  also when the server changes it.** Windows refuses to drop a pinned file's
+  data, even to replace it (0x80070188), and other files become online-only
+  then. So, as Nextcloud does for every downloaded file, the new version is
+  downloaded first, to a folder next to the state database (`KeptVersions`),
+  beside the sync runs. Only then is the old one replaced: through one handle
+  that keeps other programs out, the file is compared with what it was, unpinned,
+  given the new size and time, pinned again and filled from that download, so
+  the server isn't needed any more. If the download fails, the old version stays
+  and it is tried again, after the same waits as an upload. If a program has the
+  file open, the download is kept for the next try. Kept is what is pinned
+  itself or, unless it was freed up on its own, in a pinned folder. A file kept
+  but not here (added by the server to a kept folder, or a download that failed)
+  is downloaded by the next run.
 - **Local changes are sent in one plan per sync run, as Nextcloud's sync runs
   do.** Nothing is sent the moment it is reported. Cloud Files'
   `NOTIFY_DELETE` / `NOTIFY_RENAME` and the file watcher only record what
