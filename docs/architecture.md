@@ -202,6 +202,11 @@ The invariants below spell out how.
   access.** A write handle is refused while a program has the file open
   sharing reads only, and refuses such a program for a moment after the file
   already shows as downloaded (`HydratePlaceholderContractTest`).
+- **A file that becomes empty on the server needs a flag of its own.** Windows
+  takes a new size of 0 as "leave it", unless the update says
+  `CF_UPDATE_FLAG_PASSTHROUGH_FS_METADATA`. Without it the file kept its old
+  size, was taken for edited here, and its failed upload removed the server's
+  file (`UpdateFromRemote_ToAnEmptyFile_LeavesItEmpty`).
 - **Local changes are sent in one plan per sync run, as Nextcloud's sync runs
   do.** Nothing is sent the moment it is reported. Cloud Files'
   `NOTIFY_DELETE` / `NOTIFY_RENAME` and the file watcher only record what

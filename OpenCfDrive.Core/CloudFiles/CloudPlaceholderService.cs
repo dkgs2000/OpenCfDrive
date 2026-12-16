@@ -291,6 +291,17 @@ public sealed class CloudPlaceholderService
                DateTime.FromFileTimeUtc(((long)info.LastWriteTimeHigh << 32) | info.LastWriteTimeLow))
             : null;
 
+    /// <summary>
+    /// Windows leaves a placeholder's size as it is when the new one is 0,
+    /// unless it is told to pass zeros on. The file then kept its old size,
+    /// looked edited here, and its upload, which could not be read, took the
+    /// server's empty file with it. The other zeros (no time or attributes
+    /// given) leave those as they are either way
+    /// (UpdateFromRemote_ToAnEmptyFile_LeavesItEmpty).
+    /// </summary>
+    private static CF_UPDATE_FLAGS SizeFlag(long size) =>
+        size == 0 ? CF_UPDATE_FLAGS.CF_UPDATE_FLAG_PASSTHROUGH_FS_METADATA : CF_UPDATE_FLAGS.CF_UPDATE_FLAG_NONE;
+
     private static int UpdateFromRemote(IntPtr handle, long size, DateTimeOffset? modifiedUtc, bool discardLocalChanges)
     {
         var metadataPtr = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
@@ -319,6 +330,7 @@ public sealed class CloudPlaceholderService
                 IntPtr.Zero,
                 0,
                 (discardLocalChanges ? CF_UPDATE_FLAGS.CF_UPDATE_FLAG_NONE : CF_UPDATE_FLAGS.CF_UPDATE_FLAG_VERIFY_IN_SYNC) |
+                SizeFlag(size) |
                 CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC |
                 CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE,
                 out _,

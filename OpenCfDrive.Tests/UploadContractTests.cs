@@ -945,6 +945,43 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A file that becomes empty on the server is empty here too, and is left
+    /// alone there. It kept its old size once: that looked like an edit, whose
+    /// upload could not be read, and the server's file was gone after it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AFileEmptiedOnTheServer_IsEmptyHere_AndStaysOnTheServer(bool downloaded)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "note.txt", "old"u8.ToArray());
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var file = drive.PathOf("note.txt");
+        if (downloaded)
+        {
+            Run($"/c type \"{file}\"");
+        }
+
+        var applied = drive.Next("Server changed 'note.txt' (0 bytes)");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "note.txt", []);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // sends what looks changed here
+
+        Assert.Equal(0, new FileInfo(file).Length);
+        Assert.Equal("", File.ReadAllText(file));
+        Assert.Equal("", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        Assert.Empty(server.Uploads);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
     /// Explorer keeps showing a file as syncing after its upload, in a window
     /// opened from the navigation pane, and the folder it is in, until it is
     /// told to look again. It is told of each file once that is in sync, and
