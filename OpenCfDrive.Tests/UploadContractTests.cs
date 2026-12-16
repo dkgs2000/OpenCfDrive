@@ -944,6 +944,45 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal([drive.Root], drive.Told);
     }
 
+    /// <summary>
+    /// Explorer shows a folder as syncing while a file in it is not in sync,
+    /// and does not look at it again by itself: it kept the arrows after the
+    /// upload until it was refreshed. It is told of the folder once, after the
+    /// last of its files is in sync.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolder_IsToldToExplorer_OnceTheLastOfItsFilesIsInSync()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+
+        // Moved in whole, so that one run sends both files.
+        var outside = Path.Combine(Path.GetDirectoryName(drive.Root)!, "made");
+        Directory.CreateDirectory(outside);
+        MakeFile(outside, "a.txt", 1000);
+        MakeFile(outside, "b.txt", 1000);
+        var folder = drive.PathOf("made");
+        server.Hold();
+        Run($"/c move \"{outside}\" \"{folder}\"");
+        await server.Held.Task.WaitAsync(Timeout);
+
+        // The server has the folder, and what the folder above showed for it
+        // is settled; its files are on their way.
+        Assert.Equal([drive.Root], drive.ItemsTold.Select(told => told.Path));
+
+        server.Release();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // starts after the run that sends them
+
+        Assert.Equal([drive.Root, folder], drive.ItemsTold.Select(told => told.Path));
+        Assert.Equal(["a.txt", "b.txt"], drive.ItemsTold.Last().InSync);
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>The engine through the rclone the service starts for itself, as the installed app runs.</summary>
     [SkippableFact]
     public async Task TheEngine_UploadsThroughTheRcloneItRunsItself()
@@ -1021,12 +1060,15 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>The folders Explorer was told changed.</summary>
         public ConcurrentQueue<string> Told { get; } = new();
 
+        /// <summary>The folders whose own sync state Explorer was told to look at again, and the files in them in sync by then.</summary>
+        public ConcurrentQueue<(string Path, string[] InSync)> ItemsTold { get; } = new();
+
         public string PathOf(string name) => Path.Combine(Root, name);
 
         public async Task StartAsync()
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue, itemChanged: ItemTold);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);
@@ -1041,6 +1083,16 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             // background sync looks at it.
             Run($"/c dir /b \"{Root}\"");
             await Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        private void ItemTold(string path)
+        {
+            var placeholders = new CloudPlaceholderService();
+            ItemsTold.Enqueue((path, Directory.GetFiles(path)
+                .Where(file => placeholders.QueryState(file).InSync)
+                .Select(file => Path.GetFileName(file))
+                .Order(StringComparer.Ordinal)
+                .ToArray()));
         }
 
         public Task StopAsync() => Engine.DisposeAsync().AsTask();
