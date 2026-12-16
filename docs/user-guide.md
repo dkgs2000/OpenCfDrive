@@ -222,6 +222,7 @@ check itself couldn't finish, a message says so.
 | Setting | What it does |
 | --- | --- |
 | Drive folder | Where the drive lives. Default: `%USERPROFILE%\OpenCfDrive`. |
+| Name | The drive's name in Explorer's navigation pane. Leave it empty for the default: **OpenCfDrive**, or **OpenCfDrive - *folder name*** for a folder with another name. Changing it restarts the sync service, which renames the drive in place. A name can't start with `@`, because Windows refuses it. |
 | rclone remote | The remote to show, such as `myremote:` or `myremote:backup`. |
 | rclone | **OpenCfDrive runs it** (the default), or **I run rclone rcd myself** at the address you give. |
 | rclone program | A specific `rclone.exe`. Leave it empty to use the one on `PATH`, or else the downloaded copy. |
@@ -269,9 +270,13 @@ already downloaded.
   the server instead.
 - **Files are downloaded when opened.** **Free up space** removes the local copy
   and keeps the file online. **Always keep on this device** downloads it and
-  keeps it local. On a folder, both apply to everything inside. Freeing up
-  space on a file with an edit that hasn't been uploaded yet uploads the edit
-  first, so it isn't lost.
+  keeps it local: when the file changes on the server, the new version is
+  downloaded by itself, and the old one stays until it's here. These downloads
+  leave 1 GB of your disk free: a file that doesn't fit is downloaded once there
+  is room, and the app tells you so. On a folder, both
+  apply to everything inside, and keeping a folder also downloads what is added
+  to it on the server. Freeing up space on a file with an edit that hasn't been
+  uploaded yet uploads the edit first, so it isn't lost.
 
 ## Offline
 
@@ -297,6 +302,7 @@ copy changed in the meantime. In that case:
 | On the server | Here | What happens |
 | --- | --- | --- |
 | changed | edited, not sent yet | Both are kept. The server's version keeps the name. Your version is saved as `name (conflicted copy 2026-11-03 175504).ext`, using the time of your edit, and that copy is uploaded too. A name too long for Windows to take the tag is shortened at its end to make room. If the remote keeps content hashes and both sides now hold the same content, it's not a conflict: the file is simply in sync. |
+| changed, and the file is set to **Always keep on this device** | edited, not sent yet | As above, but the file keeps your version until the server's is downloaded. If that download fails, the file shows as not synced until it works. |
 | deleted | edited, not sent yet | Your file is kept and uploaded again. |
 | folder deleted | files inside edited, not sent yet | Those files and their folders are kept and uploaded again. Everything else in the folder is removed. |
 | changed | deleted | Your delete isn't sent, and the server's version comes back. |

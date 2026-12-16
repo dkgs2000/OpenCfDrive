@@ -203,7 +203,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S41`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S42`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -230,6 +230,8 @@ Explorer does, and expects the local side to match:
 - "Always keep on this device" on a 300 MB server file: one request for the
   whole file, streamed in 4 MB chunks, byte-exact, and the service's memory
   stays far below the file size
+- the server changes a file set to "Always keep on this device" and adds one to
+  a kept folder: both are downloaded without being opened, and stay kept (S41)
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the
@@ -298,7 +300,7 @@ drive, after which the server is expected to match:
   lists it and brings the change (S36)
 - such a folder, marked by a run and read again (opened, or F5 in Explorer),
   shows what is on this PC at once and what the server added once its
-  background listing ends, without "sync now" (S41)
+  background listing ends, without "sync now" (S42)
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one

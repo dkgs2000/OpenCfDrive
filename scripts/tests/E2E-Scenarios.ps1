@@ -417,7 +417,8 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 
 # Counts what the client did: every call it made to rclone (from rclone's own
 # debug log, so nothing the client leaves unlogged is missed), plus the bytes
-# Windows asked it to download and any error it logged.
+# Windows asked it to download, those of a kept file's new version (which it
+# downloads by itself) and any error it logged.
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
@@ -451,9 +452,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 
     foreach ($line in ($ServiceLog -split "`r?`n")) {
         $text = $line.Trim()
-        if ($text -match "FETCH_DATA '[^']*' (for .+ )?offset=\d+ length=(?<length>\d+)") {
+        if ($text -match "FETCH_DATA '[^']*' (for .+ )?offset=\d+ length=(?<length>\d+)|downloading the new version, length=(?<length>\d+)") {
             $activity.DownloadBytes += [long]$Matches['length']
-        } elseif ($text -match "FETCH_DATA failed|propagation failed|Upload failed|reported failure|handler failed|Could not delete remote|Skipped upload|remote listing failed") {
+        } elseif ($text -match "FETCH_DATA failed|but could not be downloaded|propagation failed|Upload failed|reported failure|handler failed|Could not delete remote|Skipped upload|remote listing failed") {
             $activity.Errors++
         } else {
             continue
@@ -1052,48 +1053,6 @@ function Get-E2EScenarios {
             Assert-Local "s36-dir/f.txt" "s36-version-two"
         }
 
-        # The case of a change made from another PC: a folder holding a
-        # downloaded file is kept current by sync runs, less and less often
-        # while it does not change (S36). Read again (opened, or refreshed in
-        # Explorer) once its listing is older than the relist age, it shows
-        # what is on this PC at once and is listed in the background, and
-        # what the server added shows without "sync now". (The E2E's relist
-        # age is 0: every full run marks every listed folder.)
-        New-E2EScenario "S41" "a folder holding a downloaded file, read again, shows what the server added without sync now" -Budget @{ DownloadBytes = 4 } -CloudOnly {
-            Set-RemoteFile "s41-dir/f.txt" "s41"
-            Wait-Local "" { Test-Local "s41-dir" } "s41-dir did not appear locally."
-            Wait-Local "s41-dir" { Test-Local "s41-dir/f.txt" } "s41-dir\f.txt did not appear locally."
-            Assert-Local "s41-dir/f.txt" "s41"
-            # Holding a downloaded file now, it is listed by "sync now", and
-            # then not due for a while.
-            Sync-Remote
-            Set-RemoteFile "s41-dir/g.txt" "g"
-            $from = Get-LogLength $script:E2ERcloneLog
-            Sync-Scheduled
-            if (@(Get-RcloneListings $from "s41-dir").Count -gt 0) { throw "The scheduled run listed s41-dir, which was not due." }
-            # Read from its parent's entry, so it does not read the folder.
-            if (-not (Test-OnlineOnlyFolder "s41-dir")) { throw "s41-dir, which holds a downloaded file, was not marked to be listed when next read." }
-
-            $serviceFrom = Get-LogLength $script:E2EServiceLog
-            $clock = [System.Diagnostics.Stopwatch]::StartNew()
-            Update-LocalFolder "s41-dir"
-            $readMs = $clock.ElapsedMilliseconds
-            if (Test-OnlineOnlyFolder "s41-dir") { throw "Read again, s41-dir was left to be listed." }
-            $added = Get-LocalPath "s41-dir/g.txt"
-            if (-not (Wait-ForAttributes $added { Test-Path -LiteralPath $added } -NotifyFilter FileName -EventName Created -TimeoutSeconds 20)) {
-                throw "s41-dir\g.txt, added on the server, did not show after s41-dir was read again."
-            }
-            Write-E2ELog "  s41-dir read again in $readMs ms; g.txt shown after $($clock.ElapsedMilliseconds) ms"
-            $listings = @(Get-RcloneListings $from "s41-dir")
-            if ($listings.Count -ne 1) { throw "s41-dir was listed $($listings.Count) times after being read again; once is enough." }
-            $log = Read-LogSlice $script:E2EServiceLog $serviceFrom (Get-LogLength $script:E2EServiceLog)
-            if ($log -notmatch "Listing 's41-dir' ended after Windows had its answer from this PC -> 1 new, handed out as placeholders: g\.txt\.") {
-                throw "The service did not log that s41-dir's background listing handed out g.txt."
-            }
-            Assert-Local "s41-dir/g.txt" "g"
-            Assert-Local "s41-dir/f.txt" "s41"
-        }
-
         # On S3 each file's time costs a request (a HEAD) and the MD5 tells
         # what changed, so a folder is listed without times the first time it
         # is opened too: a big folder opens as fast as its listing. Its files
@@ -1112,6 +1071,78 @@ function Get-E2EScenarios {
                 $shown = (Get-Item -LiteralPath (Get-LocalPath "s40-dir/$name") -Force).LastWriteTimeUtc
                 if ($shown.Year -lt 2000) { throw "s40-dir\$name shows $shown as its time." }
             }
+        }
+
+        # "Always keep on this device": the server's new version replaces the
+        # old one only once it is here, and nothing has to open the file for
+        # it. What the server adds to a kept folder is downloaded as well.
+        New-E2EScenario "S41" "server updates a file that is always kept on this device, and adds one to a kept folder" -Budget (Get-Budget @{ DownloadBytes = 34 } -HashesLocal) -CloudOnly {
+            Set-RemoteFile "s41-dir/kept.txt" "s41-v1"
+            Wait-Local "" { Test-Local "s41-dir" } "s41-dir did not appear locally."
+            Wait-Local "s41-dir" { Test-Local "s41-dir/kept.txt" } "s41-dir\kept.txt did not appear locally."
+            $pinned = 0x00080000
+            $recall = 0x00400000
+            # By attributes and size alone: reading the file would download it.
+            $isHere = {
+                param([string]$Relative, [int]$Length)
+                $item = Get-Item -LiteralPath (Get-LocalPath $Relative) -Force -ErrorAction SilentlyContinue
+                $item -and $item.Length -eq $Length -and ([int]$item.Attributes -band $recall) -eq 0
+            }
+            $kept = Get-LocalPath "s41-dir/kept.txt"
+            & attrib.exe +P $kept | Out-Null
+            & attrib.exe +P (Get-LocalPath "s41-dir") | Out-Null
+            if (-not (Wait-ForAttributes $kept { & $isHere "s41-dir/kept.txt" 6 })) { throw "Always keep on this device did not download s41-dir\kept.txt." }
+
+            Set-RemoteFile "s41-dir/kept.txt" "s41-v2-from-the-server"
+            Wait-Local "s41-dir" { & $isHere "s41-dir/kept.txt" 22 } "The kept file did not get the server's new version."
+            if (([int](Get-Item -LiteralPath $kept -Force).Attributes -band $pinned) -eq 0) { throw "s41-dir\kept.txt is not kept on this device any more." }
+            Assert-Local "s41-dir/kept.txt" "s41-v2-from-the-server"
+
+            Set-RemoteFile "s41-dir/new.txt" "s41-v1"
+            Wait-Local "s41-dir" { & $isHere "s41-dir/new.txt" 6 } "The file the server added to a kept folder was not downloaded."
+            Assert-Local "s41-dir/new.txt" "s41-v1"
+        }
+
+        # The case of a change made from another PC: a folder holding a
+        # downloaded file is kept current by sync runs, less and less often
+        # while it does not change (S36). Read again (opened, or refreshed in
+        # Explorer) once its listing is older than the relist age, it shows
+        # what is on this PC at once and is listed in the background, and
+        # what the server added shows without "sync now". (The E2E's relist
+        # age is 0: every full run marks every listed folder.)
+        New-E2EScenario "S42" "a folder holding a downloaded file, read again, shows what the server added without sync now" -Budget @{ DownloadBytes = 4 } -CloudOnly {
+            Set-RemoteFile "s42-dir/f.txt" "s42"
+            Wait-Local "" { Test-Local "s42-dir" } "s42-dir did not appear locally."
+            Wait-Local "s42-dir" { Test-Local "s42-dir/f.txt" } "s42-dir\f.txt did not appear locally."
+            Assert-Local "s42-dir/f.txt" "s42"
+            # Holding a downloaded file now, it is listed by "sync now", and
+            # then not due for a while.
+            Sync-Remote
+            Set-RemoteFile "s42-dir/g.txt" "g"
+            $from = Get-LogLength $script:E2ERcloneLog
+            Sync-Scheduled
+            if (@(Get-RcloneListings $from "s42-dir").Count -gt 0) { throw "The scheduled run listed s42-dir, which was not due." }
+            # Read from its parent's entry, so it does not read the folder.
+            if (-not (Test-OnlineOnlyFolder "s42-dir")) { throw "s42-dir, which holds a downloaded file, was not marked to be listed when next read." }
+
+            $serviceFrom = Get-LogLength $script:E2EServiceLog
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            Update-LocalFolder "s42-dir"
+            $readMs = $clock.ElapsedMilliseconds
+            if (Test-OnlineOnlyFolder "s42-dir") { throw "Read again, s42-dir was left to be listed." }
+            $added = Get-LocalPath "s42-dir/g.txt"
+            if (-not (Wait-ForAttributes $added { Test-Path -LiteralPath $added } -NotifyFilter FileName -EventName Created -TimeoutSeconds 20)) {
+                throw "s42-dir\g.txt, added on the server, did not show after s42-dir was read again."
+            }
+            Write-E2ELog "  s42-dir read again in $readMs ms; g.txt shown after $($clock.ElapsedMilliseconds) ms"
+            $listings = @(Get-RcloneListings $from "s42-dir")
+            if ($listings.Count -ne 1) { throw "s42-dir was listed $($listings.Count) times after being read again; once is enough." }
+            $log = Read-LogSlice $script:E2EServiceLog $serviceFrom (Get-LogLength $script:E2EServiceLog)
+            if ($log -notmatch "Listing 's42-dir' ended after Windows had its answer from this PC -> 1 new, handed out as placeholders: g\.txt\.") {
+                throw "The service did not log that s42-dir's background listing handed out g.txt."
+            }
+            Assert-Local "s42-dir/g.txt" "g"
+            Assert-Local "s42-dir/f.txt" "s42"
         }
 
         # ---------------- client side -> server ----------------

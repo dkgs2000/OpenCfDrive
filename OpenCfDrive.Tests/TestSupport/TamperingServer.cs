@@ -24,6 +24,7 @@ internal sealed class TamperingServer : IDisposable
     private int _refuse;
     private readonly ConcurrentDictionary<string, byte> _refused = new(StringComparer.Ordinal);
     private volatile TaskCompletionSource? _hold;
+    private volatile TaskCompletionSource? _holdDownloads;
 
     public TamperingServer(string target)
     {
@@ -105,6 +106,17 @@ internal sealed class TamperingServer : IDisposable
     public void Hold() => _hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public void Release() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
+
+    /// <summary>The files downloaded (GET), in order.</summary>
+    public ConcurrentQueue<string> Downloads { get; } = new();
+
+    /// <summary>The first download held by <see cref="HoldDownloads"/> got here.</summary>
+    public TaskCompletionSource DownloadHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Downloads are not answered until <see cref="ReleaseDownloads"/>.</summary>
+    public void HoldDownloads() => _holdDownloads = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void ReleaseDownloads() => Interlocked.Exchange(ref _holdDownloads, null)?.TrySetResult();
 
     private async Task AcceptAsync()
     {
@@ -230,6 +242,16 @@ internal sealed class TamperingServer : IDisposable
                 Interlocked.CompareExchange(ref _refuseLookups, 3, 2);
             }
 
+            if (request.HttpMethod == "GET")
+            {
+                Downloads.Enqueue(path);
+                if (_holdDownloads is { } hold)
+                {
+                    DownloadHeld.TrySetResult();
+                    await hold.Task.ConfigureAwait(false);
+                }
+            }
+
             if (request.HttpMethod == "DELETE")
             {
                 Deletes.Enqueue(path);
@@ -322,6 +344,7 @@ internal sealed class TamperingServer : IDisposable
     public void Dispose()
     {
         Release();
+        ReleaseDownloads();
         _listener.Close();
         _http.Dispose();
     }
