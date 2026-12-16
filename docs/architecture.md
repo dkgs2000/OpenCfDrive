@@ -198,10 +198,6 @@ The invariants below spell out how.
   size is given again when a file is marked in sync after an upload and when
   it is freed, as Nextcloud does (`EditedPlaceholderContractTest`; the E2E
   scenarios C25, C29 and S25 fail without it).
-- **"Always keep on this device" downloads through a handle without data
-  access.** A write handle is refused while a program has the file open
-  sharing reads only, and refuses such a program for a moment after the file
-  already shows as downloaded (`HydratePlaceholderContractTest`).
 - **A file set to "Always keep on this device" is on this PC all the while,
   also when the server changes it.** Windows refuses to drop a pinned file's
   data, even to replace it (0x80070188), and other files become online-only
@@ -211,11 +207,30 @@ The invariants below spell out how.
   that keeps other programs out, the file is compared with what it was, unpinned,
   given the new size and time, pinned again and filled from that download, so
   the server isn't needed any more. If the download fails, the old version stays
-  and it is tried again, after the same waits as an upload. If a program has the
+  and it is tried again, after the same waits as an upload; that is told once,
+  not at each try. Another version than the one that failed doesn't wait. A file
+  that changes on the server while it is downloaded is downloaded again at once,
+  up to 3 times, and isn't told as a failure (as Nextcloud's "File has changed
+  since discovery" and its follow-up syncs). If a program has the
   file open, the download is kept for the next try. Kept is what is pinned
   itself or, unless it was freed up on its own, in a pinned folder. A file kept
   but not here (added by the server to a kept folder, or a download that failed)
   is downloaded by the next run.
+- **The downloads the client starts itself leave 1000 MB free** (`DiskSpace`,
+  Nextcloud's limit), on the drive's disk and on the state database's, counting
+  what the new versions under way are still to write. A file there is no room for
+  is told once, and looked at again by every run. What a program or Explorer asks
+  Windows for isn't held back.
+- **An edit of a kept file that the server changed too waits for the server's
+  version,** as in Nextcloud, and then becomes a conflict copy. If that version
+  can't be downloaded, the copy is made and uploaded right away, so the edit
+  isn't only on this PC. That is once for each failed try, not for each save.
+  Until the server's version is in place the file says it waits to upload, or why
+  it can't be synced.
+- **"Always keep on this device" downloads through a handle without data
+  access.** A write handle is refused while a program has the file open
+  sharing reads only, and refuses such a program for a moment after the file
+  already shows as downloaded (`HydratePlaceholderContractTest`).
 - **Local changes are sent in one plan per sync run, as Nextcloud's sync runs
   do.** Nothing is sent the moment it is reported. Cloud Files'
   `NOTIFY_DELETE` / `NOTIFY_RENAME` and the file watcher only record what

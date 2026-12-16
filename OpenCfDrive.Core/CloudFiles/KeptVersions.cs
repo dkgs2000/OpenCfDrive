@@ -17,6 +17,14 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// </param>
 internal sealed class KeptVersions(string folder)
 {
+    /// <summary>The room on the disk a folder is on (<see cref="DiskSpace.Of"/>; tests give their own).</summary>
+    public Func<string, DiskSpace.Room?> RoomOf { get; set; } = DiskSpace.Of;
+
+    // What the downloads under way are still to write. Checked and taken
+    // under the lock, so that two do not count on the same room.
+    private readonly object _room = new();
+    private long _coming;
+
     /// <summary>What tells one version of a file from another, as the server lists it.</summary>
     public sealed record Version(long Size, DateTimeOffset? ModifiedUtc, string? Hash)
     {
@@ -39,9 +47,13 @@ internal sealed class KeptVersions(string folder)
     /// Downloads a version. It counts as here only once all of it is, and
     /// <paramref name="check"/> has not thrown.
     /// </summary>
+    /// <param name="localPath">The file it is for, which is <paramref name="replaces"/> bytes now: there has to be room there too.</param>
+    /// <exception cref="NotEnoughSpaceException">It would fill a disk; nothing was downloaded.</exception>
     public async Task DownloadAsync(
         string remotePath,
         Version version,
+        string localPath,
+        long replaces,
         Func<CancellationToken, Task<Stream>> open,
         Action<long> received,
         Func<string, Task> check,
@@ -51,6 +63,14 @@ internal sealed class KeptVersions(string folder)
         Drop(remotePath);
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, Guid.NewGuid().ToString("N"));
+        var size = Math.Max(0, version.Size);
+        var toCome = size;
+        lock (_room)
+        {
+            CheckRoom((folder, size), (Path.GetDirectoryName(localPath)!, size - replaces));
+            _coming += toCome;
+        }
+
         try
         {
             await using (var source = await open(cancellationToken).ConfigureAwait(false))
@@ -61,15 +81,18 @@ internal sealed class KeptVersions(string folder)
                 while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
                 {
                     await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    var arrived = Math.Min(read, toCome);
+                    toCome -= arrived;
+                    Interlocked.Add(ref _coming, -arrived);
                     received(read);
                 }
             }
 
             // (A size below zero: the server has none to say, as for a Google document.)
-            var size = new FileInfo(path).Length;
-            if (version.Size >= 0 && size != version.Size)
+            var sent = new FileInfo(path).Length;
+            if (version.Size >= 0 && sent != version.Size)
             {
-                throw new IOException($"The server sent {size} bytes instead of {version.Size}.");
+                throw new IOException($"The server sent {sent} bytes instead of {version.Size}.");
             }
 
             await check(path).ConfigureAwait(false);
@@ -79,6 +102,33 @@ internal sealed class KeptVersions(string folder)
         {
             Delete(path);
             throw;
+        }
+        finally
+        {
+            Interlocked.Add(ref _coming, -toCome);
+        }
+    }
+
+    /// <summary>
+    /// Refuses what would leave less than <see cref="DiskSpace.Reserve"/> on a
+    /// disk, counting what the downloads under way are still to write, as
+    /// Nextcloud does before each download. What Windows can't tell the room
+    /// of is let through.
+    /// </summary>
+    public void CheckRoom(params (string Folder, long Bytes)[] needs)
+    {
+        var disks = needs
+            .Select(need => (Room: RoomOf(need.Folder), need.Bytes))
+            .Where(need => need.Room is not null)
+            .GroupBy(need => need.Room!.Volume, StringComparer.OrdinalIgnoreCase);
+        foreach (var disk in disks)
+        {
+            var room = disk.First().Room!;
+            var needed = disk.Sum(need => need.Bytes);
+            if (needed > 0 && room.Free - Volatile.Read(ref _coming) - needed < DiskSpace.Reserve)
+            {
+                throw new NotEnoughSpaceException(room, needed);
+            }
         }
     }
 

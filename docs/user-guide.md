@@ -271,7 +271,9 @@ already downloaded.
 - **Files are downloaded when opened.** **Free up space** removes the local copy
   and keeps the file online. **Always keep on this device** downloads it and
   keeps it local: when the file changes on the server, the new version is
-  downloaded by itself, and the old one stays until it's here. On a folder, both
+  downloaded by itself, and the old one stays until it's here. These downloads
+  leave 1 GB of your disk free: a file that doesn't fit is downloaded once there
+  is room, and the app tells you so. On a folder, both
   apply to everything inside, and keeping a folder also downloads what is added
   to it on the server. Freeing up space on a file with an edit that hasn't been
   uploaded yet uploads the edit first, so it isn't lost.
@@ -300,6 +302,7 @@ copy changed in the meantime. In that case:
 | On the server | Here | What happens |
 | --- | --- | --- |
 | changed | edited, not sent yet | Both are kept. The server's version keeps the name. Your version is saved as `name (conflicted copy 2026-11-03 175504).ext`, using the time of your edit, and that copy is uploaded too. A name too long for Windows to take the tag is shortened at its end to make room. If the remote keeps content hashes and both sides now hold the same content, it's not a conflict: the file is simply in sync. |
+| changed, and the file is set to **Always keep on this device** | edited, not sent yet | As above, once the server's version is downloaded. If that fails, your conflict copy is made and uploaded at once, and the file shows as not synced until the download works. |
 | deleted | edited, not sent yet | Your file is kept and uploaded again. |
 | folder deleted | files inside edited, not sent yet | Those files and their folders are kept and uploaded again. Everything else in the folder is removed. |
 | changed | deleted | Your delete isn't sent, and the server's version comes back. |
