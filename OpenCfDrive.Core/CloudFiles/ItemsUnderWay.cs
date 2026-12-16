@@ -1,17 +1,20 @@
 namespace OpenCfDrive.Core.CloudFiles;
 
 /// <summary>
-/// The folders one run sends something from, each with its items not done yet.
-/// Explorer shows a folder as syncing while an item directly in it is not in
-/// sync, and looks at it again only when told: marking the last item in sync
-/// raises no change of the folder, so its arrows stayed until a refresh (seen
-/// on Windows 11, with uploads that took a few seconds). It is told once per
-/// folder, when the last of its items is done, not once per item: until then
-/// the folder really is syncing, and a folder of thousands of files would
-/// have Explorer look at it thousands of times.
+/// The files and folders one run sends, and when Explorer is told to look at
+/// them again (seen on Windows 11):
+/// - Each item, once it is done. In a window opened from the drive's entry in
+///   the navigation pane, a file kept its arrows after its upload until a
+///   refresh: there, marking it in sync changes nothing Explorer sees. (A
+///   window opened by the folder's path does see it.)
+/// - The folder it is in, once the last of its items is done. Explorer shows a
+///   folder as syncing while an item directly in it is not in sync, and
+///   marking that item raises no change of the folder. Once per folder, not
+///   per item: until then it really is syncing, and a folder of thousands of
+///   files would be looked at thousands of times.
 /// </summary>
-/// <param name="tell">Told the folder's path, outside the lock.</param>
-internal sealed class FoldersUnderWay(Action<string> tell)
+/// <param name="tell">Told the item's or the folder's path, outside the lock.</param>
+internal sealed class ItemsUnderWay(Action<string> tell)
 {
     private readonly object _gate = new();
 
@@ -39,8 +42,8 @@ internal sealed class FoldersUnderWay(Action<string> tell)
     }
 
     /// <summary>
-    /// The step is done, the item sent or failed. One that was not added (it
-    /// had nothing to send) says nothing about its folder.
+    /// The step is done, the item sent or failed. Nothing is told of one that
+    /// was not added: it had nothing to send.
     /// </summary>
     public void Done(string localPath)
     {
@@ -49,6 +52,7 @@ internal sealed class FoldersUnderWay(Action<string> tell)
             return;
         }
 
+        bool last;
         lock (_gate)
         {
             if (!_left.TryGetValue(folder, out var items) || !items.TryGetValue(localPath, out var steps))
@@ -63,14 +67,17 @@ internal sealed class FoldersUnderWay(Action<string> tell)
             }
 
             items.Remove(localPath);
-            if (items.Count > 0)
+            last = items.Count == 0;
+            if (last)
             {
-                return;
+                _left.Remove(folder);
             }
-
-            _left.Remove(folder);
         }
 
-        tell(folder);
+        tell(localPath);
+        if (last)
+        {
+            tell(folder);
+        }
     }
 }

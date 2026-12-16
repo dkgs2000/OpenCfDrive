@@ -233,8 +233,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </param>
     /// <param name="driveName">The drive's name in Explorer, or null for the default.</param>
     /// <param name="itemChanged">
-    /// Tells Explorer to look at a folder's own sync state again, once what was
-    /// to be sent from it is (default <see cref="ShellNotify.ItemChanged"/>).
+    /// Tells Explorer to look at the sync state of a file or folder again, once
+    /// it is sent, or what was in it is (default <see cref="ShellNotify.ItemChanged"/>).
     /// </param>
     public CloudSyncEngine(
         string syncRootPath,
@@ -1281,13 +1281,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         SetWaiting(0);
 
-        // Explorer shows a folder as syncing until what is sent from it is
-        // done, and is told then (in mock mode it shows no states).
-        var underWay = new FoldersUnderWay(folder =>
+        // Explorer shows an item, and the folder it is in, as syncing until it
+        // is told that they are done (in mock mode it shows no states).
+        var underWay = new ItemsUnderWay(path =>
         {
             if (!IsSimulated)
             {
-                _itemChanged(folder);
+                _itemChanged(path);
             }
         });
 

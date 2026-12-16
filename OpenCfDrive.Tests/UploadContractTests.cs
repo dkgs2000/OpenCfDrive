@@ -945,13 +945,13 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Explorer shows a folder as syncing while a file in it is not in sync,
-    /// and does not look at it again by itself: it kept the arrows after the
-    /// upload until it was refreshed. It is told of the folder once, after the
-    /// last of its files is in sync.
+    /// Explorer keeps showing a file as syncing after its upload, in a window
+    /// opened from the navigation pane, and the folder it is in, until it is
+    /// told to look again. It is told of each file once that is in sync, and
+    /// of the folder once, after the last of them.
     /// </summary>
     [SkippableFact]
-    public async Task AFolder_IsToldToExplorer_OnceTheLastOfItsFilesIsInSync()
+    public async Task EachFileSent_IsToldToExplorer_OnceInSync_AndItsFolderAfterTheLast()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -971,15 +971,19 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Run($"/c move \"{outside}\" \"{folder}\"");
         await server.Held.Task.WaitAsync(Timeout);
 
-        // The server has the folder, and what the folder above showed for it
-        // is settled; its files are on their way.
-        Assert.Equal([drive.Root], drive.ItemsTold.Select(told => told.Path));
+        // The server has the folder, which was all there was to send from the
+        // one above; its files are on their way.
+        Assert.Equal([folder, drive.Root], drive.ItemsTold.Select(told => told.Path));
+        Assert.True(drive.ItemsTold.First().InSync, "The new folder was told before it was in sync.");
 
         server.Release();
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // starts after the run that sends them
 
-        Assert.Equal([drive.Root, folder], drive.ItemsTold.Select(told => told.Path));
-        Assert.Equal(["a.txt", "b.txt"], drive.ItemsTold.Last().InSync);
+        var told = drive.ItemsTold.Skip(2).ToList();
+        Assert.Equal(
+            [(Path.Combine(folder, "a.txt"), true), (Path.Combine(folder, "b.txt"), true)],
+            told.Take(2).Select(item => (item.Path, item.InSync)).Order());
+        Assert.Equal([folder], told.Skip(2).Select(item => item.Path));
         Assert.Empty(drive.Problems);
     }
 
@@ -1060,8 +1064,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>The folders Explorer was told changed.</summary>
         public ConcurrentQueue<string> Told { get; } = new();
 
-        /// <summary>The folders whose own sync state Explorer was told to look at again, and the files in them in sync by then.</summary>
-        public ConcurrentQueue<(string Path, string[] InSync)> ItemsTold { get; } = new();
+        /// <summary>The files and folders whose sync state Explorer was told to look at again, and whether they were in sync by then.</summary>
+        public ConcurrentQueue<(string Path, bool InSync)> ItemsTold { get; } = new();
 
         public string PathOf(string name) => Path.Combine(Root, name);
 
@@ -1085,15 +1089,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             await Engine.SyncNowAsync().WaitAsync(Timeout);
         }
 
-        private void ItemTold(string path)
-        {
-            var placeholders = new CloudPlaceholderService();
-            ItemsTold.Enqueue((path, Directory.GetFiles(path)
-                .Where(file => placeholders.QueryState(file).InSync)
-                .Select(file => Path.GetFileName(file))
-                .Order(StringComparer.Ordinal)
-                .ToArray()));
-        }
+        private void ItemTold(string path) =>
+            ItemsTold.Enqueue((path, new CloudPlaceholderService().QueryState(path).InSync));
 
         public Task StopAsync() => Engine.DisposeAsync().AsTask();
 

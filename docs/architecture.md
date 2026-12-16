@@ -215,17 +215,22 @@ The invariants below spell out how.
   renames are written to the store's journal (`PendingChanges`) the moment
   they are reported and leave it once they reached the server, so one made
   just before the service stops, or while offline, still reaches the server.
-- **Explorer is told when there is nothing more to send from a folder.** It
-  shows a folder as syncing (arrows) while an item directly in it is not in
-  sync, but marking the last one in sync raises no change of the folder, so
-  the arrows stayed until a refresh whenever the upload took a few seconds.
-  The run sends `SHCNE_UPDATEITEM` for a folder once the last of its items in
-  the plan is done (`FoldersUnderWay`): once per folder, not per file, as the
-  folder really is syncing until then. A state written on an item (waiting to
-  upload, or cleared) raises no change either, so Explorer is told of the item
-  after each, as Microsoft's CloudMirror sample does. The message has Explorer
-  look at the item alone: it does not have a folder listed. Nextcloud sends
-  none of these for files in a Cloud Files folder.
+- **Explorer is told of each item once it is sent, and of its folder after the
+  last one** (`ItemsUnderWay`, `SHCNE_UPDATEITEM`). Marking an item in sync
+  is not enough, so the arrows stayed until a refresh:
+  - on the file, in a window opened from the drive's entry in the navigation
+    pane (`::{NamespaceCLSID}\...`). Only a window opened by the
+    folder's path sees the mark, so a test that opens the path proves nothing
+    here.
+  - on the folder, which Explorer shows as syncing while an item directly in
+    it is not in sync, when the upload took a few seconds. It is told once per
+    folder, not per item, as it really is syncing until then.
+
+  A state written on an item (waiting to upload, or cleared) raises no change
+  either, so Explorer is told of the item after each, as Microsoft's
+  CloudMirror sample does. The message has Explorer look at the item alone: it
+  does not have a folder listed. Nextcloud sends none of these for files in a
+  Cloud Files folder.
 - **Deletes and renames must be acknowledged.** `NOTIFY_DELETE` and
   `NOTIFY_RENAME` arrive *before* the operation, and the platform holds it until
   the provider answers `ACK_DELETE` / `ACK_RENAME`; without that the user's

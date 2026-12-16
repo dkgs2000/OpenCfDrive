@@ -35,7 +35,7 @@ public static class ShellNotify
     /// Explorer looks at the file or folder <paramref name="path"/> itself
     /// again, its sync state included, where a window shows it; not at what is
     /// in it, so no folder is listed for it. Returns without waiting for it.
-    /// See <see cref="FoldersUnderWay"/> and <see cref="ShellItemStateWriter"/>.
+    /// See <see cref="ItemsUnderWay"/> and <see cref="ShellItemStateWriter"/>.
     /// </summary>
     public static void ItemChanged(string path) =>
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path, IntPtr.Zero);
