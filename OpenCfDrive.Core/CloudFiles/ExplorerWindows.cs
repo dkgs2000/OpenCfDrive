@@ -72,19 +72,33 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
                 return;
             }
 
-            try
+            // Explorer that was started again does not know what the last one
+            // was asked: from the start then, at once.
+            var startedAgain = _shell is not null;
+            while (true)
             {
-                FindWindows();
-                _failed = false;
-            }
-            catch (Exception ex) when (IsComFailure(ex))
-            {
-                // Explorer ended or was started again: from the start next time.
-                Forget();
-                if (!_failed)
+                try
                 {
-                    _failed = true;
-                    log?.Invoke($"Explorer does not say which folders it shows ({ex.Message}); it is asked again.");
+                    FindWindows();
+                    _failed = false;
+                    return;
+                }
+                catch (Exception ex) when (IsComFailure(ex))
+                {
+                    Forget();
+                    if (startedAgain && GetShellWindow() != IntPtr.Zero)
+                    {
+                        startedAgain = false;
+                        continue;
+                    }
+
+                    if (!_failed)
+                    {
+                        _failed = true;
+                        log?.Invoke($"Explorer does not say which folders it shows ({ex.Message}); it is asked again.");
+                    }
+
+                    return;
                 }
             }
         }
@@ -111,23 +125,40 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
             }
 
             var window = known.FirstOrDefault(w => !w.Closed && ReferenceEquals(w.Browser, browser));
+            var isNew = window is null;
             if (window is null)
             {
                 window = new Window(browser, Tell);
                 try
                 {
                     window.Events = Connection.To(browser, typeof(DWebBrowserEvents2).GUID, window);
-                    window.Folder = window.AskFolder();
                 }
                 catch (Exception ex) when (IsComFailure(ex))
                 {
                     continue; // Closed as it was looked at, or no folder window.
                 }
-
-                opened.Add(window);
             }
 
             found.Add(window);
+            if (!window.HasTold)
+            {
+                try
+                {
+                    window.AskFolder();
+                    isNew = true;
+                }
+                catch (Exception ex) when (IsComFailure(ex))
+                {
+                    // Still opening: it tells once it has, or is asked next time.
+                }
+            }
+
+            // Also one that told by itself just now: it was not among the
+            // windows yet.
+            if (isNew)
+            {
+                opened.Add(window);
+            }
         }
 
         _windows = found;
@@ -158,7 +189,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
             do
             {
                 wanted = Volatile.Read(ref _findsWanted);
-                Find();
+                Quietly(Find);
             }
             while (Interlocked.CompareExchange(ref _findsWanted, 0, wanted) != wanted);
         });
@@ -168,7 +199,20 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
     {
         if (folder is not null && !_disposed)
         {
-            ThreadPool.QueueUserWorkItem(_ => Shown?.Invoke(folder, refreshed));
+            ThreadPool.QueueUserWorkItem(_ => Quietly(() => Shown?.Invoke(folder, refreshed)));
+        }
+    }
+
+    /// <summary>On a thread of the pool, where what is thrown would end the service.</summary>
+    private void Quietly(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"Following the folders Explorer shows failed: {ex.Message}");
         }
     }
 
@@ -194,7 +238,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
         if (!_disposed)
         {
             _disposed = true;
-            ThreadPool.QueueUserWorkItem(_ => Find());
+            ThreadPool.QueueUserWorkItem(_ => Quietly(Find));
         }
     }
 
@@ -229,24 +273,50 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     private sealed class Window(object browser, Action<string?, bool> tell) : DWebBrowserEvents2
     {
+        /// <summary>Held for a moment only, and never while the window is asked something: it waits for what it tells.</summary>
+        private readonly object _telling = new();
+
         private bool _wentSomewhere;
+        private volatile string? _folder;
+        private volatile bool _hasTold;
 
         public object Browser { get; } = browser;
 
         public Connection? Events { get; set; }
 
-        /// <summary>The folder it shows; null when that is none.</summary>
-        public volatile string? Folder;
+        /// <summary>The folder it shows; null when that is none, or not known yet.</summary>
+        public string? Folder => _folder;
+
+        /// <summary>It said where it is, by itself or asked.</summary>
+        public bool HasTold => _hasTold;
 
         public volatile bool Closed;
 
-        /// <summary>Asked of the window: what it shows as it is found.</summary>
-        public string? AskFolder() =>
-            FolderFrom(Get(Get(Get(Get(Browser, "Document"), "Folder"), "Self"), "Path") as string);
+        /// <summary>Asks the window what it shows. What it tells by itself meanwhile is newer, and stays.</summary>
+        public void AskFolder()
+        {
+            var folder = FolderFrom(Get(Get(Get(Get(Browser, "Document"), "Folder"), "Self"), "Path") as string);
+            lock (_telling)
+            {
+                if (!_hasTold)
+                {
+                    IsAt(folder);
+                }
+            }
+        }
+
+        private void IsAt(string? folder)
+        {
+            lock (_telling)
+            {
+                _folder = Closed ? null : folder;
+                _hasTold = true;
+            }
+        }
 
         public void NavigateComplete2(object? browser, ref object? url)
         {
-            Folder = FolderFrom(url as string);
+            IsAt(FolderFrom(url as string));
             _wentSomewhere = true;
         }
 
@@ -259,20 +329,20 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
             var folder = FolderFrom(url as string);
             var refreshed = !_wentSomewhere && folder is not null && string.Equals(folder, Folder, StringComparison.OrdinalIgnoreCase);
             _wentSomewhere = false;
-            Folder = folder;
+            IsAt(folder);
             tell(folder, refreshed);
         }
 
         public void OnQuit()
         {
             Closed = true;
-            Folder = null;
+            IsAt(null);
         }
 
         public void LetGo()
         {
             Closed = true;
-            Folder = null;
+            IsAt(null);
             Events?.End();
             Events = null;
         }

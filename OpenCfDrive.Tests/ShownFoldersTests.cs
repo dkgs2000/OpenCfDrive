@@ -23,7 +23,8 @@ public sealed class ShownFoldersTests : IAsyncLifetime
     {
         _shown = new ShownFolders(
             _windows,
-            folder => folder == Root ? "" : folder.StartsWith(Root + "\\") ? folder[(Root.Length + 1)..].Replace('\\', '/') : null,
+            folder => folder == At("unreadable") ? throw new InvalidOperationException("the store is locked") :
+                folder == Root ? "" : folder.StartsWith(Root + "\\") ? folder[(Root.Length + 1)..].Replace('\\', '/') : null,
             (directory, token) =>
             {
                 var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -271,6 +272,119 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         Look("a").SetResult(true);
         _shown.RunDone();
         OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>Refreshed while it waits for a run, it still waits for that: nothing is asked again and again.</summary>
+    [Fact]
+    public void RefreshedWhileItWaitsForARun_ItIsLookedAtOnce_AfterThat()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(false);
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(Interval);
+        _windows.Refresh(At("a"));
+        _shown.Find();
+        OnlyAMarkerIsLookedAt();
+
+        _shown.RunDone();
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>
+    /// A look waits for another listing, or for a run that deletes a folder of
+    /// many files, before its own listing begins. That the server took long
+    /// is told by that one alone.
+    /// </summary>
+    [Fact]
+    public void TheTimeALookWaitsForItsTurn_IsNotTheServers()
+    {
+        _windows.Open(At("a"));
+        var look = Look("a");
+        _windows.Time.Pass(TimeSpan.FromMinutes(5));
+        _shown.Listed("a", TimeSpan.FromSeconds(0.2));
+        look.SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        Ticks();
+        Look("a").SetResult(true);
+    }
+
+    /// <summary>However long a look took (the PC may have slept meanwhile), the folder has its turn again.</summary>
+    [Fact]
+    public void AfterALookOfHours_TheFolderIsLookedAtWithinHalfAnHour()
+    {
+        _windows.Open(At("a"));
+        var look = Look("a");
+        _windows.Time.Pass(TimeSpan.FromHours(8));
+        look.SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        Assert.Equal(TimeSpan.FromMinutes(30), ShownFolders.LongestApart);
+        _shown.Listed("a", TimeSpan.FromHours(8));
+        _windows.Time.Pass(-TimeSpan.FromHours(8) + ShownFolders.LongestApart - Interval);
+        _shown.Find();
+        OnlyAMarkerIsLookedAt();
+        Ticks();
+        Look("a").SetResult(true);
+    }
+
+    /// <summary>A window that hangs keeps Explorer from answering: the folders known keep their turn.</summary>
+    [Fact]
+    public async Task WhileExplorerHangs_TheFoldersKnownAreLookedAt()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        using var hanging = new ManualResetEventSlim();
+        _windows.Finding = hanging.Wait;
+        _windows.Time.Pass(Interval);
+        var find = Task.Run(_shown.Find);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+        Assert.Equal(Interval, _windows.Time.DueIn);
+
+        // Not asked a second time meanwhile.
+        _windows.Time.Pass(Interval);
+        await Task.Run(_shown.Find).WaitAsync(Timeout);
+        Look("a").SetResult(true);
+        Assert.False(find.IsCompleted);
+        hanging.Set();
+        await find.WaitAsync(Timeout);
+    }
+
+    /// <summary>On the real clock, whose timers can be waited for.</summary>
+    [Fact]
+    public async Task WhileExplorerHangs_ItCanBeStopped()
+    {
+        var windows = new TestWindows();
+        using var hanging = new ManualResetEventSlim();
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shown = new ShownFolders(windows, _ => null, (_, _) => Task.FromResult(true), TimeSpan.FromMilliseconds(20));
+        shown.Find();
+        windows.Finding = () =>
+        {
+            asked.TrySetResult();
+            hanging.Wait();
+        };
+        await asked.Task.WaitAsync(Timeout);
+
+        await shown.DisposeAsync().AsTask().WaitAsync(Timeout);
+
+        Assert.True(windows.Disposed);
+        hanging.Set();
+    }
+
+    /// <summary>Told on a thread of its own, where what is thrown would end the service.</summary>
+    [Fact]
+    public void AFolderThatCannotBeLookedUp_IsLeftOut()
+    {
+        _windows.Open(At("unreadable"));
+        _windows.Close(At("unreadable"));
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
     }
 
     [Fact]

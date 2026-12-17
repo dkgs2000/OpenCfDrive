@@ -200,6 +200,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly SemaphoreSlim _listingGate = new(1, 1);
 
     /// <summary>
+    /// The files a run is sending or is about to (local paths). Not every one
+    /// has a change of its own in <see cref="_changes"/>: the files of a folder
+    /// moved in do not, nor one renamed before it was sent. A look at a folder
+    /// comes beside the uploads, and leaves these alone.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _beingSent = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// How long the first run waits for Explorer to say which folders it
     /// shows. One that hangs holds up no sync.
     /// </summary>
@@ -987,9 +995,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             // A server folder that is on disk as a plain folder (unregistering
             // leaves them so) would never be asked for its contents. Made a
-            // placeholder again, it is listed when it is opened.
+            // placeholder again, it is listed when it is opened. One made or
+            // moved here and not sent yet is left to the run: it makes the
+            // folder a placeholder, and sends what is in it.
             if (item.IsDirectory && Directory.Exists(localPath) && !_placeholders.QueryState(localPath).IsPlaceholder)
             {
+                if (_changes.HasChangeFor(localPath) || _retries.Has(localPath))
+                {
+                    continue;
+                }
+
                 var converted = _placeholders.ConvertToPlaceholder(
                     localPath,
                     CloudPlaceholderService.BuildFileIdentity(remotePath),
@@ -1021,7 +1036,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 // One being sent, or waiting for its next try, is not asked
                 // for again: the server may have it from that upload itself.
-                if (!_changes.HasChangeFor(localPath) && !_retries.Has(localPath))
+                if (!_changes.HasChangeFor(localPath) && !_beingSent.ContainsKey(localPath) && !_retries.Has(localPath))
                 {
                     _changes.Changed(localPath);
                     _itemStates.WaitingToUpload(localPath);
@@ -1464,6 +1479,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 underWay.Done(folder.LocalPath);
             }
 
+            // All of them are known now. Before a folder is listed again.
+            foreach (var upload in uploads)
+            {
+                _beingSent[upload.LocalPath] = 0;
+            }
+
             noListing?.Dispose();
             using var slots = new SemaphoreSlim(ParallelUploads);
             await Task.WhenAll(uploads.Select(async upload =>
@@ -1489,6 +1510,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
                 finally
                 {
+                    _beingSent.TryRemove(upload.LocalPath, out _);
                     slots.Release();
                 }
             })).ConfigureAwait(false);
@@ -1501,6 +1523,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         finally
         {
             noListing?.Dispose();
+            _beingSent.Clear(); // those that did not get their turn
             SetSending(0);
         }
     }
@@ -1790,7 +1813,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // One a window shows is open already, and looked at as it is.
             if ((_listedAt.TryGetValue(directory, out var listedAt) &&
                  DateTimeOffset.UtcNow - listedAt < relistAge) ||
-                _shown?.Contains(directory) == true)
+                _shown?.ContainsFolder(LocalPathOf(directory)) == true)
             {
                 continue;
             }
@@ -2014,27 +2037,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// A look at a folder a window shows (see <see cref="ShownFolders"/>). One
     /// Windows has not had listed yet, or is to list again when it is read, is
-    /// left to that. False, to be asked again after the next run, while a
-    /// rename or delete made in it waits to be sent: what a listing says of
-    /// those is out of date.
+    /// left to that. False, to be asked again after the next run, while
+    /// offline, or while the folder itself (or one above it) was renamed or
+    /// deleted here and that is not sent yet. What was renamed or deleted in
+    /// it is no reason to wait, which could be for as long as a large upload
+    /// takes: the listing leaves those items alone.
     /// </summary>
     private async Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken)
     {
         if (_server is not { IsOnline: true } server)
         {
             _server?.CheckNow();
-            return true;
+            return false;
         }
 
         using (await HoldAsync(_listingGate, cancellationToken).ConfigureAwait(false))
         {
             var localDirectory = LocalPathOf(directory);
-            if (_changes.IsPending(localDirectory) || _changes.IsPendingIn(localDirectory))
+            if (_changes.IsPending(localDirectory))
             {
                 return false;
             }
 
-            if (server.IsOnline && IsListed(localDirectory))
+            if (!server.IsOnline)
+            {
+                return false;
+            }
+
+            if (IsListed(localDirectory))
             {
                 await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
             }
@@ -2283,6 +2313,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (IsEmptyFolderTheServerCannotKeep(record))
         {
+            return;
+        }
+
+        if (_changes.IsPendingIn(record.LocalPath))
+        {
+            _log?.Invoke($"Server deleted folder '{prefix}', but a rename or delete in it is not sent yet; the next listing deletes it.");
             return;
         }
 
@@ -3286,6 +3322,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private bool IsOwnChangeInFlight(string localPath, string remotePath, DateTimeOffset listedAt) =>
         _changes.HasChangeFor(localPath) ||
+        _beingSent.ContainsKey(localPath) ||
         (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2));
 
     /// <summary>

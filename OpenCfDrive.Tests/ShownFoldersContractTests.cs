@@ -7,16 +7,47 @@ using static OpenCfDrive.Tests.UploadContractTests;
 
 namespace OpenCfDrive.Tests;
 
+/// <summary>Tests that change a setting of the whole process: they run when no other does.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class SettingsCollection
+{
+    public const string Name = "Settings of the process";
+}
+
 /// <summary>
 /// A folder a window shows, on a real drive: what changed on the server turns
 /// up when the folder is opened or refreshed, whatever it holds, and nothing
-/// the user does meanwhile is undone by it. No sync run comes to the folder in
-/// these tests: the ones every 30 s leave it out, as nothing changed in it at
-/// the last ones.
+/// the user does meanwhile is undone by it. The sync runs of the interval are
+/// off here, so what turns up does so by the look alone; those that send local
+/// changes are not.
 /// </summary>
-public sealed class ShownFoldersContractTests(ITestOutputHelper output)
+[Collection(SettingsCollection.Name)]
+public sealed class ShownFoldersContractTests : IDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    private readonly ITestOutputHelper output;
+    private readonly Dictionary<string, string?> _settings = [];
+
+    public ShownFoldersContractTests(ITestOutputHelper output)
+    {
+        this.output = output;
+        Set(SyncScheduler.IntervalVariable, "86400");
+    }
+
+    private void Set(string variable, string value)
+    {
+        _settings.TryAdd(variable, Environment.GetEnvironmentVariable(variable));
+        Environment.SetEnvironmentVariable(variable, value);
+    }
+
+    public void Dispose()
+    {
+        foreach (var (variable, before) in _settings)
+        {
+            Environment.SetEnvironmentVariable(variable, before);
+        }
+    }
 
     private const FileAttributes Pinned = (FileAttributes)0x00080000;
     private const FileAttributes ListedWhenRead = (FileAttributes)0x00400000;
@@ -39,7 +70,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         if (holding == Holding.ADownloadedFile)
         {
@@ -76,6 +107,43 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Problems);
     }
 
+    /// <summary>
+    /// An online-only folder is left to Windows to list when it is next read,
+    /// but not while a window shows it: nothing reads it then, so nothing new
+    /// would turn up. Here every run marks such a folder, as 30 s after its
+    /// last listing otherwise.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnOnlineOnlyFolder_IsMarkedToBeListed_OnlyOnceNoWindowShowsIt()
+    {
+        SkipIfUnavailable();
+        Set(SyncScheduler.RelistVariable, "0");
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        windows.Open(docs);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(MarkedToBeListed(docs), "Marked though a window shows it.");
+
+        // The window was open before the service started: found by asking for
+        // it, and before the first run.
+        windows.Close(docs);
+        await drive.StopAsync();
+        windows.Finding = () =>
+        {
+            windows.Finding = () => { };
+            windows.OpenSilently(docs);
+        };
+        await drive.StartAsync();
+        Assert.False(MarkedToBeListed(docs), "Marked at the start though a window shows it.");
+
+        windows.Close(docs);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.True(MarkedToBeListed(docs), "Not marked once its window is closed.");
+    }
+
     /// <summary>With the app stopped, a folder that was open can still be read, and its downloaded file opened.</summary>
     [SkippableFact]
     public async Task AFolderThatWasOpen_CanBeReadWhileTheAppIsStopped()
@@ -84,7 +152,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         Assert.Equal("y", Run($"/c type \"{docs}\\y.txt\""));
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
@@ -120,7 +188,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         Assert.Equal("y", Run($"/c type \"{docs}\\y.txt\""));
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
@@ -148,6 +216,127 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A file saved and a folder made while the folder is being listed: the
+    /// listing has the file as it was, and does not know the folder.
+    /// </summary>
+    [SkippableFact]
+    public async Task WhatTheUserSavesOrMakes_WhileTheFolderIsListed_Stays()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        Assert.Equal("y", Run($"/c type \"{docs}\\y.txt\""));
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        server.HoldNextListing("docs");
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        windows.Open(docs);
+        await server.ListingHeld.Task.WaitAsync(Timeout);
+
+        // Files do not wait for a listing; folders do.
+        var uploaded = drive.Next("Uploaded 'docs/y.txt'");
+        Run($"/c (echo saved here)>\"{docs}\\y.txt\"");
+        await uploaded.WaitAsync(Timeout);
+        var waits = drive.Next("are sent once it is listed");
+        var made = drive.Next("Created folder 'docs/made'");
+        Run($"/c md \"{docs}\\made\"");
+        await waits.WaitAsync(Timeout);
+        server.ReleaseListing();
+        await made.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        Assert.Equal("saved here", Run($"/c type \"{docs}\\y.txt\""));
+        Assert.Equal("saved here", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/y.txt").TrimEnd());
+        Assert.True(Directory.Exists(Path.Combine(docs, "made")));
+        Assert.Equal(["docs\\x.txt", "docs\\y.txt"], LocalFiles(drive));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A folder moved in is reported alone: the files in it have no change of
+    /// their own. While the first is being sent, a listing that does not have
+    /// the folder (a server that keeps no empty ones, or it was deleted there)
+    /// takes nothing of it away here, nor are its files sent twice.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderMovedIn_IsLeftAlone_WhileItsFilesAreSent()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(drive.Root)!, "trip")).FullName;
+        Directory.CreateDirectory(Path.Combine(outside, "empty"));
+        File.WriteAllBytes(Path.Combine(outside, "film.bin"), new byte[300_000]);
+
+        server.Hold();
+        var uploaded = drive.Next("Uploaded 'docs/trip/film.bin'");
+        Run($"/c move \"{outside}\" \"{docs}\\trip\" >nul");
+        await server.Held.Task.WaitAsync(Timeout);
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "docs/trip/");
+
+        var left = drive.Next("'docs/trip/film.bin' is still being sent");
+        var deleted = drive.Next("Server deleted folder 'docs/trip/', but 'docs/trip/film.bin' has local changes");
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        windows.Open(docs);
+        Assert.Same(left, await Task.WhenAny(left, deleted).WaitAsync(Timeout));
+        Assert.True(Directory.Exists(Path.Combine(docs, "trip", "empty")));
+
+        // This server takes no file into a folder it does not have.
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/trip/other.txt", "other"u8.ToArray());
+        server.Release();
+        await uploaded.WaitAsync(Timeout);
+        Assert.Single(server.Uploads, path => path == "/docs/trip/film.bin");
+        Assert.Equal(300_000, new FileInfo(Path.Combine(docs, "trip", "film.bin")).Length);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A folder moved in where the server got one of that name: a look before
+    /// the run leaves it to that, which sends its files. (Made a placeholder
+    /// by the look, it would count as the server's, and they would stay here.)
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderMovedIn_ThatTheServerHasToo_IsStillSent()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(drive.Root)!, "trip")).FullName;
+        File.WriteAllText(Path.Combine(outside, "mine.txt"), "mine");
+
+        // A run is busy with a large file, so the folder waits for the next.
+        server.Hold();
+        File.WriteAllBytes(Path.Combine(docs, "big.bin"), new byte[300_000]);
+        await server.Held.Task.WaitAsync(Timeout);
+        Run($"/c move \"{outside}\" \"{docs}\\trip\" >nul");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/trip/theirs.txt", "theirs"u8.ToArray());
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/new.txt", "new"u8.ToArray());
+        var looked = drive.Next("Server added in 'docs': new.txt");
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        windows.Open(docs);
+        await looked.WaitAsync(Timeout);
+
+        var uploaded = drive.Next("Uploaded 'docs/trip/mine.txt'");
+        server.Release();
+        await uploaded.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(["mine.txt", "theirs.txt"], Run($"/c dir /b /on \"{docs}\\trip\"").Split("\r\n"));
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/trip/mine.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
     /// A folder is looked at while a file of its own is being sent, however
     /// long that takes; the file is left alone, though the server has some of
     /// it already or an older one.
@@ -161,7 +350,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         var mine = Path.Combine(docs, "mine.bin");
         if (sentBefore)
@@ -212,7 +401,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         server.RefuseUploads(1);
@@ -233,33 +422,49 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         Assert.Equal(300_000, new FileInfo(Path.Combine(docs, "mine.bin")).Length);
     }
 
-    /// <summary>Renamed here and refreshed before that is sent: looked at once it is.</summary>
+    /// <summary>
+    /// A large upload keeps the run busy, and what is renamed or deleted here
+    /// waits for the next. The folder is looked at all the same, and the
+    /// listing, which has both as they were, undoes neither.
+    /// </summary>
     [SkippableFact]
-    public async Task AFolderWithARenameToSend_IsLookedAtAfterThat()
+    public async Task AFolderWithARenameAndADeleteToSend_IsLookedAt_AndNeitherIsUndone()
     {
         SkipIfUnavailable();
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         var docs = drive.PathOf("docs");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
 
-        var order = new List<string>();
-        var renamed = drive.Next("Renamed remote '").ContinueWith(_ => order.Add("renamed"), TaskContinuationOptions.ExecuteSynchronously);
-        var added = drive.Next("Server added in 'docs': new.txt").ContinueWith(_ => order.Add("added"), TaskContinuationOptions.ExecuteSynchronously);
+        server.Hold();
+        var uploaded = drive.Next("Uploaded 'docs/big.bin'");
+        File.WriteAllBytes(Path.Combine(docs, "big.bin"), new byte[300_000]);
+        await server.Held.Task.WaitAsync(Timeout);
+        var (renamed, deleted) = (drive.Next("Renamed remote '"), drive.Next("Deleted remote '"));
+        Run($"/c ren \"{docs}\\x.txt\" x2.txt");
+        Run($"/c del \"{docs}\\y.txt\"");
+
+        var added = drive.Next("Server added in 'docs': new.txt");
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/new.txt", "new"u8.ToArray());
         windows.Time.Pass(TimeSpan.FromSeconds(10));
-        Run($"/c ren \"{docs}\\x.txt\" x2.txt");
         windows.Open(docs);
-        await Task.WhenAll(renamed, added).WaitAsync(Timeout);
+        await added.WaitAsync(Timeout);
+        Assert.Equal(["docs\\big.bin", "docs\\new.txt", "docs\\x2.txt"], LocalFiles(drive));
+        Assert.False(uploaded.IsCompleted || renamed.IsCompleted || deleted.IsCompleted);
 
-        Assert.Equal(["renamed", "added"], order);
-        Assert.Equal(["docs\\new.txt", "docs\\x2.txt", "docs\\y.txt"], LocalFiles(drive));
+        server.Release();
+        await Task.WhenAll(uploaded, renamed, deleted).WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(["docs\\big.bin", "docs\\new.txt", "docs\\x2.txt"], LocalFiles(drive));
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/x2.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/x.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/y.txt"));
         Assert.Empty(drive.Problems);
     }
 
-    /// <summary>The folder was deleted on the server: it goes here too, though the folder above is not due.</summary>
+    /// <summary>The folder was deleted on the server: it goes here too, though no run comes to the folder above.</summary>
     [SkippableFact]
     public async Task AnOpenFolderTheServerNoLongerHas_Goes()
     {
@@ -267,7 +472,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
-        await using var drive = await StartDriveAsync(env, server, windows, output);
+        await using var drive = await StartDriveAsync(env, server, windows);
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
 
         var gone = drive.Next("Server deleted folder 'docs/'");
@@ -280,7 +485,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
     }
 
     /// <summary>A drive with docs\x.txt and docs\y.txt on the server, both folders opened once.</summary>
-    internal static async Task<Drive> StartDriveAsync(RcloneTestEnvironment env, TamperingServer server, TestWindows windows, ITestOutputHelper output)
+    private async Task<Drive> StartDriveAsync(RcloneTestEnvironment env, TamperingServer server, TestWindows windows)
     {
         await AddRemoteAsync(env.RcUrl, "probe", server.Url);
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/x.txt", "x"u8.ToArray());
@@ -291,7 +496,7 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
         return drive;
     }
 
-    internal static bool MarkedToBeListed(string folder) => (File.GetAttributes(folder) & ListedWhenRead) != 0;
+    private static bool MarkedToBeListed(string folder) => (File.GetAttributes(folder) & ListedWhenRead) != 0;
 
     /// <summary>What the drive holds, seen from this process: it has the provider list nothing.</summary>
     private static List<string> LocalFiles(Drive drive) =>
@@ -300,13 +505,13 @@ public sealed class ShownFoldersContractTests(ITestOutputHelper output)
             .Order(StringComparer.Ordinal)
             .ToList();
 
-    internal static void SkipIfUnavailable()
+    private static void SkipIfUnavailable()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
     }
 
-    internal static string Run(string arguments)
+    private static string Run(string arguments)
     {
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments)
         {

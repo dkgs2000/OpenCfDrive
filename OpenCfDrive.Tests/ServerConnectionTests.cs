@@ -187,6 +187,22 @@ public sealed class ServerConnectionTests : IDisposable
         Assert.Null(_time.DueInFor(CheckAfterTimer));
     }
 
+    /// <summary>The service stops while a silent server is being checked: nothing waits for the check.</summary>
+    [Fact]
+    public async Task Cancelled_WhileTheServerIsChecked_ItEndsAtOnce()
+    {
+        using var stopping = new CancellationTokenSource();
+        var scheduled = _time.NextSchedule();
+        var run = _server.RunAsync(new SlowRequest().Start, Limit, "the test's listing", stopping.Token);
+        await scheduled.WaitAsync(Timeout);
+        _time.Fire(CheckAfterTimer);
+        var check = await NextCheckAsync();
+
+        stopping.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Timeout));
+        check.SetResult();
+    }
+
     [Fact]
     public async Task ASlowAnswer_IsWaitedFor_WhileTheServerAnswersACheck()
     {

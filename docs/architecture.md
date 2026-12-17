@@ -150,21 +150,24 @@ The invariants below spell out how.
   - A folder is looked at as a window opens on it or goes to it, unless it was
     listed less than 10 s ago; as it is refreshed, at the earliest 2 s after
     the last look; and every poll interval for as long as it is shown, as
-    Nextcloud looks at its server. On a server that takes long to list a folder, it waits ten
-    times as long as that took. A look does not change how long the folder
-    waits once its window is closed. An online-only folder is not marked
-    while a window shows it.
+    Nextcloud looks at its server. On a server that takes long to list a
+    folder, it waits ten times as long as that took, up to 30 min. A look does
+    not change how long the folder waits once its window is closed. An
+    online-only folder is not marked while a window shows it.
   - Looks are one at a time, the folder asked for last first, between the steps
     of a sync run and beside its uploads (which can take hours), but never
     beside another listing, or while the run sends renames, deletes or new
     folders (`_listingGate`): a listing from before one of those, applied after
-    it, would bring back what it took away. A folder with a rename or delete
-    not sent yet is looked at after the run that sends it.
+    it, would bring back what it took away. What is renamed or deleted here but
+    not sent yet, and what is being sent (`_beingSent`: the files of a folder
+    moved in have no change of their own), a listing leaves alone. A folder
+    that was itself renamed or deleted here is looked at after the run that
+    sends that.
   - Explorer waits while it tells something, so that is only noted and worked on
-    from another thread; and nothing of a sync waits for Explorer. If Explorer
-    is not there, hangs or is started again, no folder counts as shown until it
-    answers: the next try is a poll interval later. Other programs' windows
-    (a file dialog, another file manager) are not known.
+    from another thread; and nothing of a sync, nor stopping the service, waits
+    for Explorer. While it hangs, the folders known keep their turn, and no new
+    ones are found. Where it is not there, no folder counts as shown. Other
+    programs' windows (a file dialog, another file manager) are not known.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened

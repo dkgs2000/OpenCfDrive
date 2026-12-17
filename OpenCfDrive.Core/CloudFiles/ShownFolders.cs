@@ -26,8 +26,11 @@ internal sealed class ShownFolders : IAsyncDisposable
     /// </summary>
     internal static readonly TimeSpan RefreshedAgain = TimeSpan.FromSeconds(2);
 
-    /// <summary>One that stays open waits this many times as long as its last look took.</summary>
+    /// <summary>One that stays open waits this many times as long as its last look took...</summary>
     internal const int LooksApart = 10;
+
+    /// <summary>...but no longer than this, as any other folder.</summary>
+    internal static readonly TimeSpan LongestApart = FolderPollSchedule.DefaultMaxInterval;
 
     private readonly IFolderWindows _windows;
     private readonly Func<string, string?> _directoryOf;
@@ -46,6 +49,7 @@ internal sealed class ShownFolders : IAsyncDisposable
     private readonly Dictionary<string, (DateTimeOffset At, TimeSpan Took)> _listed = new(StringComparer.OrdinalIgnoreCase);
     private Task _looking = Task.CompletedTask;
     private bool _busy;
+    private int _finding;
 
     /// <param name="windows">Disposed with this.</param>
     /// <param name="directoryOf">The server path ("" for the top folder) of a local folder; null for one that is not the drive's.</param>
@@ -71,39 +75,60 @@ internal sealed class ShownFolders : IAsyncDisposable
 
     /// <summary>
     /// Finds the windows open now, then every interval the new ones, and looks
-    /// at the folders that are due. Takes as long as Explorer takes to answer.
+    /// at the folders that are due. Takes as long as Explorer takes to answer;
+    /// the folders known already have their turn all the same.
     /// </summary>
     public void Find()
     {
+        lock (_gate)
+        {
+            if (_stopping.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _timer.Change(_interval, Timeout.InfiniteTimeSpan);
+        }
+
         try
         {
-            _windows.Find();
-            foreach (var directory in Directories())
+            var known = Directories();
+            AskDue(known);
+            if (Interlocked.Exchange(ref _finding, 1) == 1)
             {
-                if (IsDue(directory))
-                {
-                    Ask(directory);
-                }
+                return; // Explorer has not answered the last time yet.
             }
+
+            try
+            {
+                _windows.Find();
+            }
+            finally
+            {
+                Volatile.Write(ref _finding, 0);
+            }
+
+            AskDue(Directories().Except(known, StringComparer.OrdinalIgnoreCase));
         }
         catch (Exception ex)
         {
             _log?.Invoke($"Looking for the folders that are open failed: {ex.Message}");
         }
-        finally
+    }
+
+    private void AskDue(IEnumerable<string> directories)
+    {
+        foreach (var directory in directories.Where(IsDue))
         {
-            lock (_gate)
-            {
-                if (!_stopping.IsCancellationRequested)
-                {
-                    _timer.Change(_interval, Timeout.InfiniteTimeSpan);
-                }
-            }
+            Ask(directory);
         }
     }
 
-    /// <summary>Whether a window shows the folder.</summary>
+    /// <summary>Whether a window shows the folder at this server path.</summary>
     public bool Contains(string directory) => Directories().Contains(directory);
+
+    /// <summary>Whether a window shows this local folder.</summary>
+    public bool ContainsFolder(string localFolder) => _windows.Folders.Any(folder => Same(folder, localFolder));
 
     /// <summary>
     /// The folder was listed just now, for whatever reason, and that took
@@ -133,7 +158,19 @@ internal sealed class ShownFolders : IAsyncDisposable
 
     private void OnShown(string folder, bool refreshed)
     {
-        if (_directoryOf(folder) is not { } directory)
+        string? directory;
+        try
+        {
+            directory = _directoryOf(folder);
+        }
+        catch (Exception ex)
+        {
+            // On a thread of its own, where it would end the service.
+            _log?.Invoke($"Looking at the folder that was opened failed: {ex.Message}");
+            return;
+        }
+
+        if (directory is null)
         {
             return;
         }
@@ -188,7 +225,7 @@ internal sealed class ShownFolders : IAsyncDisposable
             }
 
             var wait = directory.Length == 0 ? _interval * 2 : _interval;
-            var apart = last.Took * LooksApart;
+            var apart = last.Took < LongestApart / LooksApart ? last.Took * LooksApart : LongestApart;
             return _time.GetUtcNow() - last.At >= (apart > wait ? apart : wait) - _interval / 2;
         }
     }
@@ -197,6 +234,11 @@ internal sealed class ShownFolders : IAsyncDisposable
     {
         lock (_gate)
         {
+            if (_waiting.Any(waiting => Same(waiting.Directory, directory)))
+            {
+                return; // Looked at as the run is over.
+            }
+
             _asked.RemoveAll(asked => Same(asked.Directory, directory));
             _asked.Add((directory, at ?? _time.GetUtcNow()));
             LookSoon();
@@ -245,17 +287,26 @@ internal sealed class ShownFolders : IAsyncDisposable
                 // window says twice that it went to a folder) needs no second.
                 var startedAt = _time.GetUtcNow();
                 (DateTimeOffset At, TimeSpan Took)? before;
+                (DateTimeOffset At, TimeSpan Took) underWay;
                 lock (_gate)
                 {
                     before = _listed.TryGetValue(next.Directory, out var earlier) ? earlier : null;
-                    _listed[next.Directory] = (startedAt, before?.Took ?? default);
+                    _listed[next.Directory] = underWay = (startedAt, before?.Took ?? default);
                 }
 
                 if (await _look(next.Directory, _stopping.Token).ConfigureAwait(false))
                 {
-                    // Also when it failed: a look that times out is not
-                    // started again and again.
-                    Listed(next.Directory, _time.GetUtcNow() - startedAt);
+                    // What the listing itself took is told as it ends (see
+                    // Listed). Where it never did, it counts from the start:
+                    // a look that times out is not started again and again.
+                    lock (_gate)
+                    {
+                        if (_listed[next.Directory] == underWay)
+                        {
+                            _listed[next.Directory] = (startedAt, _time.GetUtcNow() - startedAt);
+                        }
+                    }
+
                     continue;
                 }
 
@@ -297,8 +348,10 @@ internal sealed class ShownFolders : IAsyncDisposable
         }
 
         await looking.ConfigureAwait(false);
-        await _timer.DisposeAsync().ConfigureAwait(false);
-        await _refreshTimer.DisposeAsync().ConfigureAwait(false);
+
+        // Not waited for: the timer may be asking Explorer, which may hang.
+        _timer.Dispose();
+        _refreshTimer.Dispose();
         _windows.Dispose();
     }
 }
