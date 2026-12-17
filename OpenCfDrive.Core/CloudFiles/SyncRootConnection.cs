@@ -71,15 +71,6 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ConcurrentDictionary<string, DateTimeOffset> _listedOk = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _listingGates = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// How many folders answered from disk are listed at once: a program
-    /// reading many folders (a backup, git status) queues them rather than
-    /// sending the server a listing per folder at the same moment.
-    /// </summary>
-    internal const int BackgroundListings = 4;
-
-    private readonly SemaphoreSlim _backgroundListings = new(BackgroundListings, BackgroundListings);
-
     /// <summary>Listings Windows stopped waiting for, which go on (see <see cref="ListingLimit"/>).</summary>
     private readonly ConcurrentDictionary<string, RunningListing> _stillListing = new(StringComparer.OrdinalIgnoreCase);
 
@@ -659,14 +650,10 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>
     /// Answers the first enumeration of a directory (or a name lookup in it,
     /// such as creating a new file) with a live remote listing. The answer
-    /// marks the directory fully populated: Windows lists it from disk from
-    /// then on and shows it as available rather than online-only, and the
-    /// background sync (see <see cref="SyncScheduler"/>) keeps it up to date
-    /// with the server. A while after each listing it is marked to be listed
-    /// again (see <see cref="RelistTimers"/>), and Windows asks again when a
-    /// program next reads it: a folder listed before is answered at once from
-    /// what is on disk, and listed in the background; what that finds is
-    /// handed out when it ends, and Explorer is told.
+    /// marks the directory fully populated, and it stays so, as Nextcloud's
+    /// and OneDrive's folders do: Windows lists it from disk from then on and
+    /// shows it as available rather than online-only, and the background sync
+    /// (see <see cref="SyncScheduler"/>) keeps it up to date with the server.
     /// The platform also needs a populated directory before it lets a new
     /// name be created there: left "partially populated", it re-issues the
     /// create after every answer until it gives up with
@@ -789,15 +776,6 @@ public sealed class SyncRootConnection : IDisposable
         gate.Wait();
         try
         {
-            // Listed before: what is on disk is shown at once, and the server
-            // is asked in the background. Only a folder never listed has to
-            // wait for the server, having nothing to show without it.
-            if (WasListedBefore(directory))
-            {
-                ListInBackground(directory, localDirectory);
-                return ([], false, "listed before: answered from this PC, listed in the background", true);
-            }
-
             if (_lastListed.TryGetValue(directory, out var at) &&
                 _time.GetUtcNow() - at < _listingReuseWindow)
             {
@@ -871,40 +849,6 @@ public sealed class SyncRootConnection : IDisposable
         }
     }
 
-    /// <summary>
-    /// Lists a folder Windows was answered for from disk. What the listing
-    /// finds is handed out when it ends (<see cref="FillWhenListedAsync"/>).
-    /// Not while one of the folder is under way, which covers this request.
-    /// Answered populated, the folder is not asked for again until it is
-    /// marked again, so no burst of requests follows. Called with the
-    /// folder's listing gate held.
-    /// </summary>
-    private void ListInBackground(string directory, string localDirectory)
-    {
-        if (_stillListing.ContainsKey(directory))
-        {
-            return;
-        }
-
-        _lastListed[directory] = _time.GetUtcNow();
-        var running = new RunningListing(ListQueuedAsync(), answeredFirst: true);
-        _stillListing[directory] = running;
-        _ = FillWhenListedAsync(directory, localDirectory, running);
-
-        async Task<DirectoryListing?> ListQueuedAsync()
-        {
-            await _backgroundListings.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                return _connected ? await StartListing(directory, localDirectory).ConfigureAwait(false) : null;
-            }
-            finally
-            {
-                _backgroundListings.Release();
-            }
-        }
-    }
-
     /// <summary>A server that cannot be reached puts the drive offline; any other failure is a problem.</summary>
     private void ReportFailedListing(string directory, Exception ex)
     {
@@ -953,12 +897,11 @@ public sealed class SyncRootConnection : IDisposable
     }
 
     /// <summary>
-    /// A listing Windows stopped waiting for, or one it never waited for (the
-    /// folder was listed before and answered from disk): once it ends, what it
-    /// found is handed out as placeholders, as the background sync hands out
-    /// what the server adds, and the folder is marked fully populated, so it
-    /// opens with them from disk. Unless a request from Windows waits for the
-    /// same listing then: that request hands it out, as any listing.
+    /// A listing Windows stopped waiting for: once it ends, what it found is
+    /// handed out as placeholders, as the background sync hands out what the
+    /// server adds, and the folder is marked fully populated, so it opens with
+    /// them from disk. Unless a request from Windows waits for the same
+    /// listing then: that request hands it out, as any listing.
     /// </summary>
     private async Task FillWhenListedAsync(string directory, string localDirectory, RunningListing running)
     {
@@ -983,7 +926,7 @@ public sealed class SyncRootConnection : IDisposable
         {
             if (failure is not null)
             {
-                _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' failed after Windows {(running.AnsweredFirst ? "had its answer from this PC" : "stopped waiting for it")}: {failure.Message}");
+                _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' failed after Windows stopped waiting for it: {failure.Message}");
                 ReportFailedListing(directory, failure);
                 return;
             }
@@ -1009,19 +952,11 @@ public sealed class SyncRootConnection : IDisposable
                 _folderChanged(localDirectory);
             }
 
-            // A folder listed again on access that found nothing new is not
-            // logged: a window open on a folder lists it every relist age.
-            if (!running.AnsweredFirst || listing.Entries.Count > 0 || !populated)
-            {
-                _log?.Invoke(
-                    $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows " +
-                    $"{(running.AnsweredFirst ? "had its answer from this PC" : "stopped waiting for it")} -> " +
-                    $"{listing.Entries.Count} new, handed out as placeholders" +
-                    (running.AnsweredFirst && listing.Entries.Count > 0 ? $": {string.Join(", ", listing.Entries.Select(e => e.RelativeName))}" : "") +
-                    (created.Failed > 0 ? $" ({created.Failed} could not be: {string.Join("; ", created.Errors)})" : "") +
-                    (populated ? "." : "; the folder could not be marked fully populated."));
-            }
-
+            _log?.Invoke(
+                $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows stopped waiting for it -> " +
+                $"{listing.Entries.Count} new, handed out as placeholders" +
+                (created.Failed > 0 ? $" ({created.Failed} could not be: {string.Join("; ", created.Errors)})" : "") +
+                (populated ? "." : "; the folder could not be marked fully populated."));
             DirectoryListed?.Invoke(directory);
         }
         catch (Exception ex)
@@ -1036,8 +971,7 @@ public sealed class SyncRootConnection : IDisposable
     /// request from Windows waiting for it, or, with none waiting, by
     /// <see cref="FillWhenListedAsync"/>.
     /// </summary>
-    /// <param name="answeredFirst">Windows was answered from disk before it started: no request waits for it.</param>
-    private sealed class RunningListing(Task<DirectoryListing?> task, bool answeredFirst = false)
+    private sealed class RunningListing(Task<DirectoryListing?> task)
     {
         private readonly object _gate = new();
         private int _waiting;
@@ -1056,8 +990,6 @@ public sealed class SyncRootConnection : IDisposable
         }
 
         public Task<DirectoryListing?> Task => task;
-
-        public bool AnsweredFirst => answeredFirst;
 
         /// <summary>A request from Windows starts waiting for it.</summary>
         public void Wait()
@@ -1114,7 +1046,7 @@ public sealed class SyncRootConnection : IDisposable
     private bool WasListedBefore(string directory) =>
         _listedOk.ContainsKey(directory) ||
         (directory.Length > 0 && _store.WasListed(directory)) ||
-        _store.HasRowsBelow(directory);
+        _store.GetChildren(directory).Count > 0;
 
     /// <summary>
     /// Whether the directory's last listing succeeded within the reuse window:

@@ -27,16 +27,9 @@ public sealed class SyncScheduler : IDisposable
     public const string IntervalVariable = "OPENCFDRIVE_REMOTE_POLL_SECONDS";
 
     /// <summary>
-    /// How long after its last listing a folder is marked to be listed again
-    /// when a program next reads it (see <see cref="RelistTimers"/>): opening
-    /// or refreshing it in Explorer then asks the server. Also how often a
-    /// window left open on a folder lists it.
-    /// </summary>
-    public static readonly TimeSpan DefaultRelistAge = TimeSpan.FromSeconds(10);
-
-    /// <summary>
-    /// Overrides <see cref="DefaultRelistAge"/> in seconds (tests). 0 marks
-    /// every listed folder at every full run, and only then.
+    /// Overrides, in seconds, how long after its last listing a folder holding
+    /// nothing local is marked to be listed on its next opening (tests). 0
+    /// marks it at every full run.
     /// </summary>
     public const string RelistVariable = "OPENCFDRIVE_RELIST_SECONDS";
 
@@ -74,8 +67,8 @@ public sealed class SyncScheduler : IDisposable
     /// <summary>The interval from <see cref="IntervalVariable"/>, else the default.</summary>
     public static TimeSpan ConfiguredInterval() => SecondsFrom(IntervalVariable) ?? DefaultInterval;
 
-    /// <summary>The relist age from <see cref="RelistVariable"/>, else <see cref="DefaultRelistAge"/>.</summary>
-    public static TimeSpan ConfiguredRelistAge() => SecondsFrom(RelistVariable, zeroToo: true) ?? DefaultRelistAge;
+    /// <summary>The relist age from <see cref="RelistVariable"/>, else the interval.</summary>
+    public static TimeSpan ConfiguredRelistAge() => SecondsFrom(RelistVariable, zeroToo: true) ?? ConfiguredInterval();
 
     /// <summary>
     /// The time a variable gives in seconds, at most <see cref="LongestConfigured"/>;

@@ -125,15 +125,13 @@ function Wait-ForCondition {
 # Waits until $Condition holds, checking it again each time Windows reports
 # that the attributes of the file at $Path changed: a download finishing, a
 # local copy freed, a pin set. -NotifyFilter adds other changes of it, such as
-# its size; -EventName Created with -NotifyFilter FileName waits for it to be
-# made. No polling; the timeout only bounds a failure.
+# its size. No polling; the timeout only bounds a failure.
 function Wait-ForAttributes {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][scriptblock]$Condition,
         [int]$TimeoutSeconds = 15,
-        [System.IO.NotifyFilters]$NotifyFilter = [System.IO.NotifyFilters]::Attributes,
-        [ValidateSet("Changed", "Created")][string]$EventName = "Changed"
+        [System.IO.NotifyFilters]$NotifyFilter = [System.IO.NotifyFilters]::Attributes
     )
 
     # Distinct names: $Condition runs in this scope (see Wait-Local).
@@ -141,7 +139,7 @@ function Wait-ForAttributes {
     $attributeEvents = "attributes-" + [guid]::NewGuid()
     $attributeWatcher = New-Object System.IO.FileSystemWatcher (Split-Path -Parent $Path), (Split-Path -Leaf $Path)
     $attributeWatcher.NotifyFilter = $NotifyFilter
-    Register-ObjectEvent -InputObject $attributeWatcher -EventName $EventName -SourceIdentifier $attributeEvents | Out-Null
+    Register-ObjectEvent -InputObject $attributeWatcher -EventName Changed -SourceIdentifier $attributeEvents | Out-Null
     $attributeWatcher.EnableRaisingEvents = $true
     try {
         # Checked only once the watcher runs, so a change made before it

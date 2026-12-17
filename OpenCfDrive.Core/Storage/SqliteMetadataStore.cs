@@ -410,18 +410,6 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
-    /// <summary>Whether any row lies below this folder ("" for the top), without reading them.</summary>
-    public bool HasRowsBelow(string relativeDirectory)
-    {
-        var prefix = relativeDirectory.Length == 0 ? string.Empty : relativeDirectory.TrimEnd('/') + "/";
-
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT 1 FROM Files WHERE substr(RemotePath, 1, length(@prefix)) = @prefix AND RemotePath <> @prefix LIMIT 1;";
-        command.Parameters.AddWithValue("@prefix", prefix);
-        return command.ExecuteScalar() is not null;
-    }
-
     /// <summary>
     /// Tracked items directly inside a sync-root-relative directory ('/'
     /// separated, empty for the root). Directory rows end in '/'.
@@ -744,9 +732,6 @@ public sealed class FileRecord
     public long? LocalSize { get; init; }
     public DateTime? LocalWriteUtc { get; init; }
 
-    /// <summary>A folder listed from the server (see <see cref="SqliteMetadataStore.MarkListed"/>).</summary>
-    public bool Listed { get; init; }
-
     /// <summary>The server's content hash when last seen ("type:value"), null when the remote keeps none.</summary>
     public string? Hash { get; init; }
 
@@ -780,6 +765,5 @@ public sealed class FileRecord
             ? null
             : new DateTime(reader.GetInt64(reader.GetOrdinal("LocalWriteUtc")), DateTimeKind.Utc),
         Hash = reader.IsDBNull(reader.GetOrdinal("Hash")) ? null : reader.GetString(reader.GetOrdinal("Hash")),
-        Listed = reader.GetInt64(reader.GetOrdinal("Listed")) != 0,
     };
 }
