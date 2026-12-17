@@ -1095,6 +1095,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public CloudSyncEngine Engine { get; private set; } = null!;
 
+        /// <summary>The windows open on its folders; none unless a test gives them.</summary>
+        public TestWindows? Windows { get; init; }
+
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
 
@@ -1106,10 +1109,11 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public string PathOf(string name) => Path.Combine(Root, name);
 
-        public async Task StartAsync()
+        /// <param name="started">Waited for before the first run that is asked for here.</param>
+        public async Task StartAsync(Task? started = null)
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue, itemChanged: ItemTold);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);
@@ -1123,7 +1127,14 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             // Opened by another program, as Explorer does: from then on the
             // background sync looks at it.
             Run($"/c dir /b \"{Root}\"");
+            await (started ?? Task.CompletedTask).WaitAsync(Timeout);
             await Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        private void FolderTold(string path)
+        {
+            Told.Enqueue(path);
+            Log($"Explorer was told that '{path}' changed.");
         }
 
         private void ItemTold(string path) =>

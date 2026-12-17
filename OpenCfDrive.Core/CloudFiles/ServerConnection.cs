@@ -202,7 +202,7 @@ public sealed class ServerConnection : IDisposable
         {
             if (!await AnswersWithinAsync(running, CheckAfter, cancellationToken).ConfigureAwait(false))
             {
-                if (await CheckWhileOnlineAsync().ConfigureAwait(false) is { } reason)
+                if (await CheckWhileOnlineAsync().WaitAsync(cancellationToken).ConfigureAwait(false) is { } reason)
                 {
                     throw new ServerUnreachableException(reason);
                 }

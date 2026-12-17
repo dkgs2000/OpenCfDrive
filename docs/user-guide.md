@@ -256,7 +256,9 @@ already downloaded.
   download in it, brings it back to every 30 seconds. So a change someone
   else makes in a folder that has been quiet can take up to 30 minutes to
   show here, unless you press **Sync now** (above), which asks about all of
-  them right away. An online-only folder - one whose files have not
+  them right away, or open the folder: one that is open in Explorer is checked
+  as you open it, when you press F5, and every 30 seconds while it stays open.
+  An online-only folder - one whose files have not
   been downloaded - is not re-listed every 30 seconds. Once 30 seconds have
   passed since it was last listed, the next time you open it OpenCfDrive
   lists it from the server, so it shows what changed there meanwhile.
@@ -386,17 +388,18 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 - **Files that were already in the folder** before the drive was set up stay
   normal local files. Their edits are still uploaded. Windows can't turn an
   existing file into an online-only one.
-- **Pressing F5 in Explorer.** In a folder with something local in it, it
-  doesn't ask the server sooner: changes from the server arrive on their own,
-  within 30 seconds in a folder that is in use and within 30 minutes in one
-  that has been quiet. In an online-only folder, F5 lists the folder from the
-  server once 30 seconds have passed since it was last listed; before that, it
-  shows the same listing.
+- **A folder open in Explorer** shows what is on this PC right away, and is
+  checked on the server as you open it and whenever you press F5. What changed
+  there appears by itself a moment later, as soon as the server has answered.
+  While it stays open it is checked again every 30 seconds (less often on a
+  server that takes long to list it). This is for Explorer's own windows and
+  tabs: a program's "Open" or "Save as" window, or another file manager, shows
+  what the background check last found.
 - **Many opened folders do not mean many listings.** Only folders that hold
   something local (a downloaded, kept or edited file, or a pinned folder) are
   listed in the background, and those that do not change less and less often
-  (see above). Online-only folders are listed when you open them, so opening
-  many folders does not drive up per-folder polling.
+  (see above). Online-only folders are listed when you open them, and while
+  they are open, so opening many folders does not drive up per-folder polling.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.
