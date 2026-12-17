@@ -1154,9 +1154,8 @@ function Get-E2EScenarios {
                 }
                 try {
                     Set-RemoteFile "s42-dir/$name" "s42"
-                    # Pressed again until it shows: a folder looked at less
-                    # than 2 s ago is not looked at again.
-                    if (-not (Wait-ForCondition { $window.Refresh(); Test-Local "s42-dir/$name" } -TimeoutSeconds 20 -PollMilliseconds 1000)) {
+                    $window.Refresh()
+                    if (-not (Wait-ForCondition { Test-Local "s42-dir/$name" } -TimeoutSeconds 20)) {
                         throw "s42-dir\$name did not appear in the open folder after F5 (opened as $location)."
                     }
                 } finally {
