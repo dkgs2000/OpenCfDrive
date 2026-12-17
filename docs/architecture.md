@@ -700,8 +700,8 @@ move exist on only some remotes, so they aren't used either.
     does not heed `Inplace`: WebDAV in chunks by range requests
     (rclone/rclone#10269) does so. While this client sends a file, a listing
     leaves out that file's temporary one (`OwnUploads`): it is no use to anyone,
-    and gone in a moment. One of another PC's upload, or left behind, is shown
-    as any file, until a listing finds it gone.
+    and gone in a moment. One of another file, such as another PC's upload, is
+    shown as any file, until a listing finds it gone.
   - The folder is given as a local remote with names as they are on disk
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find

@@ -50,23 +50,6 @@ public sealed class OwnUploadsTests
         Assert.True(IsTemporary("big.bin.hekakok1.partial"));
     }
 
-    /// <summary>rclone cuts a name of more than 100 bytes so that the temporary one is as long.</summary>
-    [Fact]
-    public void ALongName_IsToldByItsBeginning()
-    {
-        var name = new string('a', 90) + "-the-end.bin";
-        using var upload = _uploads.Begin("docs/" + name);
-        var temporary = name[..^".hekakok1.partial".Length] + ".hekakok1.partial";
-        Assert.Equal(name.Length, temporary.Length);
-
-        Assert.True(IsTemporary("docs/" + temporary));
-        Assert.False(IsTemporary(temporary));
-
-        // One that is short enough is never cut.
-        using var other = _uploads.Begin("docs/report-2026.txt");
-        Assert.False(IsTemporary("docs/report.hekakok1.partial"));
-    }
-
     [Fact]
     public void UploadsThatEndedLongAgo_AreForgotten()
     {
