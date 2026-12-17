@@ -122,6 +122,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly ConcurrentDictionary<string, DateTimeOffset> _localChangeAt =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The uploads under way, whose temporary files on the server are not shown.</summary>
+    private readonly OwnUploads _ownUploads = new();
+
     /// <summary>Whether the server answers (cloud mode); see <see cref="ServerConnection"/>.</summary>
     private ServerConnection? _server;
 
@@ -942,6 +945,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Same identity convention as BuildNamespace: directories end in '/'.
             var remotePath = item.IsDirectory ? relative + "/" : relative;
             listedPaths.Add(remotePath);
+
+            // rclone's temporary file of an upload of this client: gone once
+            // that ends, and nothing to show here (or, in a kept folder, to
+            // download) until then.
+            if (!item.IsDirectory && !known.ContainsKey(remotePath) && _ownUploads.IsTemporaryFile(remotePath, listedAt))
+            {
+                continue;
+            }
 
             var localPath = Path.Combine(_syncRootPath, relative.Replace('/', Path.DirectorySeparatorChar));
 
@@ -4243,6 +4254,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
         try
         {
+            using var underWay = _ownUploads.Begin(relative);
             await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
             (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
             if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
