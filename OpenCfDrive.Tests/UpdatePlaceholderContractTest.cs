@@ -54,6 +54,50 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The server's file is empty now. Windows skips a size of 0 unless told
+    /// not to (CF_UPDATE_FLAG_PASSTHROUGH_FS_METADATA): the file then kept its
+    /// old size, with nothing on the server to fill it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UpdateFromRemote_ToAnEmptyFile_LeavesItEmpty(bool downloaded)
+    {
+        var content = Encoding.UTF8.GetBytes("old-content");
+
+        RunInSyncRoot(() => content, (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "file.txt");
+            if (downloaded)
+            {
+                Assert.Equal("old-content", File.ReadAllText(path));
+            }
+
+            content = [];
+            var modified = DateTimeOffset.UtcNow.AddMinutes(-5);
+            var attributes = File.GetAttributes(path) & (FileAttributes.Archive | FileAttributes.ReadOnly | FileAttributes.Hidden);
+            var before = fetches();
+            var hr = placeholders.UpdateFromRemote(
+                path, 0, modified, discardLocalChanges: true, unchangedFrom: CloudPlaceholderService.LocalVersion(path));
+            output.WriteLine($"UpdateFromRemote to 0 bytes -> {HResult.Describe(hr)}");
+            Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
+
+            Assert.Equal(0, new FileInfo(path).Length);
+            Assert.Equal("", File.ReadAllText(path));
+            Assert.Equal(before, fetches());
+            Assert.Equal(modified.UtcDateTime, File.GetLastWriteTimeUtc(path));
+            Assert.Equal(attributes, File.GetAttributes(path) & (FileAttributes.Archive | FileAttributes.ReadOnly | FileAttributes.Hidden));
+            var state = placeholders.QueryState(path);
+            Assert.True(state.IsPlaceholder && state.InSync, "The emptied file is no placeholder in sync.");
+
+            // And it takes the next version as any file does.
+            content = Encoding.UTF8.GetBytes("filled again");
+            Assert.True(CfApi.Succeeded(placeholders.UpdateFromRemote(path, content.Length, DateTimeOffset.UtcNow)));
+            Assert.Equal("filled again", File.ReadAllText(path));
+        });
+    }
+
+    /// <summary>
     /// A read returns only once the whole file is here: on disk, and no
     /// longer marked to be downloaded (RECALL_ON_DATA_ACCESS). The drive
     /// registers FULL hydration, as Nextcloud and OneDrive do. With PARTIAL
@@ -445,6 +489,57 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
                 Assert.True(IsReadOnly(path), "The file is no longer read-only.");
                 Assert.Equal("new-content-from-server", File.ReadAllText(path));
             });
+        });
+    }
+
+    /// <summary>
+    /// Windows refuses to replace what a file set to "Always keep on this
+    /// device" holds, downloaded or not, unless its pin is taken off first.
+    /// UpdateFromRemote does that where it is asked to, the pin is back
+    /// afterwards, and with a refill the new content is there as well.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UpdateFromRemote_OfAKeptFile_IsRefused_UnlessAskedFor_AndItStaysKept(bool downloaded)
+    {
+        const FileAttributes pinned = (FileAttributes)0x00080000;
+        const int errorCloudFilePinned = unchecked((int)0x80070188);
+        var content = Encoding.UTF8.GetBytes("old-content");
+
+        RunInSyncRoot(() => content, (syncRoot, placeholders, fetches) =>
+        {
+            var path = Path.Combine(syncRoot, "file.txt");
+            if (downloaded)
+            {
+                Assert.Equal("old-content", File.ReadAllText(path));
+            }
+
+            File.SetAttributes(path, File.GetAttributes(path) | pinned);
+            var looked = CloudPlaceholderService.LocalVersion(path);
+            content = Encoding.UTF8.GetBytes("new-content-from-server");
+
+            var hr = placeholders.UpdateFromRemote(path, content.Length, DateTimeOffset.UtcNow, discardLocalChanges: true, unchangedFrom: looked);
+            output.WriteLine($"UpdateFromRemote on a kept file -> {HResult.Describe(hr)}");
+            Assert.Equal(errorCloudFilePinned, hr);
+            Assert.False(placeholders.Dehydrate(path, new FileInfo(path).Length), "A kept file was freed up.");
+            Assert.Equal(downloaded, CloudPlaceholderService.HasLocalData(path));
+
+            // Told of the new version before its content is there: if the
+            // download breaks off, the file is known for what it is.
+            var before = fetches();
+            (long Size, int Fetches)? told = null;
+            hr = placeholders.UpdateFromRemote(
+                path, content.Length, DateTimeOffset.UtcNow, discardLocalChanges: true, unchangedFrom: looked, evenKept: true,
+                refilling: downloaded ? () => told = (new FileInfo(path).Length, fetches() - before) : null);
+            Assert.Equal(downloaded ? (content.Length, 0) : null, told);
+            output.WriteLine($"...asked for -> {HResult.Describe(hr)}, fetches {fetches() - before}");
+            Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
+            Assert.True((File.GetAttributes(path) & pinned) != 0, "The file is not kept on this device any more.");
+            Assert.True(placeholders.QueryState(path).InSync, "The replaced file is not in sync.");
+            Assert.Equal(downloaded, CloudPlaceholderService.HasLocalData(path));
+            Assert.Equal(downloaded ? 1 : 0, fetches() - before);
+            Assert.Equal("new-content-from-server", File.ReadAllText(path));
         });
     }
 

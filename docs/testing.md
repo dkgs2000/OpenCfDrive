@@ -230,6 +230,8 @@ Explorer does, and expects the local side to match:
 - "Always keep on this device" on a 300 MB server file: one request for the
   whole file, streamed in 4 MB chunks, byte-exact, and the service's memory
   stays far below the file size
+- the server changes a file set to "Always keep on this device" and adds one to
+  a kept folder: both are downloaded without being opened, and stay kept (S41)
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the

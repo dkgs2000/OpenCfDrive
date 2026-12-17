@@ -80,6 +80,7 @@ set.
 | Setting | `settings.json` | Environment variable | Default |
 | --- | --- | --- | --- |
 | Drive folder | `SyncRoot` | `OPENCFDRIVE_ROOT` | `%USERPROFILE%\OpenCfDrive` |
+| Drive name in Explorer | `DriveName` | | `OpenCfDrive`, or `OpenCfDrive - <folder name>` for a folder not named OpenCfDrive |
 | rclone remote | `Remote` | `OPENCFDRIVE_REMOTE` | none (the service then uses `e2e:`, the name the tests give their remote) |
 | OpenCfDrive runs rclone | `ManageRclone` | | yes; setting `OPENCFDRIVE_RC_URL` means no |
 | rclone program | `RclonePath` | `OPENCFDRIVE_RCLONE` | on `PATH`, else the downloaded copy |
@@ -201,8 +202,11 @@ unless `-Architecture` says otherwise, or `arm64`):
 The arm64 ones are built on any PC (the programs are published for `win-arm64`,
 and WiX builds an arm64 package and bootstrapper). CI builds both on every run,
 and installs the x64 one, starts its programs and removes it again
-(`scripts\tests\Test-Installer.ps1`). Tests run on x64 only; arm64 is only
-built.
+(`scripts\tests\Test-Installer.ps1`). A program there that runs for 3 minutes
+(each takes seconds) hangs: the test lists what still runs and keeps dumps of
+it with the setup's logs (the job's `installer-logs` artifact), rather than
+running into the job's time limit, which keeps no log. Tests run on x64 only;
+arm64 is only built.
 
 Both install per user into `%LOCALAPPDATA%\Programs\OpenCfDrive`, with no
 administrator rights. On an upgrade or uninstall, the MSI first closes the

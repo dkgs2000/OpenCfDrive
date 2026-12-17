@@ -766,9 +766,10 @@ public sealed class MainFormLayoutTests
 
                     var made = DrawnControls(fresh);
                     var followed = DrawnControls(form);
+                    var (madeDraws, followedDraws) = (DrawnInBoth(made, followed), DrawnInBoth(followed, made));
                     Assert.True(
-                        made.SequenceEqual(followed),
-                        $"{where}, {page.Text} page: drawn as {string.Join(", ", followed)}, a window made {(dark ? "dark" : "light")} draws {string.Join(", ", made)}");
+                        madeDraws == followedDraws,
+                        $"{where}, {page.Text} page: drawn as {followedDraws}, a window made {(dark ? "dark" : "light")} draws {madeDraws}");
                 }
 
                 Assert.Equal(LinkColours(fresh), LinkColours(form));
@@ -862,6 +863,54 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
+    /// The drive's name in Settings: empty shows the default for the folder
+    /// typed, a name Windows refuses is not saved, and Save keeps the name
+    /// chosen, or none when the box is emptied.
+    /// </summary>
+    [Fact]
+    public void TheDriveName_IsOptional_AndSavedAsChosen() => Sta.Run(() =>
+    {
+        var sample = Samples.App("syncing");
+        var app = new FakeApp(sample.Latest! with { Saved = sample.Latest!.Saved with { DriveName = "Work" } }, sample.UpdateStatus);
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        form.Show();
+        form.ShowSettingsPage();
+        Application.DoEvents();
+
+        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        Assert.True(Shown(name));
+        Assert.Equal("Work", name.Text);
+        Assert.Equal("OpenCfDrive", name.PlaceholderText);
+        Assert.False(save.Enabled);
+
+        folder.Text = @"D:\Photos";
+        Assert.Equal("OpenCfDrive - Photos", name.PlaceholderText);
+        folder.Text = sample.Latest.Settings.SyncRoot.Value;
+
+        name.Text = "@work";
+        Application.DoEvents();
+        Assert.True(save.Enabled);
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Empty(app.Applied);
+        Assert.Contains(Descendants(form).OfType<Label>(), l => l.Text.Contains("can't start with @", StringComparison.Ordinal));
+
+        name.Text = "  Photos and work  ";
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Equal("Photos and work", Assert.Single(app.Applied).DriveName);
+
+        name.Text = " ";
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Null(app.Applied[^1].DriveName);
+    });
+
+    /// <summary>
     /// A theme chosen as always light or always dark stays so when Windows'
     /// app mode is read again, as the app does when Windows changes it;
     /// System is Windows' mode.
@@ -895,10 +944,10 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
-    /// On the page shown, at a place in each field, button, box and list:
-    /// the colour drawn there.
+    /// On the page shown, at a place in each field, button, box and list
+    /// wholly in view: the control, and the colour drawn there.
     /// </summary>
-    private static List<string> DrawnControls(Form form)
+    private static List<(string Control, string Colour)> DrawnControls(Form form)
     {
         using var drawn = new Bitmap(form.Width, form.Height);
         form.DrawToBitmap(drawn, new Rectangle(Point.Empty, form.Size));
@@ -914,9 +963,20 @@ public sealed class MainFormLayoutTests
                 _ => new Point(c.Width * 3 / 4, c.Height / 2),
             };
             var point = form.PointToClient(c.PointToScreen(inside));
-            return $"{Describe(c)} {drawn.GetPixel(point.X + origin.X, point.Y + origin.Y).ToArgb():X8}";
+            return (Describe(c), $"{drawn.GetPixel(point.X + origin.X, point.Y + origin.Y).ToArgb():X8}");
         }).ToList();
     }
+
+    /// <summary>
+    /// The controls of <paramref name="drawn"/> that <paramref name="other"/>
+    /// shows whole too, with their colours. Two windows on the same page need
+    /// not be laid out alike to the pixel: the one that followed Windows keeps
+    /// its layout, and a remote typed into it is described after a moment (a
+    /// line of text more or fewer). A control under the page's edge in one of
+    /// them says nothing of how it is drawn.
+    /// </summary>
+    private static string DrawnInBoth(List<(string Control, string Colour)> drawn, List<(string Control, string Colour)> other) =>
+        string.Join(", ", drawn.Where(c => other.Any(o => o.Control == c.Control)).Select(c => $"{c.Control} {c.Colour}"));
 
     /// <summary>Whole within what holds it, all the way up: not scrolled out of a page, not under the window's edge.</summary>
     private static bool InView(Control control)
@@ -1130,7 +1190,14 @@ public sealed class MainFormLayoutTests
             var own = state == "own rclone";
             var saved = state == "not set up"
                 ? new DriveSettings()
-                : new DriveSettings { Remote = remote, SyncRoot = root, ManageRclone = !own, RcUser = own ? "opencfdrive" : null };
+                : new DriveSettings
+                {
+                    Remote = remote,
+                    SyncRoot = root,
+                    DriveName = state == "long names" ? "The photos from the summer trip, edited for the family album" : null,
+                    ManageRclone = !own,
+                    RcUser = own ? "opencfdrive" : null,
+                };
             var settings = new EffectiveSettings(
                 new EffectiveSetting(root, SettingSource.SettingsFile, DriveSettingsFile.SyncRootVariable),
                 state == "not set up"
@@ -1139,7 +1206,8 @@ public sealed class MainFormLayoutTests
                 new EffectiveSetting(DriveSettingsFile.DefaultRcUrl, SettingSource.Default, DriveSettingsFile.RcUrlVariable),
                 ManageRclone: !own,
                 RcUser: own ? "opencfdrive" : null,
-                RcPassword: own ? "secret" : null);
+                RcPassword: own ? "secret" : null,
+                DriveName: saved.DriveName);
 
             var running = state is not ("not set up" or "rclone not found");
             var rclone = state == "rclone not found"

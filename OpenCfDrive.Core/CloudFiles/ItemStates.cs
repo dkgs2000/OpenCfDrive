@@ -345,9 +345,17 @@ public sealed class ItemStates : IDisposable
     }
 }
 
-/// <summary>Writes a state through the Cloud Files item-property API.</summary>
-internal sealed class ShellItemStateWriter : IItemStateWriter
+/// <summary>
+/// Writes a state through the Cloud Files item-property API, and tells
+/// Explorer of it, as Microsoft's CloudMirror sample does: the API raises no
+/// change Explorer sees, so a state cleared just after it had looked at the
+/// item stayed on show until a refresh (seen on a new, empty folder).
+/// </summary>
+/// <param name="itemChanged">Told the item's path once its state is written (default <see cref="ShellNotify.ItemChanged"/>).</param>
+internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null) : IItemStateWriter
 {
+    private readonly Action<string> _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
+
     public async Task ApplyAsync(string localPath, ItemState? state, CancellationToken cancellationToken)
     {
         // Renamed, deleted or freed between recording and applying.
@@ -375,5 +383,6 @@ internal sealed class ShellItemStateWriter : IItemStateWriter
             ];
 
         await StorageProviderItemProperties.SetAsync(item, properties);
+        _itemChanged(localPath);
     }
 }

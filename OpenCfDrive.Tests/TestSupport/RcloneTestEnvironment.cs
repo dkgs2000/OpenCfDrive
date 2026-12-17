@@ -121,6 +121,15 @@ public sealed class RcloneTestEnvironment : IDisposable
         response.EnsureSuccessStatusCode();
     }
 
+    public static void DeleteFile(string webDavUrl, string relativePath)
+    {
+        using var client = new HttpClient();
+        using var request = new HttpRequestMessage(HttpMethod.Delete, webDavUrl + relativePath);
+        request.Headers.Authorization = AuthenticationHeaderValue.Parse(BasicAuthHeader);
+        using var response = client.Send(request);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <summary>WebDAV refuses PUTs into missing collections; create them first.</summary>
     private static void EnsureParentCollections(string webDavUrl, string relativePath)
     {
@@ -154,16 +163,6 @@ public sealed class RcloneTestEnvironment : IDisposable
         using var response = client.Send(request);
         response.EnsureSuccessStatusCode();
         return response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-    }
-
-    /// <summary>Deletes a file on the WebDAV server, as another client would.</summary>
-    public static void DeleteFile(string webDavUrl, string relativePath)
-    {
-        using var client = new HttpClient();
-        using var request = new HttpRequestMessage(HttpMethod.Delete, webDavUrl + relativePath);
-        request.Headers.Authorization = AuthenticationHeaderValue.Parse(BasicAuthHeader);
-        using var response = client.Send(request);
-        response.EnsureSuccessStatusCode();
     }
 
     /// <summary>True when the WebDAV object exists; false on 404.</summary>

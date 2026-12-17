@@ -26,6 +26,7 @@ public sealed record SyncRootStatus(
 public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 {
     private readonly string _syncRootPath;
+    private readonly string? _driveName;
     private readonly string _remote;
     private readonly RcloneEndpoint _rclone;
     private readonly SqliteMetadataStore _store;
@@ -35,6 +36,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly ItemStates _itemStates;
     private readonly Action<string> _folderChanged;
+    private readonly Action<string> _itemChanged;
 
     private RcloneRcClient? _rc;
     private RcloneServeClient? _serve;
@@ -64,14 +66,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly FolderPollSchedule _pollSchedule =
         new(SyncScheduler.ConfiguredInterval(), FolderPollSchedule.ConfiguredMaxInterval());
-
-    /// <summary>
-    /// Lists a folder again as soon as an upload into it ends (at most once a
-    /// second): what the upload changed on the server, such as rclone's
-    /// temporary file of it gone, shows here without waiting for the run's
-    /// other uploads (see <see cref="FolderRelister"/>).
-    /// </summary>
-    private readonly FolderRelister _relister;
 
     /// <summary>The folders the last full run kept current, for <see cref="FoldersKeptCurrent"/>.</summary>
     private volatile IReadOnlyList<string> _keptCurrent = [];
@@ -237,6 +231,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Tells Explorer a folder's contents changed, after placeholders are put
     /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
     /// </param>
+    /// <param name="driveName">The drive's name in Explorer, or null for the default.</param>
+    /// <param name="itemChanged">
+    /// Tells Explorer to look at the sync state of a file or folder again, once
+    /// it is sent, or what was in it is (default <see cref="ShellNotify.ItemChanged"/>).
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -244,18 +243,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string dbPath,
         Action<string>? log = null,
         bool forceSimulation = false,
-        Action<string>? folderChanged = null)
+        Action<string>? folderChanged = null,
+        string? driveName = null,
+        Action<string>? itemChanged = null)
     {
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
+        _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
+        _driveName = driveName;
         _syncRootPath = syncRootPath;
         _remote = remote;
         _rclone = rclone;
         _store = new SqliteMetadataStore(dbPath);
         _log = log;
         _forceSimulation = forceSimulation;
+        _keptVersions = new KeptVersions(dbPath + "-new");
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
-        _relister = new FolderRelister(ListAfterUploadAsync);
         // Plain files in mock mode are outside a sync root, where the shell
         // has no state column to fill.
         _itemStates = new ItemStates(log, enabled: !forceSimulation);
@@ -294,7 +297,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>What the drive is doing now: what it sends, downloads, keeps offline, and what failed.</summary>
     public SyncActivity Activity => new(
         Sending: Math.Max(0, Volatile.Read(ref _sending)),
-        Downloading: _connection?.ActiveDownloads ?? 0,
+        Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
         Failing: _itemStates.Failing);
 
@@ -510,7 +513,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         try
         {
-            return _stateFiles.Contains(Path.GetFullPath(localPath));
+            var path = Path.GetFullPath(localPath);
+            return _stateFiles.Contains(path) || _keptVersions.Holds(path);
         }
         catch (ArgumentException)
         {
@@ -549,6 +553,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
         _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
+        _keptVersions.Clear();
 
         var support = CloudFilesCapability.Current;
         IsSimulated = _forceSimulation || !support.IsSupported;
@@ -567,7 +572,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         else if (support.IsSupported)
         {
-            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId);
+            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
 
@@ -609,7 +614,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     server: _server,
                     prepareDownload: PrepareDownload,
                     problem: ReportProblem,
-                    folderChanged: _folderChanged);
+                    folderChanged: _folderChanged,
+                    localCopyOf: _keptVersions.CopyToPlace,
+                    askedForHere: _keptHydrations.ContainsKey);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -629,6 +636,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 };
                 _connection.DownloadFailed += (path, ex) =>
                 {
+                    _keptHydrations.TryUpdate(path, ex, null);
                     if (_downloads.TryRemove(path, out var transfer))
                     {
                         EndDownload(transfer, ex);
@@ -1172,6 +1180,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         _pollSchedule.MakeAllDue();
         _retries.MakeAllDue();
+        _keptRetries.MakeAllDue();
         return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
     }
 
@@ -1279,23 +1288,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         SetWaiting(0);
 
+        // Explorer shows an item, and the folder it is in, as syncing until it
+        // is told that they are done (in mock mode it shows no states).
+        var underWay = new ItemsUnderWay(path =>
+        {
+            if (!IsSimulated)
+            {
+                _itemChanged(path);
+            }
+        });
+
         // "Waiting to upload" is shown where the plan has something to send,
         // not for every file event: most of those are the client's own writes,
         // which the plan drops.
         foreach (var move in plan.Moves)
         {
             _itemStates.WaitingToUpload(move.NewLocalPath);
+            underWay.Add(move.NewLocalPath);
         }
 
         // A folder made here is no placeholder until the server has it.
         foreach (var folder in plan.Folders.Where(f => Directory.Exists(f.LocalPath) && !_placeholders.QueryState(f.LocalPath).IsPlaceholder))
         {
             _itemStates.WaitingToUpload(folder.LocalPath);
+            underWay.Add(folder.LocalPath);
         }
 
         foreach (var upload in changedUploads)
         {
             _itemStates.WaitingToUpload(upload.LocalPath);
+            underWay.Add(upload.LocalPath);
         }
 
         // New items found on the way (a folder moved in, or renamed before the
@@ -1307,11 +1329,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (Directory.Exists(localPath))
             {
                 folders.Enqueue(new PlannedItem(localPath, []));
+                underWay.Add(localPath);
                 AddSending(1);
             }
             else if (File.Exists(localPath) && !uploads.Any(u => LocalChanges.Same(u.LocalPath, localPath)))
             {
                 uploads.Add(new PlannedItem(localPath, []));
+                underWay.Add(localPath);
                 AddSending(1);
             }
         }
@@ -1351,6 +1375,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         ForgetNotSent(move.OldLocalPath);
                     }
                 }).ConfigureAwait(false);
+                underWay.Done(move.NewLocalPath);
             }
 
             foreach (var delete in plan.Deletes)
@@ -1371,6 +1396,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         Follow(inside);
                     }
                 }, folder.LocalPath).ConfigureAwait(false);
+                underWay.Done(folder.LocalPath);
             }
 
             using var slots = new SemaphoreSlim(ParallelUploads);
@@ -1392,6 +1418,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed or deleted here while it was sent; the next run sends that change.");
                         }
                     }, upload.LocalPath).ConfigureAwait(false);
+                    await ShowWaitsForServerVersionAsync(upload.LocalPath).ConfigureAwait(false);
+                    underWay.Done(upload.LocalPath);
                 }
                 finally
                 {
@@ -1652,10 +1680,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // The run sent the local changes before this, so no listing takes
         // what they change for the server's current state.
         var relistAge = SyncScheduler.ConfiguredRelistAge();
-        var local = LocalDirectories();
+        var local = LocalDirectories(out var keptNotHere);
         var listed = ListedDirectories().ToList();
         var keptCurrent = listed.Where(directory => local.Contains(directory) || IsPinnedFolder(directory)).ToList();
         _keptCurrent = keptCurrent;
+        _keptVersions.DropUnless(path => _store.GetByRemotePath(path) is { } row && IsKept(row.LocalPath));
+        foreach (var path in _keptFailures.Keys.Concat(_editsAside.Keys).Where(path => !IsKept(path)))
+        {
+            ForgetKeptFailure(path);
+        }
+
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
 
         // A folder the server no longer had is not listed any more once the
@@ -1669,6 +1703,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             return;
         }
+
+        // What "Always keep on this device" was asked for and is still to come
+        // (a download that failed, or a file made by a listing), as each of
+        // Nextcloud's runs downloads its kept files that are online-only.
+        keptNotHere.ForEach(DownloadIfKept);
 
         foreach (var directory in listed.Except(keptCurrent, StringComparer.Ordinal))
         {
@@ -1701,9 +1740,31 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A pinned folder counts too; that is checked per listed folder
     /// (<see cref="IsPinnedFolder"/>).
     /// </summary>
-    private HashSet<string> LocalDirectories()
+    /// <param name="keptNotHere">The kept files found online-only by the same lookups.</param>
+    private HashSet<string> LocalDirectories(out List<string> keptNotHere)
     {
-        var local = LocalDirectories(_store, _syncRootPath, IsSimulated, CloudPlaceholderService.HasLocalData);
+        var missing = new List<string>();
+        var keptFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var local = LocalDirectories(_store, _syncRootPath, IsSimulated, path =>
+        {
+            if (CloudPlaceholderService.AttributesOf(path) is not { } attributes)
+            {
+                return false;
+            }
+
+            if (CloudPlaceholderService.HasLocalData(attributes))
+            {
+                return true;
+            }
+
+            if (IsKept(path, attributes, keptFolders))
+            {
+                missing.Add(path);
+            }
+
+            return false;
+        });
+        keptNotHere = missing;
         foreach (var change in _changes.Pending())
         {
             foreach (var path in change.NewLocalPath is null ? [change.LocalPath] : new[] { change.LocalPath, change.NewLocalPath })
@@ -1782,8 +1843,43 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                LocalDirectories(store, syncRootPath, simulated, hasLocalData ?? CloudPlaceholderService.HasLocalData).Contains(relative);
     }
 
+    /// <summary>
+    /// "Always keep on this device", on the file itself or on a folder it is
+    /// in. The nearest that says either way counts: a file in a kept folder
+    /// can be freed up on its own. (Explorer marks what is in a folder too,
+    /// and Windows what is made in it later; <c>attrib +P</c> only the folder.)
+    /// </summary>
+    /// <param name="folders">What is known of folders already, for a look at many files.</param>
+    private bool IsKept(string localPath, FileAttributes attributes, Dictionary<string, bool>? folders = null)
+    {
+        if ((attributes & (PinnedAttribute | UnpinnedAttribute)) != 0)
+        {
+            return (attributes & PinnedAttribute) != 0;
+        }
+
+        if (Path.GetDirectoryName(localPath) is not { } folder || !LocalChanges.IsAtOrUnder(folder, Path.TrimEndingDirectorySeparator(_syncRootPath)))
+        {
+            return false;
+        }
+
+        if (folders is null || !folders.TryGetValue(folder, out var kept))
+        {
+            kept = CloudPlaceholderService.AttributesOf(folder) is { } own && IsKept(folder, own, folders);
+            folders?.Add(folder, kept);
+        }
+
+        return kept;
+    }
+
+    private bool IsKept(string localPath) =>
+        CloudPlaceholderService.AttributesOf(localPath) is { } attributes && IsKept(localPath, attributes);
+
     /// <summary>"Always keep on this device" on the folder itself.</summary>
     private bool IsPinnedFolder(string directory) => directory.Length > 0 && IsPinned(LocalPathOf(directory));
+
+    /// <summary>"Always keep on this device" on the file or folder itself.</summary>
+    private static bool HasPin(string localPath) =>
+        CloudPlaceholderService.AttributesOf(localPath) is { } attributes && (attributes & PinnedAttribute) != 0;
 
     private static bool IsPinned(string localDirectory)
     {
@@ -1880,62 +1976,37 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _notFound.Remove(directory);
-        ShowNewEntries(directory, entries);
+
+        if (entries.Count > 0)
+        {
+            var items = entries
+                .Select(entry => new RcloneItemMetadata(
+                    entry.FileIdentity,
+                    directory.Length == 0 ? entry.RelativeName : $"{directory}/{entry.RelativeName}",
+                    entry.Size,
+                    entry.ModifiedUtc,
+                    entry.IsDirectory))
+                .ToList();
+            var result = _placeholders.CreatePlaceholders(_syncRootPath, items);
+            _log?.Invoke(
+                $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
+                (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
+
+            // A window open on the folder would not show them: Explorer is
+            // not told of placeholders made this way.
+            if (result.Created > 0)
+            {
+                _folderChanged(LocalPathOf(directory));
+            }
+
+            foreach (var item in items.Where(item => !item.IsDirectory))
+            {
+                DownloadIfKept(LocalPathOf(item.RelativePath));
+            }
+        }
+
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);
         return FolderCheck.Listed;
-    }
-
-    /// <summary>
-    /// The listing after an upload into the folder (see <see cref="FolderRelister"/>):
-    /// as the background sync's, for a folder listed here. One that fails is
-    /// only logged; the background sync lists the folder anyway.
-    /// </summary>
-    private async Task ListAfterUploadAsync(string directory, CancellationToken cancellationToken)
-    {
-        if (_server is { IsOnline: false } || !IsListed(LocalPathOf(directory)))
-        {
-            return;
-        }
-
-        try
-        {
-            var entries = await ListWithoutServerCheckAsync(directory, cancellationToken).ConfigureAwait(false);
-            ShowNewEntries(directory, entries);
-            await ApplyServerChangesAsync(directory).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            _log?.Invoke($"Listing '{directory}' after an upload failed ({ex.Message}); the background sync lists it later.");
-        }
-    }
-
-    /// <summary>Puts placeholders for what a background listing found new in the folder.</summary>
-    private void ShowNewEntries(string directory, IReadOnlyList<PlaceholderEntry> entries)
-    {
-        if (entries.Count == 0)
-        {
-            return;
-        }
-
-        var items = entries
-            .Select(entry => new RcloneItemMetadata(
-                entry.FileIdentity,
-                directory.Length == 0 ? entry.RelativeName : $"{directory}/{entry.RelativeName}",
-                entry.Size,
-                entry.ModifiedUtc,
-                entry.IsDirectory))
-            .ToList();
-        var result = _placeholders.CreatePlaceholders(_syncRootPath, items);
-        _log?.Invoke(
-            $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
-            (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
-
-        // A window open on the folder would not show them: Explorer is
-        // not told of placeholders made this way.
-        if (result.Created > 0)
-        {
-            _folderChanged(LocalPathOf(directory));
-        }
     }
 
     /// <summary>A background listing where no server state is kept: within its limit alone.</summary>
@@ -2245,14 +2316,28 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     /// <param name="hash">The server version's hash, when the remote keeps one.</param>
     /// <param name="compareContent">False when the caller has just found the content differs.</param>
+    /// <param name="canWait">
+    /// False when the file's row names this version already, so no later
+    /// listing would find it: a kept file then takes it at once, before it is
+    /// downloaded.
+    /// </param>
     private async Task<bool> ApplyServerVersionAsync(
         string localPath,
         string remotePath,
         long size,
         DateTimeOffset? modifiedUtc,
         string? hash,
-        bool compareContent = true)
+        bool compareContent = true,
+        bool canWait = true)
     {
+        // A kept file's version is put in place by its download, which can be
+        // between this being found and its turn here: it is not downloaded again.
+        if (canWait && _store.GetByRemotePath(remotePath) is { } row &&
+            !FileVersions.Differs(row.Size, row.ModifiedUtc, row.Hash, size, modifiedUtc, hash))
+        {
+            return true;
+        }
+
         // The file as it is when what to do with it is decided.
         if (CloudPlaceholderService.LocalVersion(localPath) is not { } seen)
         {
@@ -2267,11 +2352,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 ClearState(localPath);
                 return true;
             }
+        }
 
-            if (KeepConflictCopy(localPath, remotePath) is null)
+        // A kept file stays as it is until the new version is here. One that
+        // is being downloaded is left to that: replacing it would wait for all
+        // of it, and the run with it.
+        string? newVersion = null;
+        var isKept = !IsSimulated && IsKept(localPath);
+        if (isKept && (_keptHydrations.ContainsKey(localPath) || _connection?.IsHydrating(localPath) == true))
+        {
+            _log?.Invoke($"Server changed '{remotePath}' while it is being downloaded; it is looked at again.");
+            return false;
+        }
+
+        if (isKept && canWait && CloudPlaceholderService.HasLocalData(localPath))
+        {
+            var version = new KeptVersions.Version(size, modifiedUtc, hash);
+            newVersion = _keptVersions.Find(remotePath, version);
+            if (newVersion is null)
             {
+                // An edit is not left waiting for that: its conflict copy is
+                // made and uploaded now, as for any other file.
+                DownloadNewVersion(localPath, remotePath, version);
+                KeepEditAside(localPath, remotePath);
                 return false;
             }
+        }
+
+        if (HasUnsyncedLocalChanges(localPath) && KeepConflictCopy(localPath, remotePath) is null)
+        {
+            return false;
         }
 
         _providerWrites[localPath] = DateTimeOffset.UtcNow;
@@ -2289,7 +2399,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 return false;
             }
 
-            var hr = _placeholders.UpdateFromRemote(localPath, size, modifiedUtc, discardLocalChanges: true, unchangedFrom: seen);
+            int hr;
+            var pinned = HasPin(localPath);
+            lock (PinLockOf(localPath))
+            {
+                using var placing = newVersion is null ? null : _keptVersions.Placing(remotePath, newVersion);
+                hr = _placeholders.UpdateFromRemote(
+                    localPath, size, modifiedUtc, discardLocalChanges: true, unchangedFrom: seen, evenKept: true,
+                    refilling: newVersion is null ? null : () => _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: true, hash));
+            }
+
+            if (pinned && !HasPin(localPath))
+            {
+                KeepAgain(localPath);
+            }
+
             replaced = CfApi.Succeeded(hr) ? Replacement.Done
                 : hr == CloudPlaceholderService.ChangedSinceLookedAt ? Replacement.ChangedMeanwhile
                 : Replacement.Failed;
@@ -2317,10 +2441,446 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
-        _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: !IsSimulated, hash);
+        var isHere = IsSimulated || (newVersion is not null && CloudPlaceholderService.HasLocalData(localPath));
+        _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: !isHere, hash);
         ClearState(localPath);
-        _log?.Invoke($"Server changed '{remotePath}' ({size} bytes); local copy will be re-downloaded on next open.");
+        _keptVersions.Drop(remotePath);
+        ForgetKeptFailure(localPath);
+        _log?.Invoke($"Server changed '{remotePath}' ({size} bytes); " + (newVersion is not null && isHere
+            ? "the new version is on this PC."
+            : isKept ? "it is always kept on this device, and is downloaded now."
+            : "local copy will be re-downloaded on next open."));
+        DownloadIfKept(localPath);
         return true;
+    }
+
+    private readonly KeptVersions _keptVersions;
+
+    /// <summary>When a kept file whose download failed is tried again: as an upload is.</summary>
+    private readonly UploadRetries _keptRetries = new();
+
+    /// <param name="Version">The version that could not be downloaded; null for the one the file has, online-only.</param>
+    /// <param name="NoSpace">It was not begun, for want of space: looked at again at every run.</param>
+    private sealed record KeptFailure(KeptVersions.Version? Version, string Reason, bool NoSpace);
+
+    /// <summary>The kept files whose last download failed, by local path.</summary>
+    private readonly ConcurrentDictionary<string, KeptFailure> _keptFailures = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The files with an edit copied aside since their download last failed (<see cref="KeepEditAside"/>).</summary>
+    private readonly ConcurrentDictionary<string, byte> _editsAside = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The kept files Windows is being asked to download, and why that failed.</summary>
+    private readonly ConcurrentDictionary<string, Exception?> _keptHydrations = new(StringComparer.OrdinalIgnoreCase);
+
+    // The downloads of kept files under way, by local path, a few at a time
+    // (as uploads are); they run beside the sync runs, which a large file
+    // would otherwise hold up.
+    private readonly ConcurrentDictionary<string, byte> _keptDownloads = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _keptGate = new(ParallelUploads);
+    private readonly CancellationTokenSource _stopping = new();
+    private int _newVersionsComing;
+
+    /// <summary>For tests, which set the room on the disks.</summary>
+    internal KeptVersions NewVersions => _keptVersions;
+
+    /// <summary>
+    /// How often a file that changes on the server while it is downloaded is
+    /// downloaded again at once (as Nextcloud's follow-up syncs); after that
+    /// the next listing finds the change.
+    /// </summary>
+    private const int FollowUps = 3;
+
+    /// <summary>
+    /// Downloads the server's new version of a kept file, then puts it in
+    /// place, if the file is still to take it. The row keeps the old version
+    /// until then, so if this fails a later listing finds the change again.
+    /// </summary>
+    private void DownloadNewVersion(string localPath, string remotePath, KeptVersions.Version version)
+    {
+        // Another version than the one that failed has no reason to wait.
+        if (_keptFailures.TryGetValue(localPath, out var failure) && failure.Version?.Differs(version) != false)
+        {
+            ForgetKeptFailure(localPath);
+        }
+
+        var listedAt = DateTimeOffset.UtcNow;
+        DownloadKept(localPath, async cancellationToken =>
+        {
+            // Not kept any more by its turn: it takes the version as any file does.
+            for (var followUps = 0; IsKept(localPath); followUps++)
+            {
+                try
+                {
+                    await DownloadVersionAsync(localPath, remotePath, version, cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (
+                    ex is not (OperationCanceledException or NotEnoughSpaceException) &&
+                    _server is not { IsOnline: false } &&
+                    !(_server is not null && ServerConnection.IsUnreachable(ex)))
+                {
+                    var (changed, current) = await ChangedOnServerAsync(remotePath, version, cancellationToken).ConfigureAwait(false);
+                    if (!changed)
+                    {
+                        await CouldNotDownloadAsync(localPath, remotePath, version, ex, cancellationToken).ConfigureAwait(false);
+                        return false;
+                    }
+
+                    _log?.Invoke($"'{remotePath}' changed again on the server while it was downloaded.");
+                    if (current is null || followUps == FollowUps)
+                    {
+                        // Its change here, if any, is looked at anew with what
+                        // the server has now.
+                        if (HasUnsyncedLocalChanges(localPath))
+                        {
+                            _changes.Changed(localPath);
+                        }
+
+                        return true;
+                    }
+
+                    version = current;
+                }
+                catch (NotEnoughSpaceException ex)
+                {
+                    await CouldNotDownloadAsync(localPath, remotePath, version, ex, cancellationToken).ConfigureAwait(false);
+                    return false;
+                }
+            }
+
+            await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!IsOwnChangeInFlight(localPath, remotePath, listedAt))
+                {
+                    await ApplyServerVersionAsync(localPath, remotePath, version.Size, version.ModifiedUtc, version.Hash).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _applyGate.Release();
+            }
+
+            return true;
+        });
+    }
+
+    private async Task DownloadVersionAsync(string localPath, string remotePath, KeptVersions.Version version, CancellationToken cancellationToken)
+    {
+        var serve = _serve ?? throw new ObjectDisposedException(nameof(CloudSyncEngine));
+        var transfer = -1L;
+        try
+        {
+            var total = 0L;
+            await _keptVersions.DownloadAsync(
+                remotePath,
+                version,
+                localPath,
+                SizeOf(localPath),
+                token =>
+                {
+                    transfer = _transfers.Begin(TransferKind.Download, remotePath, Math.Max(0, version.Size));
+                    Interlocked.Increment(ref _newVersionsComing);
+                    OnActivityChanged();
+                    _log?.Invoke($"Server changed '{remotePath}', which is always kept on this device: downloading the new version, length={version.Size}.");
+                    return serve.OpenRangeAsync(remotePath, 0, -1, token);
+                },
+                received => _transfers.Progress(transfer, total += received, received: received),
+                async path =>
+                {
+                    if (await HasServerContentAsync(path, version.Hash).ConfigureAwait(false) == false)
+                    {
+                        throw new IOException("What came is not what the server lists: as many bytes, but others.");
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+            _transfers.Done(transfer);
+            _server?.Succeeded();
+        }
+        catch (Exception ex) when (transfer >= 0)
+        {
+            EndDownload(transfer, ex);
+            throw;
+        }
+        finally
+        {
+            if (transfer >= 0)
+            {
+                Interlocked.Decrement(ref _newVersionsComing);
+                OnActivityChanged();
+            }
+        }
+    }
+
+    /// <summary>
+    /// After a download that failed: whether the server has another version by
+    /// now (or none), which is why. Nextcloud starts over then too ("File has
+    /// changed since discovery"), and tells nobody.
+    /// </summary>
+    private async Task<(bool Changed, KeptVersions.Version? Current)> ChangedOnServerAsync(
+        string remotePath, KeptVersions.Version version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _rc ??= new RcloneRcClient(_rclone);
+            var server = await _rc.StatAsync(_remote, remotePath, Listing(), cancellationToken).ConfigureAwait(false);
+            if (server is null or { IsDirectory: true } || !ServerMovedOn(_store.GetByRemotePath(remotePath), server))
+            {
+                return (true, null); // gone, or back to what is here
+            }
+
+            var current = new KeptVersions.Version(server.Size, server.ModifiedTime, server.Hash);
+            return (version.Differs(current), current);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return (false, null); // the download's own failure is told
+        }
+    }
+
+    /// <summary>The new version could not be downloaded: told, tried again later, and an edit of the file is not left waiting for it.</summary>
+    private async Task CouldNotDownloadAsync(
+        string localPath, string remotePath, KeptVersions.Version version, Exception ex, CancellationToken cancellationToken)
+    {
+        await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            KeptFailed(localPath, ex, version);
+            KeepEditAside(localPath, remotePath);
+            ShowWaitsForServerVersion(localPath, failed: true);
+        }
+        finally
+        {
+            _applyGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// An edit of a kept file that the server changed too stays in place until
+    /// the server's version is here, which can take long. Its conflict copy is
+    /// made at once, so that the edit is on the server. Once until that version
+    /// is in place or its download fails, not for every time the file is saved
+    /// meanwhile. Under <see cref="_applyGate"/>.
+    /// </summary>
+    private void KeepEditAside(string localPath, string remotePath)
+    {
+        if (HasUnsyncedLocalChanges(localPath) && _editsAside.TryAdd(localPath, 0))
+        {
+            KeepConflictCopy(localPath, remotePath);
+        }
+    }
+
+    /// <summary>After its upload step: an edit that waits for the server's version says so, and why if that could not be downloaded.</summary>
+    private async Task ShowWaitsForServerVersionAsync(string localPath)
+    {
+        if (!_keptDownloads.ContainsKey(localPath) && !_keptFailures.ContainsKey(localPath))
+        {
+            return;
+        }
+
+        // Not while the version is put in place, which clears it.
+        await _applyGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ShowWaitsForServerVersion(localPath, failed: !_keptDownloads.ContainsKey(localPath));
+        }
+        finally
+        {
+            _applyGate.Release();
+        }
+    }
+
+    private void ShowWaitsForServerVersion(string localPath, bool failed)
+    {
+        if (!HasUnsyncedLocalChanges(localPath))
+        {
+            return;
+        }
+
+        if (!failed)
+        {
+            _itemStates.WaitingToUpload(localPath);
+        }
+        else if (_keptFailures.TryGetValue(localPath, out var failure))
+        {
+            _itemStates.CouldNotSync(localPath, failure.Reason, $"Changed here and on the server, whose version could not be downloaded. {failure.Reason}");
+        }
+    }
+
+    /// <summary>Downloads a kept file that is online-only, if it is one.</summary>
+    private void DownloadIfKept(string localPath)
+    {
+        if (IsSimulated || !IsKept(localPath) || CloudPlaceholderService.HasLocalData(localPath))
+        {
+            return;
+        }
+
+        // By its turn, "Always keep" can be off again, or the file gone.
+        DownloadKept(localPath, async cancellationToken =>
+            !IsKept(localPath) || await KeepHereAsync(localPath, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Downloads an online-only file that is kept; false if that failed. Told
+    /// then, unless the server has no such file any more, or another version:
+    /// its folder is listed by the next run, which finds that.
+    /// </summary>
+    private async Task<bool> KeepHereAsync(string localPath, CancellationToken cancellationToken)
+    {
+        if (ApplyPinState(localPath, keepLocal: true) is not { } why)
+        {
+            return true;
+        }
+
+        if (why is not NotEnoughSpaceException &&
+            _server is not { IsOnline: false } &&
+            !(_server is not null && ServerConnection.IsUnreachable(why)) &&
+            await ServerHasAnotherAsync(RelativeOf(localPath), cancellationToken).ConfigureAwait(false))
+        {
+            _keptRetries.Failed(localPath, why.Message);
+            TouchFolderOf(localPath);
+            _log?.Invoke($"'{RelativeOf(localPath)}' changed on the server before it was downloaded; its folder is looked at again.");
+            return false;
+        }
+
+        KeptFailed(localPath, why);
+        return false;
+    }
+
+    /// <summary>Whether the server has not the version of a file that this PC knows; false if it can't be asked.</summary>
+    private async Task<bool> ServerHasAnotherAsync(string remotePath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _rc ??= new RcloneRcClient(_rclone);
+            var server = await _rc.StatAsync(_remote, remotePath, Listing(), cancellationToken).ConfigureAwait(false);
+            return ServerMovedOn(_store.GetByRemotePath(remotePath), server);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <param name="download">False when it failed, which it has told.</param>
+    private void DownloadKept(string localPath, Func<CancellationToken, Task<bool>> download)
+    {
+        // One at a time for a file: a still newer version is found by the
+        // next listing.
+        if (_stopping.IsCancellationRequested ||
+            _keptRetries.NextTry(localPath) > DateTimeOffset.UtcNow ||
+            !_keptDownloads.TryAdd(localPath, 0))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _keptGate.WaitAsync(_stopping.Token).ConfigureAwait(false);
+                try
+                {
+                    if (await download(_stopping.Token).ConfigureAwait(false))
+                    {
+                        ForgetKeptFailure(localPath);
+                    }
+                }
+                finally
+                {
+                    _keptGate.Release();
+                }
+            }
+            catch (Exception) when (_stopping.IsCancellationRequested)
+            {
+                // The service stops; its next start finds the change again.
+            }
+            catch (Exception ex)
+            {
+                KeptFailed(localPath, ex);
+            }
+            finally
+            {
+                _keptDownloads.TryRemove(localPath, out _);
+            }
+        });
+    }
+
+    /// <summary>
+    /// A kept file could not be downloaded. Told when that is new, not at each
+    /// later try. Offline it is told as the drive being offline, and the first
+    /// run after that tries again.
+    /// </summary>
+    private void KeptFailed(string localPath, Exception ex, KeptVersions.Version? version = null)
+    {
+        if (_server is not null && ServerConnection.IsUnreachable(ex))
+        {
+            _server.Failed(ex.Message);
+            return;
+        }
+
+        if (_server is { IsOnline: false })
+        {
+            return;
+        }
+
+        var noSpace = ex is NotEnoughSpaceException;
+        var stillNoSpace = noSpace && _keptFailures.TryGetValue(localPath, out var before) && before.NoSpace;
+        bool isNew;
+        string again;
+        if (noSpace)
+        {
+            // Told for the first file, not for all of a folder that lack it.
+            isNew = !_keptFailures.Any(failure => failure.Value.NoSpace);
+            _keptRetries.InUse(localPath); // due at every run
+            again = "It is downloaded once there is.";
+        }
+        else
+        {
+            (var retry, isNew) = _keptRetries.Failed(localPath, ex.Message);
+            again = $"It is tried again in {retry.Wait.TotalSeconds:0} s.";
+        }
+
+        _keptFailures[localPath] = new KeptFailure(version, ProblemText.Reason(ex.Message), noSpace);
+        if (stillNoSpace)
+        {
+            return; // every run looks: nothing new to say, or to copy aside
+        }
+
+        _editsAside.TryRemove(localPath, out _);
+        var message = $"'{RelativeOf(localPath)}' is always kept on this device, but could not be downloaded: {ex.Message} {again}";
+        if (isNew)
+        {
+            ReportProblem(message);
+        }
+        else
+        {
+            _log?.Invoke(message);
+        }
+    }
+
+    private void ForgetKeptFailure(string localPath)
+    {
+        _keptRetries.Forget(localPath);
+        _keptFailures.TryRemove(localPath, out _);
+        _editsAside.TryRemove(localPath, out _);
+    }
+
+    /// <summary>
+    /// The pin is put back with the update (<see cref="CloudPlaceholderService.UpdateFromRemote"/>).
+    /// If Windows refused that, it is set as Explorer sets it.
+    /// </summary>
+    private void KeepAgain(string localPath)
+    {
+        try
+        {
+            File.SetAttributes(localPath, File.GetAttributes(localPath) | PinnedAttribute);
+            _log?.Invoke($"'{RelativeOf(localPath)}' lost \"Always keep on this device\" in its update; it is set again.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ReportProblem($"'{RelativeOf(localPath)}' is not set to \"Always keep on this device\" any more: {ex.Message}");
+        }
     }
 
     /// <summary>Whether a local file surely holds the server's content (<see cref="HasServerContentAsync"/>).</summary>
@@ -2877,7 +3437,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
@@ -2887,8 +3447,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                 foreach (var file in files)
                 {
-                    ApplyPinState(file, keepLocal: pinned);
+                    if (!pinned)
+                    {
+                        ApplyPinState(file, keepLocal: false);
+                    }
+                    else if (IsKept(file) && await KeepHereAsync(file, _stopping.Token).ConfigureAwait(false))
+                    {
+                        ForgetKeptFailure(file);
+                    }
                 }
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                // The service stops; its next start finds what is not here yet.
             }
             catch (Exception ex)
             {
@@ -2905,15 +3476,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly ConcurrentDictionary<string, object> _pinLocks = new(StringComparer.OrdinalIgnoreCase);
 
-    private void ApplyPinState(string localPath, bool keepLocal)
+    private object PinLockOf(string localPath) => _pinLocks.GetOrAdd(localPath, _ => new object());
+
+    /// <returns>Why a file to keep could not be downloaded; null otherwise.</returns>
+    private Exception? ApplyPinState(string localPath, bool keepLocal)
     {
-        lock (_pinLocks.GetOrAdd(localPath, _ => new object()))
+        lock (PinLockOf(localPath))
         {
-            ApplyPinStateNow(localPath, keepLocal);
+            return ApplyPinStateNow(localPath, keepLocal);
         }
     }
 
-    private void ApplyPinStateNow(string localPath, bool keepLocal)
+    private Exception? ApplyPinStateNow(string localPath, bool keepLocal)
     {
         var attributes = File.GetAttributes(localPath);
         var isLocal = (attributes & RecallOnDataAccessAttribute) == 0;
@@ -2923,18 +3497,31 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // other way round; the file's own attribute wins.
         if ((attributes & (keepLocal ? UnpinnedAttribute : PinnedAttribute)) != 0)
         {
-            return;
+            return null;
         }
 
         if (keepLocal && !isLocal)
         {
+            try
+            {
+                _keptVersions.CheckRoom((Path.GetDirectoryName(localPath)!, SizeOf(localPath)));
+            }
+            catch (NotEnoughSpaceException ex)
+            {
+                return ex;
+            }
+
             _providerWrites[localPath] = DateTimeOffset.UtcNow;
+            _keptHydrations[localPath] = null;
             var hr = _placeholders.Hydrate(localPath);
+            _keptHydrations.TryRemove(localPath, out var why);
             _log?.Invoke(CfApi.Succeeded(hr)
                 ? $"Always keep on this device: downloaded '{relative}'."
                 : $"Always keep on this device: could not download '{relative}': {HResult.Describe(hr)}.");
+            return CfApi.Succeeded(hr) ? null : why ?? new IOException($"Windows reports {HResult.Describe(hr)}.");
         }
-        else if (!keepLocal && isLocal)
+
+        if (!keepLocal && isLocal)
         {
             // Never the only copy of a change: a file with local changes the
             // server does not have yet is uploaded first and freed after
@@ -2944,7 +3531,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 _log?.Invoke($"Free up space: '{relative}' has changes that are not on the server yet; it is freed once they are uploaded.");
                 _changes.Changed(localPath);
-                return;
+                return null;
             }
 
             _providerWrites[localPath] = DateTimeOffset.UtcNow;
@@ -2958,6 +3545,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _log?.Invoke($"Free up space: kept '{relative}' (in use, or local changes not uploaded yet).");
             }
         }
+
+        return null;
     }
 
     /// <summary>A file written or made, or a folder made: for the next run to look at.</summary>
@@ -3626,7 +4215,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
 
                 // A file new on both sides was compared just above.
-                await ApplyServerVersionAsync(localPath, relative, server.Size, server.ModifiedTime, server.Hash, compareContent: record is not null).ConfigureAwait(false);
+                // Not while a kept file's download puts this version in place.
+                await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await ApplyServerVersionAsync(localPath, relative, server.Size, server.ModifiedTime, server.Hash, compareContent: record is not null, canWait: record is not null).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _applyGate.Release();
+                }
+
                 return false;
             }
         }
@@ -3716,9 +4315,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        // What the upload changed in its folder on the server shows here now,
-        // not once the run's other uploads have ended.
-        _relister.Request(FolderPollSchedule.ParentOf(relative));
         return true;
     }
 
@@ -3739,11 +4335,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _scheduler?.Dispose();
         _scheduler = null;
 
-        // Before what its listings use is gone.
-        await _relister.DisposeAsync().ConfigureAwait(false);
-
         _watcher?.Dispose();
         _watcher = null;
+
+        // No more downloads of kept files; one being put in place is let
+        // finish, while the drive can still fill it.
+        await _stopping.CancelAsync().ConfigureAwait(false);
+        await _applyGate.WaitAsync().ConfigureAwait(false);
+        _applyGate.Release();
+        _keptVersions.Clear();
 
         _connection?.Dispose();
         _connection = null;
