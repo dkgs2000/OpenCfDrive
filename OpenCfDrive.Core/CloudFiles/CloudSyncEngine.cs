@@ -1289,7 +1289,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
-        _shown?.RunDone();
+        if (_server is not { IsOnline: false })
+        {
+            _shown?.RunDone(); // offline, the folders wait on
+        }
 
         foreach (var directory in _pendingDiffs.Keys.ToList())
         {
@@ -2064,12 +2067,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 return false;
             }
 
-            if (IsListed(localDirectory))
-            {
-                await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
-            }
-
-            return true;
+            // False where that finds the server gone: again once it is back.
+            return !IsListed(localDirectory) ||
+                   await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2316,9 +2316,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        if (_changes.IsPendingIn(record.LocalPath))
+        // Left for a later listing. Until then each look at a folder in there
+        // finds it gone again, which is no problem to report.
+        void LeaveForNow(string why)
         {
-            _log?.Invoke($"Server deleted folder '{prefix}', but a rename or delete in it is not sent yet; the next listing deletes it.");
+            _log?.Invoke($"Server deleted folder '{prefix}', but {why}; the next listing deletes it.");
+            _notFound.RemoveWhere(directory => (directory + "/").StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (_changes.IsPending(record.LocalPath) || _changes.IsPendingIn(record.LocalPath))
+        {
+            LeaveForNow("a rename or delete of it, or in it, is not sent yet");
             return;
         }
 
@@ -2331,7 +2339,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 if (IsOwnChangeInFlight(file, RelativeOf(file), listedAt))
                 {
-                    _log?.Invoke($"Server deleted folder '{prefix}', but '{RelativeOf(file)}' is still being sent; the next listing deletes it.");
+                    LeaveForNow($"'{RelativeOf(file)}' is still being sent");
                     return;
                 }
 

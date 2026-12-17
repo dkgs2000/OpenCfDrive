@@ -274,21 +274,29 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt();
     }
 
-    /// <summary>Refreshed while it waits for a run, it still waits for that: nothing is asked again and again.</summary>
+    /// <summary>
+    /// What it waits for may be over long before the run is, which a large
+    /// upload can keep busy for hours (the server was gone for a moment): F5
+    /// and the interval have it looked at again, no more often than otherwise.
+    /// </summary>
     [Fact]
-    public void RefreshedWhileItWaitsForARun_ItIsLookedAtOnce_AfterThat()
+    public void RefreshedWhileItWaitsForARun_ItIsLookedAtAgain()
     {
         _windows.Open(At("a"));
         Look("a").SetResult(false);
         OnlyAMarkerIsLookedAt();
 
-        _windows.Time.Pass(Interval);
+        _windows.Open(At("a"));
         _windows.Refresh(At("a"));
-        _shown.Find();
+        OnlyAMarkerIsLookedAt();
+        _windows.Time.Pass(ShownFolders.RefreshedAgain);
+        _windows.Time.Fire(1);
+        Look("a").SetResult(false);
         OnlyAMarkerIsLookedAt();
 
-        _shown.RunDone();
+        Ticks();
         Look("a").SetResult(true);
+        _shown.RunDone();
         OnlyAMarkerIsLookedAt();
     }
 

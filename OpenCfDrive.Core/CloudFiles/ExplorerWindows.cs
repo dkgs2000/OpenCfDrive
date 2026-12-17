@@ -116,49 +116,62 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
         var known = _windows;
         var found = new List<Window>();
         var opened = new List<Window>();
-        var count = Get(_shell, "Count") as int? ?? 0;
-        for (var i = 0; i < count; i++)
+        try
         {
-            if (_shell.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, _shell, [i]) is not { } browser)
+            var count = Get(_shell, "Count") as int? ?? 0;
+            for (var i = 0; i < count; i++)
             {
-                continue; // Closed meanwhile.
+                if (_shell.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, _shell, [i]) is not { } browser)
+                {
+                    continue; // Closed meanwhile.
+                }
+
+                var window = known.FirstOrDefault(w => !w.Closed && ReferenceEquals(w.Browser, browser));
+                var isNew = window is null;
+                if (window is null)
+                {
+                    window = new Window(browser, Tell);
+                    try
+                    {
+                        window.Events = Connection.To(browser, typeof(DWebBrowserEvents2).GUID, window);
+                    }
+                    catch (Exception ex) when (IsComFailure(ex))
+                    {
+                        continue; // Closed as it was looked at, or no folder window.
+                    }
+                }
+
+                found.Add(window);
+                if (!window.HasTold)
+                {
+                    try
+                    {
+                        window.AskFolder();
+                        isNew = true;
+                    }
+                    catch (Exception ex) when (IsComFailure(ex))
+                    {
+                        // Still opening: it tells once it has, or is asked next time.
+                    }
+                }
+
+                // Also one that told by itself just now: it was not among the
+                // windows yet.
+                if (isNew)
+                {
+                    opened.Add(window);
+                }
+            }
+        }
+        catch
+        {
+            // Not among the windows yet, so no one else lets go of them.
+            foreach (var window in found.Except(known))
+            {
+                window.LetGo();
             }
 
-            var window = known.FirstOrDefault(w => !w.Closed && ReferenceEquals(w.Browser, browser));
-            var isNew = window is null;
-            if (window is null)
-            {
-                window = new Window(browser, Tell);
-                try
-                {
-                    window.Events = Connection.To(browser, typeof(DWebBrowserEvents2).GUID, window);
-                }
-                catch (Exception ex) when (IsComFailure(ex))
-                {
-                    continue; // Closed as it was looked at, or no folder window.
-                }
-            }
-
-            found.Add(window);
-            if (!window.HasTold)
-            {
-                try
-                {
-                    window.AskFolder();
-                    isNew = true;
-                }
-                catch (Exception ex) when (IsComFailure(ex))
-                {
-                    // Still opening: it tells once it has, or is asked next time.
-                }
-            }
-
-            // Also one that told by itself just now: it was not among the
-            // windows yet.
-            if (isNew)
-            {
-                opened.Add(window);
-            }
+            throw;
         }
 
         _windows = found;

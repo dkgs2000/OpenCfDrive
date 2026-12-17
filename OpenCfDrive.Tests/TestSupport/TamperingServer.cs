@@ -61,6 +61,14 @@ internal sealed class TamperingServer : IDisposable
     /// </summary>
     public bool PassesOnDeletes { get; set; }
 
+    private volatile TaskCompletionSource? _silent;
+
+    /// <summary>The server does not answer, as on a lost network, until <see cref="Answer"/>.</summary>
+    public void FallSilent() => _silent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>It answers again; what was asked meanwhile is lost.</summary>
+    public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
+
     /// <summary>Requests of this kind (MOVE, DELETE) are refused; null for none.</summary>
     public string? Refuses { get; set; }
 
@@ -162,6 +170,13 @@ internal sealed class TamperingServer : IDisposable
 
     private async Task HandleAsync(HttpListenerContext context)
     {
+        if (_silent is { } silent)
+        {
+            await silent.Task.ConfigureAwait(false);
+            context.Response.Abort();
+            return;
+        }
+
         var request = context.Request;
         var path = Uri.UnescapeDataString(request.Url!.AbsolutePath);
         var body = new MemoryStream();

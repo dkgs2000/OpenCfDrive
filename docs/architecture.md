@@ -163,6 +163,10 @@ The invariants below spell out how.
     moved in have no change of their own), a listing leaves alone. A folder
     that was itself renamed or deleted here is looked at after the run that
     sends that.
+  - A look that finds the server gone, or is due while it is, is made after the
+    first run once it is back, for an online-only folder too. F5 and the
+    interval ask for it before that, so it does not wait for a large upload to
+    end.
   - Explorer waits while it tells something, so that is only noted and worked on
     from another thread; and nothing of a sync, nor stopping the service, waits
     for Explorer. While it hangs, the folders known keep their turn, and no new

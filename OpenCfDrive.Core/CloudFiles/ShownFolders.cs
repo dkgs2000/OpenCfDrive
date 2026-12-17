@@ -142,7 +142,7 @@ internal sealed class ShownFolders : IAsyncDisposable
         }
     }
 
-    /// <summary>A sync run sent the local changes: what waited for that is looked at now.</summary>
+    /// <summary>A sync run sent the local changes, and the server answers: what waited for that is looked at now.</summary>
     public void RunDone()
     {
         lock (_gate)
@@ -234,13 +234,11 @@ internal sealed class ShownFolders : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_waiting.Any(waiting => Same(waiting.Directory, directory)))
-            {
-                return; // Looked at as the run is over.
-            }
-
+            // One that waits for a run does not have to wait for its end: the
+            // server may be back, long before a large upload is over.
+            var waited = _waiting.RemoveAll(waiting => Same(waiting.Directory, directory)) > 0;
             _asked.RemoveAll(asked => Same(asked.Directory, directory));
-            _asked.Add((directory, at ?? _time.GetUtcNow()));
+            _asked.Add((directory, waited ? DateTimeOffset.MaxValue : at ?? _time.GetUtcNow()));
             LookSoon();
         }
     }
@@ -286,12 +284,11 @@ internal sealed class ShownFolders : IAsyncDisposable
                 // From its start: what is told again while it is under way (a
                 // window says twice that it went to a folder) needs no second.
                 var startedAt = _time.GetUtcNow();
-                (DateTimeOffset At, TimeSpan Took)? before;
                 (DateTimeOffset At, TimeSpan Took) underWay;
                 lock (_gate)
                 {
-                    before = _listed.TryGetValue(next.Directory, out var earlier) ? earlier : null;
-                    _listed[next.Directory] = underWay = (startedAt, before?.Took ?? default);
+                    underWay = (startedAt, _listed.TryGetValue(next.Directory, out var before) ? before.Took : default);
+                    _listed[next.Directory] = underWay;
                 }
 
                 if (await _look(next.Directory, _stopping.Token).ConfigureAwait(false))
@@ -310,19 +307,12 @@ internal sealed class ShownFolders : IAsyncDisposable
                     continue;
                 }
 
+                // Not listed, but looked at: how soon it may be asked for again
+                // counts from now. After the run it is, however soon that is.
                 lock (_gate)
                 {
-                    if (before is { } was)
-                    {
-                        _listed[next.Directory] = was;
-                    }
-                    else
-                    {
-                        _listed.Remove(next.Directory);
-                    }
-
                     _waiting.RemoveAll(waiting => Same(waiting.Directory, next.Directory));
-                    _waiting.Add(next);
+                    _waiting.Add((next.Directory, DateTimeOffset.MaxValue));
                 }
             }
             catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
