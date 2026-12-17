@@ -1024,6 +1024,60 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Problems);
     }
 
+    /// <summary>
+    /// rclone can send a file as name.xxxxxxxx.partial, and rename it at the
+    /// end. A folder listed meanwhile does not show that file of this
+    /// client's own upload, nor is it downloaded where the folder is always
+    /// kept; one that is not of an upload here is shown as any file.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheTemporaryFileOfAnUploadUnderWay_IsNotShown(bool kept)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["data/here.txt"] = "here"u8.ToArray() });
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var data = drive.PathOf("data");
+        Run($"/c dir /b \"{data}\"");
+        if (kept)
+        {
+            var here = drive.Next("Always keep on this device: downloaded 'data/here.txt'");
+            File.SetAttributes(data, File.GetAttributes(data) | (FileAttributes)0x00080000);
+            await here.WaitAsync(Timeout);
+        }
+
+        // Half way, with what rclone would have on the server then; and what
+        // another PC's upload has there.
+        server.Hold();
+        var uploaded = drive.Next("Uploaded 'data/big.bin'");
+        File.WriteAllBytes(Path.Combine(data, "big.bin"), new byte[300_000]);
+        await server.Held.Task.WaitAsync(Timeout);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "data/big.bin.hekakok1.partial", new byte[1000]);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "data/theirs.bin.kivogoz1.partial", new byte[1000]);
+
+        // The folder is opened, and Windows has it listed.
+        Assert.True(new CloudPlaceholderService().EnableOnDemandPopulation(data));
+        Run($"/c dir /b \"{data}\"");
+        Assert.Equal(["big.bin", "here.txt", "theirs.bin.kivogoz1.partial"], NamesIn(data));
+
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "data/big.bin.hekakok1.partial");
+        server.Release();
+        await uploaded.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(["big.bin", "here.txt", "theirs.bin.kivogoz1.partial"], NamesIn(data));
+        Assert.DoesNotContain(server.Downloads, path => path.Contains("hekakok1"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>What is in the folder here, seen from this process: it has the provider list nothing.</summary>
+    private static IEnumerable<string?> NamesIn(string folder) =>
+        Directory.EnumerateFiles(folder).Select(Path.GetFileName).Order(StringComparer.Ordinal);
+
     /// <summary>The engine through the rclone the service starts for itself, as the installed app runs.</summary>
     [SkippableFact]
     public async Task TheEngine_UploadsThroughTheRcloneItRunsItself()
