@@ -101,6 +101,46 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt();
     }
 
+    /// <summary>
+    /// F5 just after a look, as after opening the folder or by the interval:
+    /// what was added in between is found at the end of the two seconds, with
+    /// one look for however many times it was pressed.
+    /// </summary>
+    [Fact]
+    public void RefreshedJustAfterALook_ItIsLookedAtTwoSecondsAfterThat()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
+        _windows.Refresh(At("a"));
+        Assert.Equal(TimeSpan.FromSeconds(1.5), _windows.Time.DueInFor(1));
+        _windows.Time.Pass(TimeSpan.FromSeconds(1));
+        _windows.Refresh(At("a"));
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
+        _windows.Time.Fire(1);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+        Assert.Null(_windows.Time.DueInFor(1));
+    }
+
+    [Fact]
+    public void RefreshedJustAfterALook_ThenListedByARun_ItNeedsNoLook()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Refresh(At("a"));
+        _windows.Time.Pass(ShownFolders.RefreshedAgain);
+        _shown.Listed("a", TimeSpan.Zero);
+        _windows.Time.Fire(1);
+        OnlyAMarkerIsLookedAt();
+    }
+
     [Fact]
     public void OpenedAgain_ItIsLookedAtAfterTenSeconds_AndRefreshedAfterTwo()
     {
@@ -108,11 +148,7 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         Look("a").SetResult(true);
         OnlyAMarkerIsLookedAt();
 
-        _windows.Time.Pass(TimeSpan.FromSeconds(1));
-        _windows.Refresh(At("a"));
-        OnlyAMarkerIsLookedAt();
-
-        _windows.Time.Pass(TimeSpan.FromSeconds(1));
+        _windows.Time.Pass(TimeSpan.FromSeconds(2));
         _windows.Open(At("a"));
         OnlyAMarkerIsLookedAt();
         _windows.Refresh(At("a"));
