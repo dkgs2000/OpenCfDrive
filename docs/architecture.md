@@ -148,9 +148,9 @@ The invariants below spell out how.
   from the navigation pane gives the folder's path too. The window shows what
   is on this PC at once, and Explorer is told when the look finds more.
   - A folder is looked at as a window opens on it or goes to it, unless it was
-    listed less than 10 s ago; as it is refreshed, 2 s after the last look at the earliest;
-    and every poll interval for as long as it is shown, as Nextcloud looks at
-    its server. On a server that takes long to list a folder, it waits ten
+    listed less than 10 s ago; as it is refreshed, at the earliest 2 s after
+    the last look; and every poll interval for as long as it is shown, as
+    Nextcloud looks at its server. On a server that takes long to list a folder, it waits ten
     times as long as that took. A look does not change how long the folder
     waits once its window is closed. An online-only folder is not marked
     while a window shows it.
