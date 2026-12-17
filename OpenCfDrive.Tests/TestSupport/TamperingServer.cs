@@ -118,6 +118,20 @@ internal sealed class TamperingServer : IDisposable
 
     public void ReleaseDownloads() => Interlocked.Exchange(ref _holdDownloads, null)?.TrySetResult();
 
+    private string? _holdListing;
+    private readonly TaskCompletionSource _listingRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>The listing held by <see cref="HoldNextListing"/> got here.</summary>
+    public TaskCompletionSource ListingHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// The next listing of this folder is answered by what the server has when
+    /// it is asked for, but not until <see cref="ReleaseListing"/>.
+    /// </summary>
+    public void HoldNextListing(string path) => Volatile.Write(ref _holdListing, path.Trim('/'));
+
+    public void ReleaseListing() => _listingRelease.TrySetResult();
+
     private async Task AcceptAsync()
     {
         while (true)
@@ -288,6 +302,13 @@ internal sealed class TamperingServer : IDisposable
 
         using var answer = await _http.SendAsync(message).ConfigureAwait(false);
         var bytes = await answer.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && Volatile.Read(ref _holdListing) is { } held &&
+            path.Trim('/') == held && Interlocked.CompareExchange(ref _holdListing, null, held) == held)
+        {
+            ListingHeld.TrySetResult();
+            await _listingRelease.Task.ConfigureAwait(false);
+        }
+
         if (request.HttpMethod == "DELETE")
         {
             _misreported.TryRemove(path, out _);
@@ -345,6 +366,7 @@ internal sealed class TamperingServer : IDisposable
     {
         Release();
         ReleaseDownloads();
+        ReleaseListing();
         _listener.Close();
         _http.Dispose();
     }

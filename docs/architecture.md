@@ -66,6 +66,8 @@ folder on demand.
   while it does not; an online-only folder (nothing downloaded or kept in it)
   is not re-listed - it is left for the next time it is opened, and once it is
   older than the poll interval it is marked for on-demand population again.
+  A folder a window shows is looked at as it is opened or refreshed, and every
+  poll interval while it stays open, whatever it holds.
   Sync runs happen at start, right after the server is back, and on request.
 - Local changes are recorded from the Cloud Files notifications and a file
   watcher, and sent to the server in one plan per sync run, which starts a
@@ -135,6 +137,34 @@ The invariants below spell out how.
   given on-demand population again, and Windows lists it from the server when
   it is next opened. Folders never opened are not listed until they are. The
   client never relies on server notifications.
+- **A folder a window shows is looked at on its own** (`ShownFolders`), so it
+  does not wait for its turn above. Cloud Files says nothing when a folder
+  listed before is opened or refreshed, and marking every opened folder to be
+  listed when it is next read is no way round that: while the service is not
+  running, Windows does not let a marked folder be read at all, downloaded
+  files included. So the service asks Explorer (`ExplorerWindows`):
+  `ShellWindows` lists its windows, each tab as one, and each says when it has
+  gone to a folder or been refreshed (`DWebBrowserEvents2`). A window opened
+  from the navigation pane gives the folder's path too. The window shows what
+  is on this PC at once, and Explorer is told when the look finds more.
+  - A folder is looked at as a window opens on it or goes to it, unless it was
+    listed less than 10 s ago; as it is refreshed, unless less than 2 s ago;
+    and every poll interval for as long as it is shown, as Nextcloud looks at
+    its server. On a server that takes long to list a folder, it waits ten
+    times as long as that took. A look does not change how long the folder
+    waits once its window is closed. An online-only folder is not marked
+    while a window shows it.
+  - Looks are one at a time, the folder asked for last first, between the steps
+    of a sync run and beside its uploads (which can take hours), but never
+    beside another listing, or while the run sends renames, deletes or new
+    folders (`_listingGate`): a listing from before one of those, applied after
+    it, would bring back what it took away. A folder with a rename or delete
+    not sent yet is looked at after the run that sends it.
+  - Explorer waits while it tells something, so that is only noted and worked on
+    from another thread; and nothing of a sync waits for Explorer. If Explorer
+    is not there, hangs or is started again, no folder counts as shown until it
+    answers: the next try is a poll interval later. Other programs' windows
+    (a file dialog, another file manager) are not known.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened
@@ -641,10 +671,12 @@ move exist on only some remotes, so they aren't used either.
   keeps changing or is used here. One that has been quiet is listed less and
   less often, so a change there can take up to 30 min to show (the price of a
   server that cannot say cheaply that nothing changed).
+  In a folder that is open in Explorer they show within 30 s whatever it
+  holds, and as it is opened or refreshed with F5.
   A purely online-only folder picks up server changes when it is next opened
   after the relist age (the poll interval; `OPENCFDRIVE_RELIST_SECONDS`
-  overrides it): a sync run then marks it, and its next opening, F5 included,
-  lists it. Before that, F5 doesn't ask the server sooner. Requests from
+  overrides it): a sync run then marks it, and its next opening, by any
+  program, waits for its listing. Requests from
   Windows Search for a folder listed before are answered from disk, so the
   indexer never brings the per-folder listings back. Folders never opened are
   listed when they are, and are empty while the server can't be reached.

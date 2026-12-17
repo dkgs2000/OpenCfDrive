@@ -158,6 +158,18 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
+    /// <summary>A delete or rename of something in the folder, at any depth, is waiting for the server.</summary>
+    public bool IsPendingIn(string localDirectory)
+    {
+        var folder = Path.TrimEndingDirectorySeparator(localDirectory);
+        lock (_gate)
+        {
+            return _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
+                                     (IsUnder(c.LocalPath, folder) ||
+                                      (c.NewLocalPath is not null && IsUnder(c.NewLocalPath, folder))));
+        }
+    }
+
     /// <summary>
     /// The latest rename waiting for the server of the item at this server
     /// path, or of a folder above it (by the server paths they were reported

@@ -121,6 +121,39 @@ function Wait-Local {
     if (-not $ok) { throw $Because }
 }
 
+# The drive's entry in Explorer's navigation pane, as a path Explorer opens.
+function Get-NavigationEntry {
+    $manager = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
+    foreach ($key in (Get-ChildItem $manager | Where-Object { $_.PSChildName -like "OpenCfDrive*" })) {
+        $roots = Get-Item (Join-Path $key.PSPath "UserSyncRoots") -ErrorAction SilentlyContinue
+        if ($roots -and ($roots.GetValueNames() | Where-Object { $roots.GetValue($_) -eq $script:E2ESyncRoot })) {
+            return "shell:::$((Get-ItemProperty $key.PSPath).NamespaceCLSID)"
+        }
+    }
+    throw "The drive has no entry in the navigation pane."
+}
+
+# Opens an Explorer window on $Location, which is the folder at $Path: the
+# window, or nothing where no window can be opened (no desktop).
+function Open-ExplorerWindow([string]$Location, [string]$Path) {
+    $script:openedWindow = $null
+    $windows = (New-Object -ComObject Shell.Application).Windows()
+    $before = @($windows | ForEach-Object { $_.HWND })
+    Start-Process -FilePath "explorer.exe" -ArgumentList "`"$Location`"" | Out-Null
+    Wait-ForCondition {
+        foreach ($window in @($windows)) {
+            try {
+                if ($before -notcontains $window.HWND -and $window.Document.Folder.Self.Path -eq $Path) {
+                    $script:openedWindow = $window
+                    return $true
+                }
+            } catch { }   # still opening
+        }
+        return $false
+    } -TimeoutSeconds 15 | Out-Null
+    return $script:openedWindow
+}
+
 # The attributes Windows gives a folder that is not fully populated: listing it
 # asks the provider, and Explorer shows it as online-only (the cloud icon).
 function Test-OnlineOnlyFolder([string]$Relative) {
@@ -1101,6 +1134,35 @@ function Get-E2EScenarios {
             Set-RemoteFile "s41-dir/new.txt" "s41-v1"
             Wait-Local "s41-dir" { & $isHere "s41-dir/new.txt" 6 } "The file the server added to a kept folder was not downloaded."
             Assert-Local "s41-dir/new.txt" "s41-v1"
+        }
+
+        # No sync run in this one: the folder holds a downloaded file, so
+        # opening it has Windows ask for nothing either.
+        New-E2EScenario "S42" "a folder open in Explorer shows what the server adds, after F5" -Budget @{ DownloadBytes = 6 } -CloudOnly {
+            Set-RemoteFile "s42-dir/here.txt" "s42-v1"
+            Wait-Local "" { Test-Local "s42-dir" } "s42-dir did not appear locally."
+            Assert-Local "s42-dir/here.txt" "s42-v1"
+            Sync-Remote
+
+            $folder = Get-LocalPath "s42-dir"
+            foreach ($opened in @(@("by-path.txt", $folder), @("by-entry.txt", "$(Get-NavigationEntry)\s42-dir"))) {
+                $name, $location = $opened
+                $window = Open-ExplorerWindow $location $folder
+                if (-not $window) {
+                    Write-E2ELog "S42: no Explorer window could be opened here; not checked"
+                    return
+                }
+                try {
+                    Set-RemoteFile "s42-dir/$name" "s42"
+                    # Pressed again until it shows: a folder looked at less
+                    # than 2 s ago is not looked at again.
+                    if (-not (Wait-ForCondition { $window.Refresh(); Test-Local "s42-dir/$name" } -TimeoutSeconds 20 -PollMilliseconds 1000)) {
+                        throw "s42-dir\$name did not appear in the open folder after F5 (opened as $location)."
+                    }
+                } finally {
+                    $window.Quit()
+                }
+            }
         }
 
         # ---------------- client side -> server ----------------

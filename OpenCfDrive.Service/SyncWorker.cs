@@ -110,7 +110,8 @@ public sealed class SyncWorker(
         }
 
         _engine = new CloudSyncEngine(
-            syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg), driveName: settings.DriveName);
+            syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg), driveName: settings.DriveName,
+            windows: new ExplorerWindows(msg => logger.LogInformation("{Message}", msg)));
 
         // Every failed sync step, for the app to tell the user about.
         _engine.ProblemReported += message =>

@@ -1095,6 +1095,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public CloudSyncEngine Engine { get; private set; } = null!;
 
+        /// <summary>The windows open on its folders; none unless a test gives them.</summary>
+        public TestWindows? Windows { get; init; }
+
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
 
@@ -1109,7 +1112,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         public async Task StartAsync()
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: Told.Enqueue, itemChanged: ItemTold);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);
@@ -1124,6 +1127,12 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             // background sync looks at it.
             Run($"/c dir /b \"{Root}\"");
             await Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        private void FolderTold(string path)
+        {
+            Told.Enqueue(path);
+            Log($"Explorer was told that '{path}' changed.");
         }
 
         private void ItemTold(string path) =>

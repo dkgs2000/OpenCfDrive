@@ -99,8 +99,19 @@ public sealed class FolderPollSchedule
     /// one is found: its listing removes what is gone. False when the server
     /// could not be reached; the run stops there.
     /// </summary>
-    public async Task<bool> RunAsync(
+    public Task<bool> RunAsync(
         IReadOnlyList<string> folders,
+        Func<string, CancellationToken, Task<FolderCheck>> check,
+        CancellationToken cancellationToken = default) =>
+        // Asked of each as its turn comes: one listed on the way is not due any more.
+        CheckAsync(folders.Where(folder => folder.Length == 0 || IsDue(folder)), check, cancellationToken);
+
+    /// <summary>
+    /// Lists these folders now, due or not, and the folders above one the
+    /// server does not have, as <see cref="RunAsync"/> does.
+    /// </summary>
+    public async Task<bool> CheckAsync(
+        IEnumerable<string> folders,
         Func<string, CancellationToken, Task<FolderCheck>> check,
         CancellationToken cancellationToken = default)
     {
@@ -108,11 +119,6 @@ public sealed class FolderPollSchedule
         foreach (var folder in folders)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (folder.Length > 0 && !IsDue(folder))
-            {
-                continue;
-            }
-
             for (var current = folder; checkedNow.Add(current); current = ParentOf(current))
             {
                 var result = await check(current, cancellationToken).ConfigureAwait(false);
@@ -176,7 +182,9 @@ public sealed class FolderPollSchedule
     /// differed from the last one (or left something still to apply), so it
     /// waits one interval; otherwise its wait doubles, up to
     /// <see cref="MaxInterval"/>. The first listing of a folder counts as
-    /// changed.
+    /// changed. One listed before its wait was over, because it was opened or
+    /// a window shows it, keeps the wait it had: looking at a folder often
+    /// must not have it looked at less once its window is closed.
     /// </summary>
     public void Listed(string directory, string fingerprint, bool changed = false)
     {
@@ -184,7 +192,9 @@ public sealed class FolderPollSchedule
         {
             var now = _time.GetUtcNow();
             _entries.TryGetValue(directory, out var last);
-            var wait = !changed && last is not null && last.Fingerprint == fingerprint ? Doubled(last.Wait) : Interval;
+            var wait = changed || last is null || last.Fingerprint != fingerprint ? Interval
+                : last.Next <= now + Interval / 2 ? Doubled(last.Wait)
+                : last.Wait;
             _entries[directory] = new Entry(fingerprint, wait, now, now + Spread(wait));
         }
     }
