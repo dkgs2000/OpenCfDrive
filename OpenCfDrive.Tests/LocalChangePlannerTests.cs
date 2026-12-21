@@ -9,7 +9,7 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public class LocalChangePlannerTests
 {
-    private const string Root = @"C:\drive";
+    private static readonly string Root = Path.Combine(Path.GetPathRoot(Path.GetTempPath())!, "drive");
     private static readonly DateTime Written = new(2026, 11, 4, 1, 2, 3, DateTimeKind.Utc);
 
     // Every change below is reported a second before the run plans it.
@@ -41,7 +41,7 @@ public class LocalChangePlannerTests
         public bool IsOwnWrite(string localPath) => OwnWrites.Contains(localPath);
     }
 
-    private static string Local(string relative) => Path.Combine(Root, relative.Replace('/', '\\'));
+    private static string Local(string relative) => Path.Combine(Root, relative.Replace('/', Path.DirectorySeparatorChar));
 
     private static LocalChange Changed(string relative) => new(0, LocalChangeKind.Changed, Local(relative));
 
@@ -81,7 +81,7 @@ public class LocalChangePlannerTests
             var plan = LocalChangePlanner.Plan(InOrder(order), new Drive(), Now);
 
             var delete = Assert.Single(plan.Deletes);
-            Assert.Equal(("f/", Local("f"), true), (delete.RemotePath, delete.LocalPath, delete.IsDirectory));
+            Assert.Equal((Local("f"), true), (delete.LocalPath, delete.IsDirectory));
             Assert.Equal(4, delete.From.Count);
             Assert.Empty(plan.Moves);
             Assert.Empty(plan.Folders);
@@ -128,7 +128,7 @@ public class LocalChangePlannerTests
             new Drive().File("c.txt"), Now);
 
         var move = Assert.Single(plan.Moves);
-        Assert.Equal(("a.txt", Local("a.txt"), Local("c.txt")), (move.RemotePath, move.OldLocalPath, move.NewLocalPath));
+        Assert.Equal((Local("a.txt"), Local("c.txt")), (move.OldLocalPath, move.NewLocalPath));
         Assert.Equal(2, move.From.Count);
     }
 
@@ -164,7 +164,7 @@ public class LocalChangePlannerTests
 
         Assert.Empty(plan.Moves);
         var delete = Assert.Single(plan.Deletes);
-        Assert.Equal("a.txt", delete.RemotePath);
+        Assert.Equal(Local("a.txt"), delete.LocalPath);
         Assert.Equal(2, delete.From.Count);
     }
 
@@ -188,7 +188,7 @@ public class LocalChangePlannerTests
             new Drive().File("docs/moved.txt", fileId, length: 7), Now);
 
         var move = Assert.Single(plan.Moves);
-        Assert.Equal(("client/move-me.txt", Local("docs/moved.txt")), (move.RemotePath, move.NewLocalPath));
+        Assert.Equal((Local("client/move-me.txt"), Local("docs/moved.txt")), (move.OldLocalPath, move.NewLocalPath));
         Assert.Empty(plan.Deletes);
     }
 
@@ -200,8 +200,376 @@ public class LocalChangePlannerTests
             new Drive().File("new.txt", length: 9), Now);
 
         Assert.Empty(plan.Moves);
-        Assert.Equal("old.txt", Assert.Single(plan.Deletes).RemotePath);
+        Assert.Equal(Local("old.txt"), Assert.Single(plan.Deletes).LocalPath);
         Assert.Equal(Local("new.txt"), Assert.Single(plan.Uploads).LocalPath);
+    }
+
+    private static string[] Steps(LocalChangePlan plan) => plan.Steps.Select(step => step switch
+    {
+        PlannedMove move => $"{Path.GetRelativePath(Root, move.OldLocalPath)} -> {Path.GetRelativePath(Root, move.NewLocalPath)}",
+        PlannedDelete delete => $"delete {Path.GetRelativePath(Root, delete.LocalPath)}",
+        _ => "?",
+    }).Select(step => step.Replace('\\', '/')).ToArray();
+
+    [Fact]
+    public void AProgramSavingThroughATemporaryFile_DeletesNothing()
+    {
+        // Word: the old version is renamed away, the new one takes the name,
+        // the old one is deleted. That delete, sent under the old name and
+        // tried again after a failure, once deleted the new version.
+        var plan = LocalChangePlanner.Plan(
+            InOrder(Changed("new.tmp"), Renamed("doc.txt", "old.tmp"), Renamed("new.tmp", "doc.txt"), Deleted("old.tmp")),
+            new Drive().File("doc.txt"), Now);
+
+        Assert.Equal(["new.tmp -> doc.txt"], Steps(plan));
+        Assert.Equal(Local("doc.txt"), Assert.Single(plan.Uploads).LocalPath);
+
+        // Done with only once the new one is there: it can be deleted too
+        // before that, and then the server's goes.
+        Assert.Equal(3, Assert.Single(plan.Moves).From.Count);
+        plan = LocalChangePlanner.Plan(
+            InOrder(Changed("new.tmp"), Renamed("doc.txt", "old.tmp"), Renamed("new.tmp", "doc.txt"), Deleted("old.tmp"), Deleted("doc.txt")),
+            new Drive(), Now);
+        Assert.Equal(["delete doc.txt", "delete new.tmp"], Steps(plan));
+    }
+
+    [Fact]
+    public void WhatTakesTheNameOfAnother_IsSentAfterThatOneLeftIt()
+    {
+        // Two files that swap names.
+        Assert.Equal(
+            ["a -> t", "b -> a", "t -> b"],
+            Steps(LocalChangePlanner.Plan(InOrder(Renamed("a", "t"), Renamed("b", "a"), Renamed("t", "b")), new Drive().File("a").File("b"), Now)));
+
+        // A folder deleted, and another renamed to its name.
+        Assert.Equal(
+            ["delete dist", "dist.new -> dist"],
+            Steps(LocalChangePlanner.Plan(InOrder(Deleted("dist/x"), Deleted("dist/"), Renamed("dist.new/", "dist")), new Drive().Folder("dist"), Now)));
+
+        // A delete in a folder that made room for another.
+        Assert.Equal(
+            ["now -> old", "next -> now", "delete old/x"],
+            Steps(LocalChangePlanner.Plan(InOrder(Renamed("now/", "old"), Renamed("next/", "now"), Deleted("old/x")), new Drive().Folder("old").Folder("now").File("now/x"), Now)));
+
+        // A file taken out of a folder that is then deleted.
+        Assert.Equal(
+            ["f/x -> x", "delete f"],
+            Steps(LocalChangePlanner.Plan(InOrder(Renamed("f/x", "x"), Deleted("f/")), new Drive().File("x"), Now)));
+    }
+
+    [Fact]
+    public void ARenameThatChangesOnlyTheCase_IsSent()
+    {
+        var plan = LocalChangePlanner.Plan(InOrder(Renamed("readme.txt", "README.txt")), new Drive().File("README.txt"), Now);
+
+        Assert.Equal(["readme.txt -> README.txt"], Steps(plan));
+    }
+
+    /// <summary>
+    /// Whatever is done to a drive, in whatever order, with runs in between of
+    /// which some steps fail: once every step gets through, the server has
+    /// what the drive has, and no file that is still here was ever deleted
+    /// there. The run is played as <c>SendLocalChangesAsync</c> does it: the
+    /// steps in order, one that fails holding the later ones that have to do
+    /// with the names it went through, then folders, then uploads.
+    /// </summary>
+    [Fact]
+    public void WhateverIsDone_TheServerEndsAsTheDrive()
+    {
+        for (var seed = 0; seed < 3000; seed++)
+        {
+            new Model(seed).Play();
+        }
+    }
+
+    private sealed class Model(int seed) : ILocalSide
+    {
+        private sealed record Node(long Id, bool IsFolder, int Version);
+
+        private static readonly string[] Names = ["a", "b", "c", "d"];
+
+        private readonly Random _random = new(seed);
+
+        // Cloud Files tells each item's file id, before the operation, which
+        // Windows can still refuse; the watcher (and the journal, after a
+        // restart) tells none, of what was done.
+        private readonly bool _tellsIds = seed % 2 == 0;
+        private readonly SortedDictionary<string, Node> _drive = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SortedDictionary<string, Node> _server = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<LocalChange> _changes = [];
+        private readonly List<string> _done = [];
+        private long _ids;
+        private long _seq;
+
+        public LocalItem? Find(string localPath) =>
+            _drive.TryGetValue(localPath, out var node) ? new LocalItem(node.IsFolder, node.Id, node.Version, default) : null;
+
+        public bool IsHydrating(string localPath) => false;
+
+        public bool IsOwnWrite(string localPath) => false;
+
+        public void Play()
+        {
+            for (var i = 0; i < 12; i++)
+            {
+                Create();
+            }
+
+            Run(failures: 0);
+            for (var round = 0; round < 3; round++)
+            {
+                for (var i = _random.Next(1, 7); i > 0; i--)
+                {
+                    Change();
+                }
+
+                Run(failures: _random.Next(2) * 0.4);
+            }
+
+            for (var i = 0; i < 3; i++)
+            {
+                Run(failures: 0);
+            }
+
+            Assert.True(
+                _drive.SequenceEqual(_server),
+                $"Seed {seed}\n{string.Join('\n', _done)}\nhere:   {Text(_drive)}\nserver: {Text(_server)}");
+        }
+
+        private static string Text(SortedDictionary<string, Node> side) =>
+            string.Join(", ", side.Select(e => $"{Path.GetRelativePath(Root, e.Key)}{(e.Value.IsFolder ? "/" : "")}={e.Value.Id}.{e.Value.Version}"));
+
+        private string AnyPath()
+        {
+            var folders = _drive.Where(e => e.Value.IsFolder).Select(e => e.Key).Prepend(Root).ToArray();
+            return Path.Combine(folders[_random.Next(folders.Length)], Names[_random.Next(Names.Length)]);
+        }
+
+        private static List<string> TreeOf(SortedDictionary<string, Node> side, string path) =>
+            side.Keys.Where(k => LocalChanges.IsAtOrUnder(k, path)).ToList();
+
+        private void Report(LocalChange change)
+        {
+            _changes.Add(change with { Seq = ++_seq, RecordedAt = Now - LocalChangePlanner.LeaveTimeout });
+            _done.Add($"{change.Kind} {Path.GetRelativePath(Root, change.LocalPath)}{(change.NewLocalPath is { } to ? " -> " + Path.GetRelativePath(Root, to) : "")}");
+        }
+
+        private void Create()
+        {
+            var path = AnyPath();
+            if (!_drive.ContainsKey(path))
+            {
+                _drive[path] = new Node(++_ids, _random.Next(3) == 0, 1);
+                Report(new LocalChange(0, LocalChangeKind.Changed, path));
+            }
+        }
+
+        private void Change()
+        {
+            if (_drive.Count == 0 || _random.Next(5) == 0)
+            {
+                Create();
+                return;
+            }
+
+            var path = _drive.Keys.ElementAt(_random.Next(_drive.Count));
+            var node = _drive[path];
+            switch (_random.Next(4))
+            {
+                case 0 when !node.IsFolder:
+                    _drive[path] = node with { Version = node.Version + 1 };
+                    Report(new LocalChange(0, LocalChangeKind.Changed, path));
+                    break;
+
+                case 1:
+                    Delete(path);
+                    break;
+
+                case 2 when !node.IsFolder: // saved through a temporary file
+                    var (aside, saved) = (path + ".old", path + ".new");
+                    if (!_drive.ContainsKey(aside) && !_drive.ContainsKey(saved))
+                    {
+                        _drive[saved] = new Node(++_ids, false, 1);
+                        Report(new LocalChange(0, LocalChangeKind.Changed, saved));
+                        Move(path, aside);
+                        Move(saved, path);
+                        Delete(aside);
+                    }
+
+                    break;
+
+                default:
+                    var to = AnyPath();
+                    if (LocalChanges.IsAtOrUnder(to, path) || (_drive.TryGetValue(to, out var there) && (there.IsFolder || node.IsFolder)))
+                    {
+                        break;
+                    }
+
+                    if (_tellsIds && _random.Next(8) == 0)
+                    {
+                        ReportMove(path, to); // Windows refused it then
+                    }
+                    else
+                    {
+                        Move(path, to);
+                    }
+
+                    break;
+            }
+        }
+
+        /// <summary>As the engine records it (RecordNotifiedRename).</summary>
+        private void ReportMove(string from, string to)
+        {
+            if (_drive.TryGetValue(to, out var replaced))
+            {
+                Report(new LocalChange(0, LocalChangeKind.Deleted, to, null, "replaced", _tellsIds ? replaced.Id : 0));
+            }
+
+            var node = _drive[from];
+            Report(new LocalChange(0, LocalChangeKind.Renamed, from, to, "moved" + (node.IsFolder ? "/" : ""), _tellsIds ? node.Id : 0, node.IsFolder));
+        }
+
+        private void Move(string from, string to)
+        {
+            ReportMove(from, to);
+            foreach (var path in TreeOf(_drive, from))
+            {
+                _drive[to + path[from.Length..]] = _drive[path];
+                _drive.Remove(path);
+            }
+
+            // As LocalChanges.Renamed does.
+            foreach (var written in _changes.Where(c => c.Kind == LocalChangeKind.Changed && LocalChanges.IsAtOrUnder(c.LocalPath, from)).ToList())
+            {
+                Report(new LocalChange(0, LocalChangeKind.Changed, to + written.LocalPath[from.Length..]));
+            }
+        }
+
+        private void Delete(string path)
+        {
+            var reports = TreeOf(_drive, path)
+                .Select(p => new LocalChange(0, LocalChangeKind.Deleted, p, null, "deleted", _tellsIds ? _drive[p].Id : 0, _drive[p].IsFolder))
+                .OrderBy(_ => _random.Next())
+                .ToList();
+            reports.ForEach(Report);
+            TreeOf(_drive, path).ForEach(p => _drive.Remove(p));
+            if (_random.Next(8) == 0)
+            {
+                Report(reports[^1]); // both of the drive's signals
+            }
+        }
+
+        private void Run(double failures)
+        {
+            var plan = LocalChangePlanner.Plan(_changes.ToList(), this, Now);
+            _done.Add($"run: {string.Join(", ", Steps(plan))}; uploads {string.Join(", ", plan.Uploads.Select(u => Path.GetRelativePath(Root, u.LocalPath)))}");
+            plan.Dropped.ToList().ForEach(d => Complete(d.Changes));
+            var held = new List<string>();
+            bool Held(string path) => held.Any(h => LocalChanges.IsAtOrUnder(path, h) || LocalChanges.IsAtOrUnder(h, path));
+            var folders = new Queue<string>(plan.Folders.Select(f => f.LocalPath));
+            var uploads = plan.Uploads.Select(u => u.LocalPath).ToList();
+            foreach (var step in plan.Steps)
+            {
+                string[] paths = step is PlannedMove m ? [m.OldLocalPath, m.NewLocalPath] : [((PlannedDelete)step).LocalPath];
+                if (paths.Any(Held) || _random.NextDouble() < failures)
+                {
+                    _done.Add($"  failed or held: {string.Join(", ", paths.Select(p => Path.GetRelativePath(Root, p)))}");
+                    held.AddRange(paths);
+                    held.AddRange(step.From.SelectMany(c => new[] { c.LocalPath, c.NewLocalPath ?? c.LocalPath }));
+                    continue;
+                }
+
+                if (step is not PlannedMove move)
+                {
+                    Remove(paths[0]);
+                }
+                else if (TreeOf(_server, move.OldLocalPath).Count == 0)
+                {
+                    if (_drive.TryGetValue(move.NewLocalPath, out var made))
+                    {
+                        if (made.IsFolder)
+                        {
+                            folders.Enqueue(move.NewLocalPath);
+                        }
+                        else
+                        {
+                            uploads.Add(move.NewLocalPath);
+                        }
+                    }
+                }
+                else
+                {
+                    if (_server.TryGetValue(move.NewLocalPath, out var there))
+                    {
+                        Assert.False(there.IsFolder || !_server.TryGetValue(move.OldLocalPath, out var moved) || moved.IsFolder, $"Seed {seed}: moved onto something else\n{string.Join('\n', _done)}");
+                        Remove(move.NewLocalPath);
+                    }
+
+                    foreach (var path in TreeOf(_server, move.OldLocalPath))
+                    {
+                        _server[move.NewLocalPath + path[move.OldLocalPath.Length..]] = _server[path];
+                        _server.Remove(path);
+                    }
+                }
+
+                Complete(step.From);
+            }
+
+            while (folders.TryDequeue(out var folder))
+            {
+                if (held.Any(h => LocalChanges.IsAtOrUnder(folder, h)) || !_drive.TryGetValue(folder, out var node) || (_server.TryGetValue(folder, out var known) && known == node))
+                {
+                    continue;
+                }
+
+                Assert.False(_server.TryGetValue(folder, out var other) && !other.IsFolder, $"Seed {seed}: a folder over a file\n{string.Join('\n', _done)}");
+                Put(folder);
+                foreach (var inside in _drive.Where(e => LocalChanges.Same(Path.GetDirectoryName(e.Key)!, folder)))
+                {
+                    if (inside.Value.IsFolder)
+                    {
+                        folders.Enqueue(inside.Key);
+                    }
+                    else
+                    {
+                        uploads.Add(inside.Key);
+                    }
+                }
+            }
+
+            foreach (var upload in uploads.Where(u => !held.Any(h => LocalChanges.IsAtOrUnder(u, h)) && _drive.ContainsKey(u)))
+            {
+                Put(upload);
+            }
+
+            var sent = plan.Folders.Concat(plan.Uploads).Where(i => !held.Any(h => LocalChanges.IsAtOrUnder(i.LocalPath, h)));
+            Complete(sent.SelectMany(i => i.From).ToList());
+        }
+
+        private void Put(string path)
+        {
+            // An upload makes the folders above it.
+            for (var above = Path.GetDirectoryName(path)!; LocalChanges.IsUnder(above, Root); above = Path.GetDirectoryName(above)!)
+            {
+                _server[above] = _drive[above];
+            }
+
+            _server[path] = _drive[path];
+        }
+
+        private void Remove(string path)
+        {
+            foreach (var gone in TreeOf(_server, path))
+            {
+                Assert.False(
+                    !_server[gone].IsFolder && _drive.Values.Any(n => n.Id == _server[gone].Id),
+                    $"Seed {seed}: {Path.GetRelativePath(Root, gone)} is deleted, and is still here\n{string.Join('\n', _done)}\nhere:   {Text(_drive)}\nserver: {Text(_server)}");
+                _server.Remove(gone);
+            }
+        }
+
+        private void Complete(IReadOnlyList<LocalChange> done) => _changes.RemoveAll(c => done.Any(d => d.Seq == c.Seq));
     }
 
     [Fact]
@@ -220,7 +588,7 @@ public class LocalChangePlannerTests
     {
         var plan = LocalChangePlanner.Plan(InOrder(Changed("f/x.txt"), Deleted("f/")), new Drive(), Now);
 
-        Assert.Equal("f/", Assert.Single(plan.Deletes).RemotePath);
+        Assert.Equal(Local("f"), Assert.Single(plan.Deletes).LocalPath);
         Assert.Empty(plan.Uploads);
     }
 
@@ -281,8 +649,8 @@ public class LocalChangePlannerTests
 
         // Listings leave a deleted or renamed item, and what is below it, alone.
         Assert.True(changes.IsPending(Local("gone.txt")));
-        Assert.True(changes.IsPending(Local(@"new\inside.txt")));
-        Assert.True(changes.IsPending(Local(@"old\inside.txt")));
+        Assert.True(changes.IsPending(Local("new/inside.txt")));
+        Assert.True(changes.IsPending(Local("old/inside.txt")));
         Assert.False(changes.IsPending(Local("edited.txt")));
         Assert.False(changes.IsPending(Local("newer")));
 
@@ -290,8 +658,8 @@ public class LocalChangePlannerTests
         Assert.True(changes.IsPendingAt(Local("old")));
         Assert.True(changes.IsPendingAt(Local("new")));
         Assert.True(changes.IsPendingAt(Local("GONE.txt")));
-        Assert.False(changes.IsPendingAt(Local(@"old\inside.txt")));
-        Assert.False(changes.IsPendingAt(Local(@"new\inside.txt")));
+        Assert.False(changes.IsPendingAt(Local("old/inside.txt")));
+        Assert.False(changes.IsPendingAt(Local("new/inside.txt")));
         Assert.False(changes.IsPendingAt(Local("edited.txt")));
 
         // A download asks by server path whether a rename above it waits.

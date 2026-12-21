@@ -115,7 +115,7 @@ public sealed class SyncRootConnection : IDisposable
     public delegate void LocalDelete(string localPath, string remotePath, long fileId, bool isDirectory);
 
     /// <summary>A local rename or move within the drive, reported on the callback thread.</summary>
-    public delegate void LocalRename(string oldLocalPath, string newLocalPath, string remotePath, RenameSource? source);
+    public delegate void LocalRename(string oldLocalPath, string newLocalPath, string remotePath, RenameSource? source, long fileId);
 
     /// <summary>
     /// The answer to FETCH_PLACEHOLDERS: entries to hand out, and whether they
@@ -1712,7 +1712,7 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             _log?.Invoke($"NOTIFY_RENAME '{remotePath}' -> '{targetLocal}'.");
-            _localRename?.Invoke(sourceFull, targetLocal, remotePath, SnapshotRenameSource(sourceFull));
+            _localRename?.Invoke(sourceFull, targetLocal, remotePath, SnapshotRenameSource(sourceFull), info.FileId);
         }
         catch (Exception ex)
         {

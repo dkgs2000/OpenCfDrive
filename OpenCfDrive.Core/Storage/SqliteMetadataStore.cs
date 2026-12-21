@@ -304,11 +304,15 @@ public sealed class SqliteMetadataStore
         return reader.Read() ? FileRecord.FromReader(reader) : null;
     }
 
+    /// <summary>
+    /// The item at a local path, in whatever case (Windows ignores it): the
+    /// one of exactly this name first, as a server can have two.
+    /// </summary>
     public FileRecord? GetByLocalPath(string localPath)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE LocalPath = @localPath COLLATE NOCASE LIMIT 1;";
+        command.CommandText = "SELECT * FROM Files WHERE LocalPath = @localPath COLLATE NOCASE ORDER BY LocalPath = @localPath COLLATE BINARY DESC LIMIT 1;";
         command.Parameters.AddWithValue("@localPath", localPath);
         using var reader = command.ExecuteReader();
         return reader.Read() ? FileRecord.FromReader(reader) : null;

@@ -49,6 +49,16 @@ public sealed class UploadRetriesTests
     public void ANumberInAName_IsNotTheServersAnswer(string message) =>
         Assert.Equal(UploadRetries.First, New().Failed(File, message).Retry.Wait);
 
+    /// <summary>What a rename or delete is given up for: only the server's own words, never a file's name or another failure.</summary>
+    [Theory]
+    [InlineData("""operations/deletefile failed (500): {"error":"Forbidden: 403 Forbidden"}""", true)]
+    [InlineData("AccessDenied: Access Denied. status code: 403, request id: 1", true)]
+    [InlineData("sftp: \"Permission denied\" (SSH_FX_PERMISSION_DENIED)", true)]
+    [InlineData("423 Locked", false)]
+    [InlineData("could not move '403.txt': 502 Bad Gateway", false)]
+    public void WhatTheServerDoesNotAllow_IsToldFromWhatFails(string message, bool forbidden) =>
+        Assert.Equal(forbidden, UploadRetries.IsForbidden(message));
+
     [Fact]
     public void WhatTheServerForbids_WaitsAnHourAtMost()
     {

@@ -15,7 +15,9 @@ public enum LocalChangeKind
 /// the item's server path when it was reported (folders end in '/'); null for
 /// <see cref="LocalChangeKind.Changed"/>. <paramref name="Synced"/> is the size
 /// and write time a deleted file had when last in sync, which a move reported
-/// as delete + create is told by. <paramref name="JournalId"/> is its row in
+/// as delete + create is told by. <paramref name="FileId"/> is the deleted or
+/// renamed item's NTFS file id, 0 when unknown (the watcher reports none, and
+/// the journal keeps none). <paramref name="JournalId"/> is its row in
 /// the store's journal (deletes and renames), 0 when it has none.
 /// </summary>
 public sealed record LocalChange(
@@ -83,16 +85,50 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         Recorded?.Invoke();
     }
 
+    /// <summary>
+    /// A file or folder deleted, or about to be. One reported twice (a file
+    /// replaced by a rename is, by the rename and by its own delete) counts
+    /// once, where it was first: later, the name is another item's.
+    /// </summary>
     public void Deleted(string localPath, string remotePath, long fileId, bool isDirectory, (long Length, DateTime LastWriteUtc)? synced = null)
     {
+        lock (_gate)
+        {
+            if (fileId != 0 && _changes.LastOrDefault(c => c.FileId == fileId) is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath))
+            {
+                return;
+            }
+        }
+
         var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath);
         Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, synced, null, journal));
     }
 
-    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source)
+    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
     {
         var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath);
-        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, 0, remotePath.EndsWith('/'), null, source, journal));
+        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), null, source, journal));
+
+        AlsoWrittenAt(oldLocalPath, newLocalPath);
+    }
+
+    /// <summary>
+    /// The item is at another place now, and with it what was written there
+    /// and not sent yet. Under both names: the rename may still fail, and one
+    /// that is not there needs nothing.
+    /// </summary>
+    public void AlsoWrittenAt(string oldLocalPath, string newLocalPath)
+    {
+        List<string> written;
+        lock (_gate)
+        {
+            written = _changes
+                .Where(c => c.Kind == LocalChangeKind.Changed && IsAtOrUnder(c.LocalPath, oldLocalPath))
+                .Select(c => newLocalPath + c.LocalPath[oldLocalPath.Length..])
+                .ToList();
+        }
+
+        written.ForEach(Changed);
     }
 
     /// <summary>The deletes and renames the journal kept from before the service started.</summary>
@@ -203,18 +239,6 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
-    /// <summary>
-    /// A rename takes the item at this path elsewhere, and is still to reach
-    /// the server: what the server has there is still that item.
-    /// </summary>
-    public bool IsMovingAway(string localPath)
-    {
-        lock (_gate)
-        {
-            return _changes.Any(c => c.Kind == LocalChangeKind.Renamed && Same(c.LocalPath, localPath));
-        }
-    }
-
     /// <summary>Any change of this item is waiting.</summary>
     public bool HasChangeFor(string localPath) => HasChangeFor(localPath, []);
 
@@ -251,8 +275,8 @@ public sealed class LocalChanges(SqliteMetadataStore store)
 
     internal static bool IsUnder(string path, string root) =>
         path.Length > root.Length + 1 &&
-        path.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
-        path[root.Length] == Path.DirectorySeparatorChar;
+        path[root.Length] == Path.DirectorySeparatorChar &&
+        path.StartsWith(root, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>What the planner needs to know about the drive as it is now.</summary>
@@ -271,9 +295,16 @@ public interface ILocalSide
 /// <param name="FileId">The NTFS file id, 0 when unknown.</param>
 public sealed record LocalItem(bool IsDirectory, long FileId, long Length, DateTime LastWriteUtc);
 
-public sealed record PlannedMove(string RemotePath, string OldLocalPath, string NewLocalPath, SyncRootConnection.RenameSource? Source, IReadOnlyList<LocalChange> From);
+/// <summary>
+/// One move or delete to make on the server. Its local paths are the ones the
+/// item had when it was moved or deleted: with every step before it made, the
+/// server has the item at that path too.
+/// </summary>
+public abstract record PlannedStep(IReadOnlyList<LocalChange> From);
 
-public sealed record PlannedDelete(string RemotePath, string LocalPath, bool IsDirectory, IReadOnlyList<LocalChange> From);
+public sealed record PlannedMove(string OldLocalPath, string NewLocalPath, bool IsDirectory, SyncRootConnection.RenameSource? Source, IReadOnlyList<LocalChange> From) : PlannedStep(From);
+
+public sealed record PlannedDelete(string LocalPath, bool IsDirectory, IReadOnlyList<LocalChange> From) : PlannedStep(From);
 
 public sealed record PlannedItem(string LocalPath, IReadOnlyList<LocalChange> From);
 
@@ -281,53 +312,80 @@ public sealed record PlannedItem(string LocalPath, IReadOnlyList<LocalChange> Fr
 public sealed record DroppedChange(IReadOnlyList<LocalChange> Changes, string? Reason);
 
 /// <summary>
-/// One run's plan, carried out in this order: moves (in the order they were
-/// made), deletes, new folders (parents first), uploads.
+/// One run's plan, carried out in this order: the moves and deletes in the
+/// order they were made, new folders (parents first), uploads.
 /// </summary>
 public sealed record LocalChangePlan(
-    IReadOnlyList<PlannedMove> Moves,
-    IReadOnlyList<PlannedDelete> Deletes,
+    IReadOnlyList<PlannedStep> Steps,
     IReadOnlyList<PlannedItem> Folders,
     IReadOnlyList<PlannedItem> Uploads,
     IReadOnlyList<LocalChange> Later,
-    IReadOnlyList<DroppedChange> Dropped);
+    IReadOnlyList<DroppedChange> Dropped)
+{
+    public IEnumerable<PlannedMove> Moves => Steps.OfType<PlannedMove>();
+
+    public IEnumerable<PlannedDelete> Deletes => Steps.OfType<PlannedDelete>();
+}
 
 /// <summary>
-/// Turns the changes reported since the last run into one plan, as a Nextcloud
-/// sync run's discovery does: each item once, with what happened to it since
-/// it was reported read from the drive as it is now, so nothing waits for an
-/// item to go and nothing runs beside anything else. A folder deleted is one
-/// delete, whatever was reported inside it and in whichever order.
+/// Turns the changes reported since the last run into one plan. Moves and
+/// deletes are made again on the server in the order they were made here, so
+/// each path means on the server what it meant here at that moment: no name is
+/// taken before it is free there, and nothing is deleted or moved in the place
+/// of what had the name before. What needs fewer requests is only done where
+/// nothing in between has to do with the names:
+/// <list type="bullet">
+/// <item>A rename of a rename is one rename.</item>
+/// <item>What was renamed and then deleted is deleted where the server has it.</item>
+/// <item>A folder deleted is one delete, whatever was reported inside it and
+/// in whichever order.</item>
+/// <item>A file deleted where another one is now is not deleted: that one is
+/// sent, or moved, over it.</item>
+/// </list>
+/// Whether an item is there still is read from the drive as it is now, as a
+/// Nextcloud sync run's discovery does, so nothing waits for an item to go.
 /// </summary>
 public static class LocalChangePlanner
 {
     /// <summary>
-    /// How long a deleted or moved-out item may stay in place before the
-    /// delete counts as failed and the server copy is kept. A move out of the
+    /// How long an item reported as deleted, renamed or moved out may stay in
+    /// place before that counts as refused and the server copy is kept. A move out of the
     /// drive downloads the item first, which can take a while.
     /// </summary>
     public static readonly TimeSpan LeaveTimeout = TimeSpan.FromSeconds(30);
 
-    private sealed class MoveDraft(string remotePath, string oldLocal, string newLocal, SyncRootConnection.RenameSource? source, LocalChange first)
+    /// <summary>A move, or a delete (no new path).</summary>
+    private sealed class Step(string path, string? newPath, bool isDirectory, LocalChange first)
     {
-        public string RemotePath { get; } = remotePath;
-        public string OldLocal { get; } = oldLocal;
-        public string NewLocal { get; set; } = newLocal;
-        public SyncRootConnection.RenameSource? Source { get; } = source;
+        public string Path { get; set; } = path;
+        public string? NewPath { get; set; } = newPath;
+        public bool IsDirectory { get; set; } = isDirectory;
+
+        /// <summary>When the item left <see cref="Path"/>.</summary>
+        public long Seq { get; set; } = first.Seq;
+
+        /// <summary>Where a deleted item was when it was deleted: it may have been moved from <see cref="Path"/> first.</summary>
+        public string DeletedAt { get; } = path;
+
+        public SyncRootConnection.RenameSource? Source { get; } = first.Source;
         public List<LocalChange> From { get; } = [first];
+
+        /// <summary>Every name its changes had to do with, also those they only went through.</summary>
+        public IEnumerable<string> Names => From.SelectMany(NamesOf);
+
+        /// <summary>
+        /// It has to do with one of these names, or with what is above or below
+        /// it. What was reported of a name after such a step cannot be sent
+        /// before it, nor the other way round.
+        /// </summary>
+        public bool Touches(params IEnumerable<string> names) =>
+            Names.Any(own => names.Any(name => LocalChanges.IsAtOrUnder(own, name) || LocalChanges.IsAtOrUnder(name, own)));
+
+        private static string[] NamesOf(LocalChange change) =>
+            change.NewLocalPath is { } newPath ? [change.LocalPath, newPath] : [change.LocalPath];
     }
 
-    private sealed class DeleteDraft(LocalChange first)
-    {
-        public string RemotePath { get; set; } = first.RemotePath ?? string.Empty;
-        public string LocalPath { get; } = first.LocalPath;
-        public bool IsDirectory { get; set; } = first.IsDirectory;
-        public long FileId { get; set; } = first.FileId;
-        public (long Length, DateTime LastWriteUtc)? Synced { get; set; } = first.Synced;
-        public List<LocalChange> From { get; } = [first];
-    }
-
-    private sealed class ItemDraft(string localPath)
+    private sealed class Item(string localPath)
     {
         public string LocalPath { get; } = localPath;
         public List<LocalChange> From { get; } = [];
@@ -335,62 +393,107 @@ public static class LocalChangePlanner
 
     public static LocalChangePlan Plan(IReadOnlyList<LocalChange> changes, ILocalSide side, DateTimeOffset now)
     {
-        var moves = new List<MoveDraft>();
-        var deletes = new List<DeleteDraft>();
-        var changed = new List<ItemDraft>();
+        var steps = new List<Step>();
+        var changed = new List<Item>();
         var dropped = new List<DroppedChange>();
         var later = new List<LocalChange>();
+        var inOrder = changes.OrderBy(c => c.Seq).ToList();
 
-        ItemDraft ChangedAt(string localPath)
+        Item ChangedAt(string localPath)
         {
             var item = changed.FirstOrDefault(i => LocalChanges.Same(i.LocalPath, localPath));
             if (item is null)
             {
-                item = new ItemDraft(localPath);
+                item = new Item(localPath);
                 changed.Add(item);
             }
 
             return item;
         }
 
-        // Each item once; a rename of a rename is one rename (A -> B -> C is A -> C).
-        foreach (var change in changes.OrderBy(c => c.Seq))
+        // Windows reports a rename or delete before it makes it, and may
+        // refuse it then (the file it would replace is open). The item tells,
+        // by its file id: it was refused if the item stayed where it was,
+        // which something reported of it later says, or the drive now (it may
+        // then only not be done yet: null; a move out of the drive downloads
+        // the item first). Or if a renamed one never was at its new name: it
+        // is not there, and nothing reported took it from there.
+        var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var happened = new Dictionary<long, bool?>();
+        bool? Happened(int index)
         {
+            var change = left[index];
+            if (change.FileId == 0)
+            {
+                return true;
+            }
+
+            var stayed = change.LocalPath; // where it is then, whatever its folder is called since
+            for (var i = index + 1; i < left.Count; i++)
+            {
+                var next = left[i];
+                if (next.FileId == change.FileId && LocalChanges.Same(next.LocalPath, stayed))
+                {
+                    return false;
+                }
+
+                if (next.NewLocalPath is { } to && happened[next.Seq] == true)
+                {
+                    if (LocalChanges.IsUnder(stayed, to) || (next.FileId == change.FileId && LocalChanges.Same(to, stayed)))
+                    {
+                        return true; // brought back since
+                    }
+
+                    stayed = LocalChanges.IsUnder(stayed, next.LocalPath) ? to + stayed[next.LocalPath.Length..] : stayed;
+                }
+            }
+
+            if (side.Find(stayed)?.FileId == change.FileId)
+            {
+                return stayed == change.LocalPath && (side.IsHydrating(stayed) || now - change.RecordedAt < LeaveTimeout) ? null : false;
+            }
+
+            return change.NewLocalPath is not { } arrived ||
+                   (side.Find(arrived) is { } there && (there.FileId == 0 || there.FileId == change.FileId)) ||
+                   left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath));
+        }
+
+        // The last one first: what happened after a change tells of it.
+        for (var i = left.Count - 1; i >= 0; i--)
+        {
+            happened[left[i].Seq] = Happened(i);
+        }
+
+        foreach (var change in inOrder)
+        {
+            if (happened.GetValueOrDefault(change.Seq, true) is not true and var refused)
+            {
+                if (refused is null)
+                {
+                    later.Add(change);
+                }
+                else
+                {
+                    dropped.Add(new DroppedChange([change], change.Kind == LocalChangeKind.Deleted
+                        ? $"'{change.RemotePath}' never left the drive; the server copy is kept."
+                        : $"'{change.RemotePath}' was not renamed after all; the server copy keeps its name."));
+                }
+
+                continue;
+            }
+
             switch (change.Kind)
             {
                 case LocalChangeKind.Renamed:
-                    var chain = moves.LastOrDefault(m => LocalChanges.Same(m.NewLocal, change.LocalPath));
-                    var repeat = moves.FirstOrDefault(m => LocalChanges.Same(m.OldLocal, change.LocalPath) && LocalChanges.Same(m.NewLocal, change.NewLocalPath!));
-                    if (repeat is not null)
+                    if (AddRename(steps, change) is { } renamedBack)
                     {
-                        repeat.From.Add(change); // both of the drive's signals reported it
-                    }
-                    else if (chain is not null)
-                    {
-                        chain.NewLocal = change.NewLocalPath!;
-                        chain.From.Add(change);
-                    }
-                    else
-                    {
-                        moves.Add(new MoveDraft(change.RemotePath!, change.LocalPath, change.NewLocalPath!, change.Source, change));
+                        dropped.Add(new DroppedChange(renamedBack, null));
                     }
 
                     break;
 
                 case LocalChangeKind.Deleted:
-                    var known = deletes.FirstOrDefault(d => LocalChanges.Same(d.LocalPath, change.LocalPath));
-                    if (known is null)
-                    {
-                        deletes.Add(new DeleteDraft(change));
-                    }
-                    else
-                    {
-                        known.From.Add(change);
-                        known.IsDirectory |= change.IsDirectory;
-                        known.FileId = known.FileId != 0 ? known.FileId : change.FileId;
-                        known.Synced ??= change.Synced;
-                    }
-
+                    AddDelete(steps, change, isGone: side.Find(change.LocalPath) is null);
                     break;
 
                 default:
@@ -402,114 +505,89 @@ public static class LocalChangePlanner
         // A move the watcher reports as a delete and a new file (mock mode,
         // plain files): the same file id, else the size and write time it had
         // when last in sync (a move keeps both), preferring the same name.
-        foreach (var delete in deletes.ToList())
+        foreach (var step in steps.Where(s => s is { NewPath: null, IsDirectory: false }).ToList())
         {
-            if (delete.IsDirectory || side.Find(delete.LocalPath) is not null || (delete.Synced is null && delete.FileId == 0))
+            var (fileId, synced) = (step.From.Max(c => c.FileId), step.From.Select(c => c.Synced).FirstOrDefault(s => s is not null));
+            if (side.Find(step.DeletedAt) is not null || (synced is null && fileId == 0))
             {
                 continue;
             }
 
             var target = changed
-                .Where(i => !LocalChanges.Same(i.LocalPath, delete.LocalPath))
+                .Where(i => !LocalChanges.Same(i.LocalPath, step.DeletedAt))
                 .Select(i => (Item: i, Found: side.Find(i.LocalPath)))
                 .Where(x => x.Found is { IsDirectory: false } found &&
-                            ((delete.FileId != 0 && found.FileId == delete.FileId) ||
-                             (delete.Synced is { } synced && (found.Length, found.LastWriteUtc) == synced)))
-                .OrderByDescending(x => string.Equals(Path.GetFileName(x.Item.LocalPath), Path.GetFileName(delete.LocalPath), StringComparison.OrdinalIgnoreCase))
+                            ((fileId != 0 && found.FileId == fileId) ||
+                             (synced is not null && (found.Length, found.LastWriteUtc) == synced)))
+                .OrderByDescending(x => string.Equals(Path.GetFileName(x.Item.LocalPath), Path.GetFileName(step.DeletedAt), StringComparison.OrdinalIgnoreCase))
                 .Select(x => x.Item)
                 .FirstOrDefault();
-            if (target is not null)
+
+            // Where a later step has to do with that name, it was not free
+            // yet: the file is deleted, and sent there.
+            if (target is not null && !LocalChanges.IsUnder(target.LocalPath, step.Path) && !steps.Skip(steps.IndexOf(step) + 1).Any(s => s.Touches(target.LocalPath)))
             {
-                var move = new MoveDraft(delete.RemotePath, delete.LocalPath, target.LocalPath, null, delete.From[0]);
-                move.From.AddRange(delete.From.Skip(1));
-                moves.Add(move);
-                deletes.Remove(delete);
+                step.NewPath = target.LocalPath;
             }
         }
 
-        // A delete is read from the drive now instead of waited for.
-        var gone = new List<DeleteDraft>();
-        foreach (var delete in deletes)
+        foreach (var step in steps.ToList())
         {
-            var item = side.Find(delete.LocalPath);
-            if (item is null)
+            if (step.NewPath is not null)
             {
-                gone.Add(delete);
-            }
-            else if (delete.FileId != 0 && item.FileId == delete.FileId)
-            {
-                // Still the same item: on its way out (downloaded first for a
-                // move out of the drive), or the delete failed.
-                if (side.IsHydrating(delete.LocalPath) || now - delete.From[0].RecordedAt < LeaveTimeout)
+                if (side.Find(step.NewPath) is null && side.Find(step.Path) is not null &&
+                    !steps.Any(s => s != step && s.Touches(step.Path, step.NewPath)))
                 {
-                    later.AddRange(delete.From);
+                    steps.Remove(step);
+                    dropped.Add(new DroppedChange(step.From, $"'{step.From[0].RemotePath}' was not renamed after all; the server copy keeps its name."));
                 }
-                else
-                {
-                    dropped.Add(new DroppedChange(delete.From, $"'{delete.RemotePath}' never left the drive; the server copy is kept."));
-                }
-            }
-            else
-            {
-                // Something else is there now: it is what the server gets.
-                dropped.Add(new DroppedChange(
-                    delete.From,
-                    delete.FileId != 0 && item.FileId != 0 ? $"'{delete.RemotePath}' was replaced by a new item; its upload updates the server copy." : null));
-                ChangedAt(delete.LocalPath);
-            }
-        }
 
-        // What was inside a deleted folder goes with it: one delete.
-        var planned = new List<DeleteDraft>();
-        foreach (var delete in gone.OrderBy(d => d.LocalPath.Length))
-        {
-            var folder = planned.FirstOrDefault(p => LocalChanges.IsUnder(delete.LocalPath, p.LocalPath));
-            if (folder is null)
-            {
-                planned.Add(delete);
-            }
-            else
-            {
-                folder.IsDirectory = true;
-                folder.From.AddRange(delete.From);
-            }
-        }
-
-        foreach (var move in moves.ToList())
-        {
-            if (LocalChanges.Same(move.OldLocal, move.NewLocal))
-            {
-                moves.Remove(move);
-                dropped.Add(new DroppedChange(move.From, null)); // renamed back
                 continue;
             }
 
-            // Renamed, then deleted: the server still has it under its old name.
-            var deletedAfter = planned.FirstOrDefault(p => LocalChanges.Same(p.LocalPath, move.NewLocal));
-            if (deletedAfter is not null)
+            // Where it was, under the names the folders above it have now.
+            var after = steps.Skip(steps.IndexOf(step) + 1);
+            var place = after
+                .Where(s => s.NewPath is not null)
+                .Aggregate(step.Path, (path, move) => LocalChanges.IsUnder(path, move.Path) ? move.NewPath + path[move.Path.Length..] : path);
+            if (side.Find(place) is not { } there)
             {
-                moves.Remove(move);
-                deletedAfter.RemotePath = move.RemotePath;
-                deletedAfter.IsDirectory |= move.RemotePath.EndsWith('/');
-                deletedAfter.From.AddRange(move.From);
                 continue;
             }
 
-            if (side.Find(move.NewLocal) is null && side.Find(move.OldLocal) is not null)
+            // Something else is there now, and is what the server gets. A file
+            // goes over the file, by its upload or by the move that put it
+            // there: the delete is done with once that is.
+            var next = after.FirstOrDefault(s => s.Touches(step.Names));
+            var item = ChangedAt(place);
+            if (!step.IsDirectory && !there.IsDirectory && (next is null || (next is { IsDirectory: false, NewPath: { } to } && LocalChanges.Same(to, step.Path))))
             {
-                moves.Remove(move);
-                dropped.Add(new DroppedChange(move.From, $"'{move.RemotePath}' was not renamed after all; the server copy keeps its name."));
+                steps.Remove(step);
+                (next?.From ?? item.From).AddRange(step.From);
+                if (step.From[0].FileId != 0 && there.FileId != 0)
+                {
+                    dropped.Add(new DroppedChange([], $"'{step.From[0].RemotePath}' was replaced by a new item; its upload updates the server copy."));
+                }
+            }
+
+            // Else the old one goes first, if this one surely came after it (a
+            // delete can be reported twice, the second time once the new
+            // folder is sent).
+            else if (next is null && !changed.Any(i => (LocalChanges.Same(i.LocalPath, step.Path) || i == item) && i.From.Any(c => c.Seq > step.Seq)))
+            {
+                steps.Remove(step);
+                dropped.Add(new DroppedChange(step.From, null));
             }
         }
 
-        var folders = new List<ItemDraft>();
-        var uploads = new List<ItemDraft>();
+        var folders = new List<Item>();
+        var uploads = new List<Item>();
         foreach (var item in changed)
         {
             var found = side.Find(item.LocalPath);
-            if (found is null || planned.Any(p => LocalChanges.IsAtOrUnder(item.LocalPath, p.LocalPath)))
+            if (found is null)
             {
-                dropped.Add(new DroppedChange(item.From, null)); // gone again, or with its folder
+                dropped.Add(new DroppedChange(item.From, null)); // gone again
             }
             else if (found.IsDirectory)
             {
@@ -530,8 +608,9 @@ public static class LocalChangePlanner
         }
 
         return new LocalChangePlan(
-            moves.Select(m => new PlannedMove(m.RemotePath, m.OldLocal, m.NewLocal, m.Source, m.From)).ToList(),
-            planned.Select(d => new PlannedDelete(d.RemotePath, d.LocalPath, d.IsDirectory, d.From)).ToList(),
+            steps.Select(s => s.NewPath is null
+                ? (PlannedStep)new PlannedDelete(s.Path, s.IsDirectory, s.From)
+                : new PlannedMove(s.Path, s.NewPath, s.IsDirectory, s.Source, s.From)).ToList(),
             folders
                 .OrderBy(f => f.LocalPath.Count(c => c == Path.DirectorySeparatorChar))
                 .Select(f => new PlannedItem(f.LocalPath, f.From))
@@ -540,4 +619,111 @@ public static class LocalChangePlanner
             later,
             dropped.Where(d => d.Changes.Count > 0 || d.Reason is not null).ToList());
     }
+
+    /// <summary>Adds a rename. Returns the changes that come to nothing with it: the item is back under its name.</summary>
+    private static List<LocalChange>? AddRename(List<Step> steps, LocalChange change)
+    {
+        var (path, newPath) = (change.LocalPath, change.NewLocalPath!);
+        if (steps.FindLastIndex(s => s.Path == path && s.NewPath == newPath) is >= 0 and var repeated && NothingSince(steps, repeated, path, newPath))
+        {
+            steps[repeated].From.Add(change); // both of the drive's signals reported it
+            return null;
+        }
+
+        // Not into another item that has its first name by now.
+        if (WhatPutIt(steps, path, steps.Count) is >= 0 and var before && NothingSince(steps, before, path, newPath) &&
+            !LocalChanges.IsUnder(newPath, steps[before].Path) && !LocalChanges.IsUnder(steps[before].Path, newPath))
+        {
+            var step = steps[before];
+            step.NewPath = newPath;
+            step.From.Add(change);
+            if (step.Path != newPath)
+            {
+                return null;
+            }
+
+            steps.RemoveAt(before);
+            return step.From;
+        }
+
+        steps.Add(new Step(path, newPath, change.IsDirectory, change));
+        return null;
+    }
+
+    /// <param name="isGone">
+    /// Nothing is there now. Otherwise the delete may be of what a rename to
+    /// that name replaced, not of what it put there.
+    /// </param>
+    private static void AddDelete(List<Step> steps, LocalChange change, bool isGone)
+    {
+        var path = change.LocalPath;
+        var known = steps.FindLastIndex(s => s.NewPath is null && LocalChanges.IsAtOrUnder(path, s.Path));
+        if (known >= 0 && NothingSince(steps, known, path))
+        {
+            // Reported twice, or inside a folder that is deleted.
+            steps[known].From.Add(change);
+            steps[known].IsDirectory |= change.IsDirectory || LocalChanges.IsUnder(path, steps[known].Path);
+            return;
+        }
+
+        var delete = new Step(path, null, change.IsDirectory, change);
+
+        // What was deleted inside it goes with it, but for what the server
+        // still has elsewhere. The last one first: what stays is what the
+        // ones before it are held against.
+        for (var i = steps.Count - 1; i >= 0; i--)
+        {
+            var inside = steps[i];
+            if (inside.NewPath is null && LocalChanges.IsUnder(inside.DeletedAt, path) && LocalChanges.IsUnder(inside.Path, path) &&
+                NothingSince(steps, i, inside.Names))
+            {
+                steps.RemoveAt(i);
+                delete.From.AddRange(inside.From);
+                delete.IsDirectory = true;
+            }
+        }
+
+        // Moved there first: the server still has it where it was, unless
+        // something was moved into it or out of it meanwhile.
+        var index = steps.Count;
+        while (isGone && WhatPutIt(steps, delete.Path, index) is >= 0 and var before)
+        {
+            var move = steps[before];
+            if (steps.Skip(before + 1).Take(index - before - 1).Any(s => s.Touches(delete.Names)))
+            {
+                break;
+            }
+
+            steps.RemoveAt(before);
+            index = before;
+            delete.Path = move.Path;
+            delete.Seq = move.Seq;
+            delete.IsDirectory |= move.IsDirectory;
+            delete.From.AddRange(move.From);
+        }
+
+        steps.Insert(index, delete);
+    }
+
+    /// <summary>The move that put there what is at the path before a step, or -1: it was there, or was made there.</summary>
+    private static int WhatPutIt(List<Step> steps, string path, int before)
+    {
+        for (var i = before - 1; i >= 0; i--)
+        {
+            if (steps[i].NewPath is { } newPath && LocalChanges.Same(newPath, path))
+            {
+                return i;
+            }
+
+            if (LocalChanges.IsAtOrUnder(path, steps[i].Path) || (steps[i].NewPath is { } above && LocalChanges.IsUnder(path, above)))
+            {
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool NothingSince(List<Step> steps, int index, params IEnumerable<string> names) =>
+        !steps.Skip(index + 1).Any(s => s.Touches(names));
 }

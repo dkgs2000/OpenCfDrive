@@ -60,11 +60,14 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>
     /// The next upload arrives whole and is kept, but its answer is lost: the
     /// connection breaks instead. The delete that rclone's WebDAV sends then
-    /// is not passed on, as with <see cref="RefuseUploads"/>.
+    /// is not passed on, as with <see cref="RefuseUploads"/>. With
+    /// <see cref="RefuseLookupsAfterNextUpload"/>, nor can the file be asked
+    /// for after that. So is the answer to the next request of another
+    /// <paramref name="method"/>: a MOVE is made, and not known to be.
     /// </summary>
-    public void LoseNextAnswer() => Volatile.Write(ref _loseAnswer, 1);
+    public void LoseNextAnswer(string method = "PUT") => Volatile.Write(ref _loseAnswer, method);
 
-    private int _loseAnswer;
+    private string? _loseAnswer;
 
     /// <summary>
     /// The delete that rclone's WebDAV sends after an upload that failed is
@@ -355,9 +358,10 @@ internal sealed class TamperingServer : IDisposable
 
         using var answer = await _http.SendAsync(message).ConfigureAwait(false);
         var bytes = await answer.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-        if (request.HttpMethod == "PUT" && Interlocked.Exchange(ref _loseAnswer, 0) == 1)
+        if (Volatile.Read(ref _loseAnswer) == request.HttpMethod && Interlocked.Exchange(ref _loseAnswer, null) is not null)
         {
             _refused[path] = 0;
+            Interlocked.CompareExchange(ref _refuseLookups, 3, 1);
             context.Response.Abort();
             return;
         }

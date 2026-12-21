@@ -116,6 +116,25 @@ public class SqliteMetadataStoreTests
     }
 
     /// <summary>
+    /// Two files of the server whose names differ only in case are one path to
+    /// Windows. A lookup finds the one that has exactly this name, and else
+    /// the other.
+    /// </summary>
+    [Fact]
+    public void ALookupByLocalPath_PrefersTheExactName()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        store.UpsertFile("README.txt", @"C:\drive\README.txt", "README.txt", 0, true, false, 1, null);
+        store.UpsertFile("readme.txt", @"C:\drive\readme.txt", "readme.txt", 0, true, false, 2, null);
+
+        Assert.Equal("readme.txt", store.GetByLocalPath(@"C:\drive\readme.txt")!.RemotePath);
+        Assert.Equal("README.txt", store.GetByLocalPath(@"C:\drive\README.txt")!.RemotePath);
+        store.DeleteByRemotePath("readme.txt");
+        Assert.Equal("README.txt", store.GetByLocalPath(@"C:\drive\readme.txt")!.RemotePath);
+    }
+
+    /// <summary>
     /// A folder moved aside here under its conflict name, then moved there on
     /// the server: its rows' local paths follow their remote paths, whatever
     /// they held in between. They were cut at the length of the old name.

@@ -192,7 +192,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/list", response, cancellationToken).ConfigureAwait(false);
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
         using var doc = JsonDocument.Parse(json);
@@ -244,7 +244,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
 
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
         if (!doc.RootElement.TryGetProperty("item", out var itemElement) || itemElement.ValueKind != JsonValueKind.Object)
@@ -280,7 +280,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
     }
 
     /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
@@ -447,6 +447,7 @@ public sealed partial class RcloneRcClient : IDisposable
     {
         var path = Path.GetFullPath(localFilePath);
         var name = Path.GetFileName(path);
+        var inPlace = _sendsInPlace;
         var payload = new
         {
             srcFs = LocalFolder(Path.GetDirectoryName(path)!),
@@ -465,7 +466,8 @@ public sealed partial class RcloneRcClient : IDisposable
             // leaves the server's file whole; sent in place, it left the file
             // cut short, and the server's version was lost. Meanwhile a
             // listing shows the temporary name, as to any rclone client.
-            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = false, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
+            // In place all the same where the server refuses that rename.
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = inPlace, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
             _group = group ?? "opencfdrive",
         };
 
@@ -475,8 +477,36 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
-        await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+        }
+        catch (UploadFailedException ex)
+        {
+            _sendsInPlace = !inPlace && RefusedRename().IsMatch(ex.Message);
+            if (_sendsInPlace)
+            {
+                // Not taken, so not lost either, but goes again as one lost
+                // does: once the caller has looked at the server, and in place.
+                throw new UploadFailedException(ex.Message, answered: false);
+            }
+
+            throw;
+        }
     }
+
+    /// <summary>
+    /// Some servers take a file but do not rename it over another: Windows'
+    /// FTP server (IIS) unless it is set to, or an account that may not
+    /// rename at all. No edit would ever reach such a server under a
+    /// temporary name, so files are sent in place from then on, until one
+    /// fails that way too.
+    /// </summary>
+    private volatile bool _sendsInPlace;
+
+    // The server's answer to rclone's rename, not a connection lost at it.
+    [System.Text.RegularExpressions.GeneratedRegex(@"\bRename failed: (5\d\d |sftp: |permission denied)")]
+    private static partial System.Text.RegularExpressions.Regex RefusedRename();
 
     /// <summary>How many times in a row rclone may not say that it is there.</summary>
     private const int MissedAnswers = 5;
@@ -818,6 +848,19 @@ public sealed partial class RcloneRcClient : IDisposable
         if (!response.IsSuccessStatusCode)
         {
             throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {body}");
+        }
+    }
+
+    /// <summary>
+    /// A failed look at the server, with what rclone says of it: that it
+    /// cannot be reached is only told there (see <see cref="CloudFiles.ServerConnection.IsUnreachable"/>).
+    /// </summary>
+    private static async Task EnsureSuccessAsync(string command, HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            throw new HttpRequestException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}", null, response.StatusCode);
         }
     }
 
