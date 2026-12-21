@@ -4146,9 +4146,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return await RenameTrackedAsync(oldRelative, RelativeOf(aside), aside, record, isTrackedDirectory, source).ConfigureAwait(false);
         }
 
+        var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
+        var (_, newRemote) = ResolveRemoteFile(newRelative);
         _log?.Invoke(result.Outcome == ServerChangeOutcome.Conflict
             ? $"'{oldRelative}' was moved here to '{newRelative}', but the server no longer has it; it is gone there."
-            : $"Renamed remote '{oldRelative}' -> '{newRelative}'.");
+            : $"Renamed remote {(isTrackedDirectory ? "folder " : "")}'{fs}{oldRemote}' -> '{newRemote}'.");
         ClearState(newLocalPath);
 
         if (!IsSimulated)
