@@ -387,13 +387,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly UploadRetries _retries = new();
 
     /// <summary>
+    /// Renames and deletes that failed, each waiting for its next try by
+    /// itself: an upload of the same path that failed before does not hold
+    /// up its delete.
+    /// </summary>
+    private readonly UploadRetries _stepRetries = new();
+
+    /// <summary>
     /// The files and folders that could not be synced (those
     /// <see cref="Activity"/> counts as failing), newest first, at most
     /// <paramref name="most"/>: what went wrong, and when one is sent again.
     /// </summary>
     public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) =>
         _itemStates.NotSynced(most)
-            .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath)))
+            .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath) ?? _stepRetries.NextTry(item.LocalPath)))
             .ToList();
 
     /// <summary>
@@ -433,6 +440,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void ForgetNotSent(string localPath)
     {
         _retries.ForgetUnder(localPath);
+        _stepRetries.ForgetUnder(localPath);
         _transfers.RemoveNotSent(path => LocalChanges.IsAtOrUnder(LocalPathOf(path), localPath));
     }
 
@@ -799,7 +807,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         _rc ??= new RcloneRcClient(_rclone);
 
-        var items = await _rc.ListFilesAsync(_remote, cancellationToken).ConfigureAwait(false);
+        var items = WithoutUploadsUnderWay(await _rc.ListFilesAsync(_remote, cancellationToken).ConfigureAwait(false));
         if (items.Count == 0)
         {
             _log?.Invoke($"Remote '{_remote}' returned no items.");
@@ -962,7 +970,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // the first time too: a big folder opens as fast as its listing.
         // Only a time a change is told by is asked for (see ListingTimes).
         var withoutTimes = _capabilities.ListsWithoutTimes;
-        var items = await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false);
+        var items = WithoutUploadsUnderWay(await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false));
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
         if (withoutTimes)
         {
@@ -1182,7 +1190,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rc ??= new RcloneRcClient(_rclone);
         if (needed.Count > MaxTimeLookups)
         {
-            return await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false);
+            return WithoutUploadsUnderWay(await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false));
         }
 
         var looked = new Dictionary<string, CloudItem>(StringComparer.Ordinal);
@@ -1256,6 +1264,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         _pollSchedule.MakeAllDue();
         _retries.MakeAllDue();
+        _stepRetries.MakeAllDue();
         _keptRetries.MakeAllDue();
         return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
     }
@@ -1432,7 +1441,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var held = new List<string>();
         bool IsHeld(params string[] paths) => paths.Any(path => held.Any(h => LocalChanges.IsAtOrUnder(path, h)));
-        bool WaitsItsTurn(string path) => _retries.NextTry(path) is { } at && at > DateTimeOffset.UtcNow;
+        bool HoldsHeld(params string[] paths) => paths.Any(path => held.Any(h => LocalChanges.IsAtOrUnder(h, path)));
+        bool WaitsItsTurn(string path) => _stepRetries.NextTry(path) is { } at && at > DateTimeOffset.UtcNow;
 
         var steps = plan.Moves.Count + plan.Deletes.Count + plan.Folders.Count + plan.Uploads.Count;
         if (steps > 0)
@@ -1459,7 +1469,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var move in plan.Moves)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (IsHeld(move.OldLocalPath, move.NewLocalPath) || WaitsItsTurn(move.NewLocalPath))
+                if (IsHeld(move.OldLocalPath, move.NewLocalPath) || HoldsHeld(move.OldLocalPath, move.NewLocalPath) || WaitsItsTurn(move.NewLocalPath))
                 {
                     held.AddRange([move.OldLocalPath, move.NewLocalPath]);
                     AddSending(-1);
@@ -1499,7 +1509,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var delete in plan.Deletes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (IsHeld(delete.LocalPath) || WaitsItsTurn(delete.LocalPath))
+                if (IsHeld(delete.LocalPath) || HoldsHeld(delete.LocalPath) || WaitsItsTurn(delete.LocalPath))
                 {
                     held.Add(delete.LocalPath);
                     AddSending(-1);
@@ -1644,7 +1654,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             if (waitsAt is not null)
             {
-                _retries.Forget(waitsAt);
+                _stepRetries.Forget(waitsAt);
             }
 
             ClearStates(from);
@@ -1665,21 +1675,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
         {
+            // A rename or delete the server does not allow (403) is given up,
+            // as before: asked again, it would hold what is under it for
+            // good. The server keeps its item, which comes back here; a file
+            // renamed goes up under its new name. Anything else is tried
+            // again after its wait.
+            var givenUp = waitsAt is not null && UploadRetries.IsForbidden(ex.Message);
+
             // Told once; a later try that fails the same way is only logged.
             var told = false;
-            if ((sent ?? waitsAt) is { } retried)
+            if (sent is not null)
             {
-                var (retry, isNew) = _retries.Failed(retried, ex.Message);
+                var (retry, isNew) = _retries.Failed(sent, ex.Message);
                 told = !isNew;
-                if (sent is not null && File.Exists(sent))
+                if (File.Exists(sent))
                 {
                     _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Failed, retry.Reason, retry.At);
                 }
 
-                _log?.Invoke($"'{RelativeOf(retried)}' is tried again in {retry.Wait}.");
+                _log?.Invoke($"'{RelativeOf(sent)}' is tried again in {retry.Wait}.");
+            }
+            else if (waitsAt is not null && !givenUp)
+            {
+                var (retry, isNew) = _stepRetries.Failed(waitsAt, ex.Message);
+                told = !isNew;
+                _log?.Invoke($"'{RelativeOf(waitsAt)}' is tried again in {retry.Wait}.");
+            }
+            else if (waitsAt is not null)
+            {
+                _stepRetries.Forget(waitsAt);
+                _log?.Invoke($"The server does not allow it: '{RelativeOf(waitsAt)}' is not tried again.");
             }
 
-            done = waitsAt is null;
+            done = waitsAt is null || givenUp;
 
             // Marked before it is told: the app, told, lists them.
             var problem = $"{failed} {ProblemText.Reason(ex.Message)}";
@@ -3945,10 +3973,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task DeleteRemoteFileAsync(string relative, FileRecord? record)
     {
         var (fs, remoteFile) = ResolveRemoteFile(relative);
-        var result = await Guarded.MakeAsync(new ServerChange(
-            $"'{relative}'",
-            [new Guard(relative, Before: Expect.Row(record), After: Expect.Nothing)],
-            cancellationToken => Rc.TryDeleteFileAsync(fs, remoteFile, cancellationToken))).ConfigureAwait(false);
+        ServerChangeResult result;
+        try
+        {
+            result = await Guarded.MakeAsync(new ServerChange(
+                $"'{relative}'",
+                [new Guard(relative, Before: Expect.Row(record), After: Expect.Nothing)],
+                cancellationToken => Rc.TryDeleteFileAsync(fs, remoteFile, cancellationToken))).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (record is not null && UploadRetries.IsForbidden(ex.Message))
+        {
+            // The server does not let it go: it keeps the file, which comes
+            // back here with the next listing.
+            _store.DeleteByRemotePath(record.RemotePath);
+            throw;
+        }
 
         switch (result.Outcome)
         {
@@ -4016,7 +4055,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        Exception? failed = null;
+        // One file must not stop the rest. One that failed keeps its row,
+        // and the folder's delete is tried again; one the server does not let
+        // go (403) stays there, and comes back with its folder.
+        Exception? failed = null, forbidden = null;
         foreach (var row in _store.GetTree(relativeDirectory).Where(r => !r.IsDirectory))
         {
             try
@@ -4025,9 +4067,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
             {
-                // One file must not stop the rest.
-                _log?.Invoke($"Deleting '{row.RemotePath}' on the server failed, and is tried again: {ex.Message}");
-                failed ??= ex;
+                _log?.Invoke($"Deleting '{row.RemotePath}' on the server failed: {ex.Message}");
+                if (UploadRetries.IsForbidden(ex.Message))
+                {
+                    forbidden ??= ex;
+                }
+                else
+                {
+                    failed ??= ex;
+                }
             }
         }
 
@@ -4041,6 +4089,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
 
         _log?.Invoke($"Deleted remote folder '{fs}{remoteDirectory}' (only if it held nothing this client has not seen).");
+        if (forbidden is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(forbidden);
+        }
     }
 
     /// <summary>
@@ -4185,6 +4237,58 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
+    /// <summary>
+    /// A folder at a move's new name holds only what that move put there:
+    /// each file in it is one this client has in the folder moved, at the
+    /// version last seen. rclone moves a folder file by file where the server
+    /// cannot move it at once, and may have been stopped; the move is then
+    /// finished. A folder with anything else in it is another device's, and
+    /// nothing is moved into it.
+    /// </summary>
+    private async ValueTask<bool> HoldsOnlyWhatMovesAsync(string oldRelative, string newRelative, CloudItem? found, CancellationToken cancellationToken)
+    {
+        if (found is not { IsDirectory: true })
+        {
+            return false;
+        }
+
+        // The files moved, by their path in the folder: under the old name,
+        // or under the new one once the move is recorded.
+        var (folder, rows) = (oldRelative, _store.GetTree(oldRelative).Where(r => !r.IsDirectory).ToList());
+        if (rows.Count == 0)
+        {
+            (folder, rows) = (newRelative, _store.GetTree(newRelative).Where(r => !r.IsDirectory).ToList());
+        }
+
+        var moved = rows.ToDictionary(r => r.RemotePath[(folder.Length + 1)..], StringComparer.Ordinal);
+        var (fs, remote) = ResolveRemoteFile(newRelative);
+        var there = WithoutUploadsUnderWay(await Rc.ListFilesAsync(fs + remote, Listing(), cancellationToken).ConfigureAwait(false), under: newRelative);
+        return there.Where(item => !item.IsDirectory).All(item =>
+            moved.TryGetValue(item.RelativePath, out var row) &&
+            !FileVersions.Differs(row.Size, row.ModifiedUtc, row.Hash, item.Size, item.ModifiedTime, item.Hash));
+    }
+
+    /// <summary>
+    /// A listing without the temporary names of uploads under way (see
+    /// <see cref="RcloneRcClient.IsUploadUnderWay"/>), from this PC or
+    /// another: they would come here as files of their own, and go again.
+    /// A file of such a name the drive knows stays: left out, it would look
+    /// deleted on the server, and be deleted here.
+    /// </summary>
+    /// <param name="under">The folder the listing's paths are relative to, if not the drive's root.</param>
+    private IReadOnlyList<CloudItem> WithoutUploadsUnderWay(IReadOnlyList<CloudItem> items, string under = "")
+    {
+        if (!items.Any(item => !item.IsDirectory && RcloneRcClient.IsUploadUnderWay(item.Name)))
+        {
+            return items;
+        }
+
+        return items
+            .Where(item => item.IsDirectory || !RcloneRcClient.IsUploadUnderWay(item.Name) ||
+                           _store.GetByRemotePath(under.Length == 0 ? item.RelativePath : $"{under}/{item.RelativePath}") is not null)
+            .ToList();
+    }
+
     private static bool IsCaseOnly(string oldRelative, string newRelative) =>
         string.Equals(oldRelative, newRelative, StringComparison.OrdinalIgnoreCase);
 
@@ -4213,7 +4317,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return Guarded.MakeAsync(new ServerChange(
             $"'{oldRelative}' -> '{newRelative}'",
             [
-                new Guard(newRelative, Before: overWhat, After: isDirectory ? Expect.Folder : Expect.Row(record)),
+                new Guard(
+                    newRelative,
+                    Before: overWhat,
+                    After: isDirectory
+                        ? Expect.Where("a folder of what is moved", (found, cancellationToken) => HoldsOnlyWhatMovesAsync(oldRelative, newRelative, found, cancellationToken))
+                        : Expect.Row(record)),
                 new Guard(oldRelative, Before: isDirectory ? Expect.Folder : Expect.AnyFile, After: Expect.Nothing, ServerRefuses: true),
             ],
             isDirectory
@@ -4231,7 +4340,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var now = DateTimeOffset.UtcNow;
         if (isDirectory)
         {
-            _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
+            _store.RenameTree(oldRelative, newRelative, newLocalPath);
             foreach (var row in _store.GetTree(newRelative))
             {
                 _localChangeAt[row.RemotePath] = now;
@@ -4267,7 +4376,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var aside = ConflictCopies.PathFor(newLocalPath, isDirectory ? Directory.GetLastWriteTime(newLocalPath) : File.GetLastWriteTime(newLocalPath));
         if (isDirectory)
         {
-            _store.RenameTree(oldRelative, oldRelative, oldLocalPath, newLocalPath);
+            _store.RenameTree(oldRelative, oldRelative, newLocalPath);
             Directory.Move(newLocalPath, aside);
         }
         else
@@ -4464,9 +4573,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _wholeDriveLookedAt = DateTimeOffset.UtcNow;
         int files = 0, folders = 0;
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
+        // What failed and waits for its next try is left to that: found
+        // again here, it would go at once, whatever its wait (a file the
+        // server refuses as too big, once a day, would go every hour).
         foreach (var folder in Directory.EnumerateDirectories(_syncRootPath, "*", options))
         {
-            if (_store.GetByRemotePath(RelativeOf(folder) + "/") is null && !_placeholders.QueryState(folder).IsPlaceholder)
+            if (!_retries.Has(folder) && _store.GetByRemotePath(RelativeOf(folder) + "/") is null && !_placeholders.QueryState(folder).IsPlaceholder)
             {
                 _changes.Changed(folder);
                 _itemStates.WaitingToUpload(folder);
@@ -4476,7 +4588,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
         {
-            if (!IsStateFile(file) && HasUnsyncedLocalChanges(file))
+            if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             {
                 _changes.Changed(file);
                 _itemStates.WaitingToUpload(file);

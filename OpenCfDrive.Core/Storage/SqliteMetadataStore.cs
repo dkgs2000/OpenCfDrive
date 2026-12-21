@@ -103,6 +103,10 @@ public sealed class SqliteMetadataStore
         indexes.CommandText = @"
             CREATE INDEX IF NOT EXISTS idx_files_remote_path ON Files(RemotePath);
             CREATE INDEX IF NOT EXISTS idx_files_local_path ON Files(LocalPath);
+            -- Local paths are looked up ignoring case, as Windows names them: this
+            -- index serves that (the one above cannot), else each lookup reads
+            -- every row, and a scan of the drive takes minutes.
+            CREATE INDEX IF NOT EXISTS idx_files_local_path_nocase ON Files(LocalPath COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_files_file_identity ON Files(FileIdentity);
             CREATE INDEX IF NOT EXISTS idx_files_file_id ON Files(FileId);
         ";
@@ -457,14 +461,16 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// Re-keys a directory and everything below it after a rename/move: remote
-    /// paths, identities (which equal the remote paths) and local paths.
+    /// paths, identities (which equal the remote paths) and local paths. A
+    /// local path is made from the new remote path below the folder, not from
+    /// the local path the row had: that may already point elsewhere (a folder
+    /// moved aside under a conflict name, then moved on the server).
     /// </summary>
-    public int RenameTree(string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
+    public int RenameTree(string oldDirectory, string newDirectory, string newLocalDirectory)
     {
         var oldPrefix = oldDirectory.TrimEnd('/') + "/";
         var newPrefix = newDirectory.TrimEnd('/') + "/";
-        var oldLocal = oldLocalDirectory.TrimEnd('\\');
-        var newLocal = newLocalDirectory.TrimEnd('\\');
+        var newLocal = Path.TrimEndingDirectorySeparator(newLocalDirectory);
 
         // Rows left at the new name describe what the server no longer has
         // there: it had nothing when the folder was moved over it. Only
@@ -482,12 +488,15 @@ public sealed class SqliteMetadataStore
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
                    FileIdentity = @newPrefix || substr(FileIdentity, length(@oldPrefix) + 1),
-                   LocalPath = @newLocal || substr(LocalPath, length(@oldLocal) + 1)
+                   LocalPath = CASE
+                       WHEN length(RemotePath) = length(@oldPrefix) THEN @newLocal
+                       ELSE @newLocal || @separator || replace(rtrim(substr(RemotePath, length(@oldPrefix) + 1), '/'), '/', @separator)
+                   END
              WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix;";
         command.Parameters.AddWithValue("@oldPrefix", oldPrefix);
         command.Parameters.AddWithValue("@newPrefix", newPrefix);
-        command.Parameters.AddWithValue("@oldLocal", oldLocal);
         command.Parameters.AddWithValue("@newLocal", newLocal);
+        command.Parameters.AddWithValue("@separator", Path.DirectorySeparatorChar.ToString());
         var renamed = command.ExecuteNonQuery();
         transaction.Commit();
         return renamed;

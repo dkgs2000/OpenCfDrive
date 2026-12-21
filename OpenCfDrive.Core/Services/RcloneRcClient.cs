@@ -85,10 +85,13 @@ public sealed partial class RcloneRcClient : IDisposable
     /// Lists everything below <paramref name="remotePath"/>, recursively. Like
     /// <see cref="ListDirectoryAsync"/>, paths are relative to it.
     /// </summary>
-    public async Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, CancellationToken cancellationToken = default) =>
+        ListFilesAsync(remotePath, ListingOptions.Default, cancellationToken);
+
+    public async Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, ListingOptions options, CancellationToken cancellationToken = default)
     {
         var (fs, remote) = SplitRemote(remotePath);
-        return RelativeTo(remote, await ListAsync(fs, remote, recurse: true, ListingOptions.Default, cancellationToken).ConfigureAwait(false));
+        return RelativeTo(remote, await ListAsync(fs, remote, recurse: true, options, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -202,7 +205,7 @@ public sealed partial class RcloneRcClient : IDisposable
 
         foreach (var entry in listElement.EnumerateArray())
         {
-            if (ParseItem(entry, options.HashType) is { } item && !(item is { IsDirectory: false } && IsUploadUnderWay(item.Name)))
+            if (ParseItem(entry, options.HashType) is { } item)
             {
                 items.Add(item);
             }
@@ -214,7 +217,8 @@ public sealed partial class RcloneRcClient : IDisposable
     /// <summary>
     /// The temporary name rclone sends a file under, where the remote can
     /// rename (rclone's partial uploads: "report.docx.1a2b3c4d.partial"):
-    /// an upload under way, from this PC or another, not a file of its own.
+    /// an upload under way, from this PC or another, unless it is a file of
+    /// that name the drive knows (the engine leaves those in its listings).
     /// </summary>
     public static bool IsUploadUnderWay(string name) => UploadUnderWay().IsMatch(name);
 
@@ -433,8 +437,8 @@ public sealed partial class RcloneRcClient : IDisposable
             // local disk), rclone sends it under a temporary name and renames
             // it at the end, as rclone mount does, so an upload broken off
             // leaves the server's file whole; sent in place, it left the file
-            // cut short, and the server's version was lost. Listings do not
-            // show the temporary name (IsUploadUnderWay).
+            // cut short, and the server's version was lost. The engine's
+            // listings do not show the temporary name (IsUploadUnderWay).
             _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = false, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
             _group = group ?? "opencfdrive",
         };
@@ -624,6 +628,8 @@ public sealed partial class RcloneRcClient : IDisposable
         string destinationRemote,
         CancellationToken cancellationToken = default)
     {
+        // Where the server cannot move a file, rclone copies it there and
+        // deletes it: a big file takes as long as its copy.
         var payload = new
         {
             srcFs = fs,
@@ -632,22 +638,7 @@ public sealed partial class RcloneRcClient : IDisposable
             dstRemote = destinationRemote,
         };
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/movefile")
-        {
-            Content = new StringContent(
-                JsonSerializer.Serialize(payload),
-                System.Text.Encoding.UTF8,
-                "application/json"),
-        };
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"operations/movefile failed ({(int)response.StatusCode}): {body}");
-        }
+        await PostWhileAliveAsync("operations/movefile", payload, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -721,7 +712,7 @@ public sealed partial class RcloneRcClient : IDisposable
     {
         // Empty folders move too: a folder made here is on the server even
         // with nothing in it, and must stay there under its new name.
-        await PostAsync(
+        await PostWhileAliveAsync(
             "sync/move",
             new { srcFs = AsFolderRoot(srcFs), dstFs = AsFolderRoot(dstFs), createEmptySrcDirs = true, deleteEmptySrcDirs = true },
             cancellationToken).ConfigureAwait(false);
@@ -762,6 +753,27 @@ public sealed partial class RcloneRcClient : IDisposable
         {
             // Best effort: missing, not a directory, or not empty all mean
             // there is nothing more to remove.
+        }
+    }
+
+    /// <summary>
+    /// A request that can take long, a move: a server that cannot move a
+    /// folder at once (S3 and the like) has it copied and deleted file by
+    /// file. It has no time limit while rclone is there, as an upload; with
+    /// one, a big folder's move was cut off every time, and half done.
+    /// </summary>
+    private async Task PostWhileAliveAsync(string command, object payload, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/{command}")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {body}");
         }
     }
 

@@ -74,7 +74,10 @@ folder on demand.
   second after the last change. The whole drive is read for changes at start,
   once an hour (Nextcloud's full local discovery), and at the next run after
   the watcher lost events (its buffer overflowed, or it stopped and was
-  started again).
+  started again). What waits to be tried again after a failure is left to its
+  wait by those reads. A local path is looked up in the store whatever its
+  case, through an index of its own (`idx_files_local_path_nocase`), so a read
+  of the whole drive costs one index search a file, not a pass over the table.
 - When the server can't be reached, the drive is offline. It serves what is
   local and keeps local changes until the server answers.
 
@@ -607,8 +610,10 @@ the path holds once it is made (`After`):
 2. **Act** if every path holds what the change may be made over.
 3. **Otherwise, nothing is changed.** If every path already holds what the
    change leaves there, the change was made already (by an earlier try whose
-   answer was lost, or by another device), and that counts as done. Anything
-   else is a conflict, and the caller resolves it by one rule for each kind:
+   answer was lost, or by another device), and that counts as done. A path
+   that holds neither, or the source of a move gone, is a conflict (a change
+   made only in part is not, see 5), and the caller resolves it by one rule
+   for each kind:
 
    | Conflict | What happens |
    |---|---|
@@ -625,6 +630,21 @@ the path holds once it is made (`After`):
    conflict, or nothing changed, and then the failure stands and the step is
    tried again later (`UploadRetries`). An unreachable server isn't looked at:
    the run stops and the drive is offline.
+5. **A change made in part is finished, not a conflict.** A folder move is
+   file by file on a remote that can't move folders (S3, Swift, B2): one that
+   stops half way leaves some files under the old name and some under the new.
+   When no path holds anything but what the change may be made over or what it
+   leaves there, the change was begun before: it is made again, which moves
+   what is left. Only a path that holds neither is a conflict. For a moved
+   folder, what it leaves is "a folder of what is moved": a folder at the new
+   name with no file other than the files moved (by name, size and hash or
+   time), so a folder that another device made there with other files in it is
+   a conflict, and nothing is merged into it. After a failure, a change made
+   in part stays failed and is finished by the next try.
+
+A move has no time limit while rclone answers, as an upload (below): a folder
+moved file by file can take long, and broken off by a timeout it would be left
+half way.
 
 A failed rename or delete holds back what is at or under its paths for that
 run: an upload into a folder whose rename failed would recreate the old
@@ -792,7 +812,8 @@ move exist on only some remotes, so they aren't used either.
     name (`report.docx.1a2b3c4d.partial`) and renames it at the end, as rclone
     mount does, so an upload broken off leaves the server's file whole; sent
     in place, it left the file cut short. Listings leave such names out
-    (`RcloneRcClient.IsUploadUnderWay`). Until it is sent it is held open for
+    (`RcloneRcClient.IsUploadUnderWay`), unless the store knows a file of that
+    name, which is then a file as any other. Until it is sent it is held open for
     reading, so a file that a program is writing is refused and none can
     change it meanwhile.
   - The folder is given as a local remote with names as they are on disk
@@ -836,9 +857,14 @@ move exist on only some remotes, so they aren't used either.
     before the next start, and stays listed as failed. A rename or a delete
     that fails is sent again the same way, after the same waits; until it
     goes, what is at or under its names waits too (an upload into a folder
-    whose rename failed would make the old folder again on the server). One
-    the server forbids (403) is told and tried again each hour, not undone
-    here (Nextcloud brings the item back). A file another program holds open
+    whose rename failed would make the old folder again on the server), and so
+    does a rename or delete of what is above a path held. Their waits are
+    their own: a delete of a file whose upload waits isn't held by that wait.
+    One the server forbids (403) is told and not tried again, as Nextcloud
+    does: asked again it would not change, and what is under it would wait
+    for good. Nothing is lost: the server keeps its item, which comes back
+    here (a file renamed is then there under both names, and goes up under
+    the new one). A file another program holds open
     is asked of the disk at each run, and sent once it opens. In memory only:
     the service looks for everything not sent when it starts.
   - rclone's WebDAV deletes the file on the server after an upload that failed,

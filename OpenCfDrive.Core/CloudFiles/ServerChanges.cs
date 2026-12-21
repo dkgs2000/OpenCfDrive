@@ -114,13 +114,20 @@ public sealed record ServerChangeResult(ServerChangeOutcome Outcome, IReadOnlyDi
 /// is in doubt.
 /// <list type="bullet">
 /// <item>Before acting, each path is looked up (one request each, unless the
-/// server refuses the change by itself). If one holds anything but what the
-/// change expects before, nothing is done: it is the same change made
-/// already (every path as after) or a conflict, which the caller resolves.</item>
+/// server refuses the change by itself). If each holds what the change
+/// expects before, it is made.</item>
+/// <item>Otherwise every path is looked at, and each must hold what the
+/// change expects before, or what it leaves there: a path that holds the
+/// change's own result is no obstacle. Then the change is made already
+/// (every path as after), or partly (an earlier try, a folder rclone moved
+/// file by file and was stopped), and it is finished. A path that holds
+/// neither is someone else's: a conflict, which the caller resolves; so is a
+/// path the server checks itself that does not hold what is expected before
+/// (a move whose source is gone cannot be made).</item>
 /// <item>A change lost on its way is looked at again and made again.</item>
-/// <item>A change that failed is looked at again: done after all (the answer
-/// was lost), nothing changed (the failure stands, and the step is tried
-/// again later), or a conflict.</item>
+/// <item>A change that failed is looked at again, by the same rule: done
+/// after all (the answer was lost), a conflict, or else the failure stands,
+/// and the step is tried again later.</item>
 /// </list>
 /// rclone has no conditional request (an If-Match, as Nextcloud's client
 /// sends), so between the look and the act another device can still write:
@@ -138,12 +145,15 @@ public sealed class ServerChanges(
         for (var resends = 0; ; resends++)
         {
             var seen = new Dictionary<string, CloudItem?>(StringComparer.Ordinal);
-            var off = await FirstOffAsync(change.Guards.Where(g => !g.ServerRefuses), g => g.Before, seen, cancellationToken).ConfigureAwait(false);
-            if (off is not null)
+            if (await FirstOffAsync(change.Guards.Where(g => !g.ServerRefuses), g => g.Before, seen, cancellationToken).ConfigureAwait(false) is not null)
             {
-                return await FirstOffAsync(change.Guards, g => g.After, seen, cancellationToken).ConfigureAwait(false) is null
-                    ? new ServerChangeResult(ServerChangeOutcome.AlreadyMade, seen)
-                    : new ServerChangeResult(ServerChangeOutcome.Conflict, seen, off);
+                var (outcome, at) = await AssessAsync(change, seen, cancellationToken).ConfigureAwait(false);
+                if (outcome is { } done)
+                {
+                    return new ServerChangeResult(done, seen, at);
+                }
+
+                log?.Invoke($"{change.What} is partly made already (an earlier try); the rest is made now.");
             }
 
             try
@@ -172,7 +182,7 @@ public sealed class ServerChanges(
         }
     }
 
-    /// <summary>What a failed change did: made after all, a conflict, or null when nothing changed (the failure stands).</summary>
+    /// <summary>What a failed change did: made after all, a conflict, or null when it still is to be made (the failure stands).</summary>
     private async Task<ServerChangeResult?> AfterFailureAsync(ServerChange change, CancellationToken cancellationToken)
     {
         if (change.Guards.Count == 0)
@@ -183,20 +193,65 @@ public sealed class ServerChanges(
         var seen = new Dictionary<string, CloudItem?>(StringComparer.Ordinal);
         try
         {
-            if (await FirstOffAsync(change.Guards, g => g.After, seen, cancellationToken).ConfigureAwait(false) is null)
+            var (outcome, at) = await AssessAsync(change, seen, cancellationToken).ConfigureAwait(false);
+            return outcome switch
             {
-                return new ServerChangeResult(ServerChangeOutcome.Made, seen);
-            }
-
-            return await FirstOffAsync(change.Guards, g => g.Before, seen, cancellationToken).ConfigureAwait(false) is { } off
-                ? new ServerChangeResult(ServerChangeOutcome.Conflict, seen, off)
-                : null;
+                ServerChangeOutcome.AlreadyMade => new ServerChangeResult(ServerChangeOutcome.Made, seen),
+                ServerChangeOutcome.Conflict => new ServerChangeResult(ServerChangeOutcome.Conflict, seen, at),
+                _ => null,
+            };
         }
         catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
             log?.Invoke($"{change.What} failed, and what the server has now could not be looked up: {ex.Message}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Where a change stands, from every path it touches (each looked up
+    /// once): made already, a conflict at the guard returned, or null when it
+    /// is still to be made, wholly or in part.
+    /// </summary>
+    private async Task<(ServerChangeOutcome? Outcome, Guard? At)> AssessAsync(
+        ServerChange change,
+        Dictionary<string, CloudItem?> seen,
+        CancellationToken cancellationToken)
+    {
+        var made = true;
+        Guard? cannot = null;
+        foreach (var guard in change.Guards)
+        {
+            var found = await LookUpAsync(guard.Path, seen, cancellationToken).ConfigureAwait(false);
+            var after = await guard.After.MatchesAsync(found, cancellationToken).ConfigureAwait(false);
+            var before = ReferenceEquals(guard.Before, Expect.Anything) ||
+                         await guard.Before.MatchesAsync(found, cancellationToken).ConfigureAwait(false);
+            if (!before && !after)
+            {
+                return (ServerChangeOutcome.Conflict, guard);
+            }
+
+            made &= after;
+            if (!before && guard.ServerRefuses)
+            {
+                cannot ??= guard;
+            }
+        }
+
+        return made ? (ServerChangeOutcome.AlreadyMade, null)
+            : cannot is not null ? (ServerChangeOutcome.Conflict, cannot)
+            : (null, null);
+    }
+
+    private async Task<CloudItem?> LookUpAsync(string path, Dictionary<string, CloudItem?> seen, CancellationToken cancellationToken)
+    {
+        if (!seen.TryGetValue(path, out var found))
+        {
+            found = await lookUp(path, cancellationToken).ConfigureAwait(false);
+            seen[path] = found;
+        }
+
+        return found;
     }
 
     /// <summary>What a path holds, for the log.</summary>
@@ -222,12 +277,7 @@ public sealed class ServerChanges(
                 continue;
             }
 
-            if (!seen.TryGetValue(guard.Path, out var found))
-            {
-                found = await lookUp(guard.Path, cancellationToken).ConfigureAwait(false);
-                seen[guard.Path] = found;
-            }
-
+            var found = await LookUpAsync(guard.Path, seen, cancellationToken).ConfigureAwait(false);
             if (!await expect.MatchesAsync(found, cancellationToken).ConfigureAwait(false))
             {
                 return guard;

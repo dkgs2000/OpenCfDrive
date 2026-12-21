@@ -493,12 +493,12 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A delete that the server refuses is told once, and tried again until
-    /// the server takes it. Meanwhile the server keeps the file, and it does
-    /// not come back here: the delete is still to be sent.
+    /// A delete that the server does not allow (403) is told and not tried
+    /// again: asking again would not change that. The file is not lost: the
+    /// server keeps it, and it comes back here.
     /// </summary>
     [SkippableFact]
-    public async Task ADeleteTheServerRefuses_IsTold_AndTriedAgain()
+    public async Task ADeleteTheServerRefuses_IsTold_AndTheFileComesBack()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -511,6 +511,84 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await sent.WaitAsync(Timeout);
 
+        server.Refuses = "DELETE";
+        var failed = drive.Next("Delete propagation failed for 'note.txt'");
+        Run($"/c del \"{drive.PathOf("note.txt")}\"");
+        await failed.WaitAsync(Timeout);
+        server.Refuses = null;
+        Assert.Single(drive.Problems);
+        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Run($"/c type \"{drive.PathOf("note.txt")}\" > nul"); // downloads it
+        Assert.Equal("first", File.ReadAllText(drive.PathOf("note.txt")));
+    }
+
+    /// <summary>
+    /// A rename that the server does not allow (403) is told and not tried
+    /// again: held, it would hold the file for good. Nothing is lost: the
+    /// file goes up under its new name, and comes back under the old one,
+    /// which the server kept.
+    /// </summary>
+    [SkippableFact]
+    public async Task ARenameTheServerRefuses_IsTold_AndTheFileIsThereUnderBothNames()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.Refuses = "MOVE";
+        sent = drive.Next("Uploaded 'other.txt'");
+        var failed = drive.Next("Rename propagation failed for 'note.txt'");
+        Run($"/c ren \"{drive.PathOf("note.txt")}\" other.txt");
+        await failed.WaitAsync(Timeout);
+        server.Refuses = null;
+        Assert.Single(drive.Problems);
+        Assert.Contains(
+            drive.Engine.NotSynced(),
+            item => item.Path == "other.txt" && item.Problem.StartsWith("Renaming it on the server failed. ", StringComparison.Ordinal));
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        foreach (var name in new[] { "note.txt", "other.txt" })
+        {
+            Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, name));
+            Run($"/c type \"{drive.PathOf(name)}\" > nul"); // downloads it
+            Assert.Equal("first", File.ReadAllText(drive.PathOf(name)));
+        }
+
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// A delete that fails (here a 409; a lock, a server error) is told once,
+    /// and tried again until the server takes it. Meanwhile the server keeps the file, and it does
+    /// not come back here: the delete is still to be sent.
+    /// </summary>
+    [SkippableFact]
+    public async Task ADeleteThatFails_IsTold_AndTriedAgain()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.RefusalStatus = 409;
         server.Refuses = "DELETE";
         var failed = drive.Next("Delete propagation failed for 'note.txt'");
         Run($"/c del \"{drive.PathOf("note.txt")}\"");
@@ -536,13 +614,13 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A rename that the server refuses is told once, and tried again until
-    /// the server takes it. Meanwhile the file waits under its new name: it
+    /// A rename that fails (here a 409; a lock, a server error) is told once,
+    /// and tried again until the server takes it. Meanwhile the file waits under its new name: it
     /// is not sent as a new file, and its old name does not come back. Then
     /// it is on the server under its new name only.
     /// </summary>
     [SkippableFact]
-    public async Task ARenameTheServerRefuses_IsTold_AndTriedAgain()
+    public async Task ARenameThatFails_IsTold_AndTriedAgain()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -555,6 +633,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await sent.WaitAsync(Timeout);
 
+        server.RefusalStatus = 409;
         server.Refuses = "MOVE";
         var failed = drive.Next("Rename propagation failed for 'note.txt'");
         Run($"/c ren \"{drive.PathOf("note.txt")}\" other.txt");

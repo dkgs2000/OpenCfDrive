@@ -69,8 +69,11 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>It answers again; what was asked meanwhile is lost.</summary>
     public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
 
-    /// <summary>Requests of this kind (MOVE, DELETE) are refused; null for none.</summary>
+    /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
+
+    /// <summary>How a request is refused: 403 Forbidden (not allowed), or another status (409 Conflict, which rclone does not ask again).</summary>
+    public int RefusalStatus { get; set; } = 403;
 
     /// <summary>
     /// After the next upload, a file asked for by itself is refused, once
@@ -260,8 +263,9 @@ internal sealed class TamperingServer : IDisposable
                     Interlocked.Increment(ref _refusedLookups);
                 }
 
-                context.Response.StatusCode = 403;
-                context.Response.StatusDescription = "Forbidden";
+                var status = refusedLookup ? 403 : RefusalStatus;
+                context.Response.StatusCode = status;
+                context.Response.StatusDescription = status switch { 403 => "Forbidden", 409 => "Conflict", _ => "Refused" };
                 context.Response.Close();
                 return;
             }

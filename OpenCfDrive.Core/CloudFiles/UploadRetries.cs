@@ -132,6 +132,9 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     [GeneratedRegex(@"\b413 (Payload|Request Entity|Content) Too Large|\b415 Unsupported Media Type", RegexOptions.IgnoreCase)]
     private static partial Regex TooMuch();
 
+    /// <summary>The server does not allow it (403): asking again will not change that.</summary>
+    public static bool IsForbidden(string message) => Forbidden().IsMatch(message);
+
     [GeneratedRegex(@"\b403 Forbidden", RegexOptions.IgnoreCase)]
     private static partial Regex Forbidden();
 }

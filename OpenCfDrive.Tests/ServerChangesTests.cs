@@ -210,6 +210,51 @@ public sealed class ServerChangesTests
         Assert.Null(result.Found);
     }
 
+    /// <summary>
+    /// A move the server left half done (S3 copies, then deletes; a folder is
+    /// moved file by file, and was stopped): the new name holds the moved
+    /// item, and the old name still does too. That is this change's own
+    /// result, not someone else's item: the move is finished, no conflict.
+    /// </summary>
+    [Fact]
+    public async Task AMoveLeftHalfDone_IsFinished()
+    {
+        var moved = ServerFile("a.txt", 3, "a");
+        _server["a.txt"] = moved;
+        _server["b.txt"] = moved;
+
+        var result = await New().MakeAsync(Move(moved));
+
+        Assert.Equal(ServerChangeOutcome.Made, result.Outcome);
+        Assert.False(_server.ContainsKey("a.txt"));
+        Assert.Same(moved, _server["b.txt"]);
+        Assert.Contains(_log, line => line.Contains("partly made", StringComparison.Ordinal));
+    }
+
+    /// <summary>A move that failed half way: the failure stands (it is tried again later), and that try finishes it.</summary>
+    [Fact]
+    public async Task AMoveThatFailedHalfWay_Fails_AndTheNextTryFinishesIt()
+    {
+        var moved = ServerFile("a.txt", 3, "a");
+        _server["a.txt"] = moved;
+        var changes = New();
+        var halfWay = Move(moved) with
+        {
+            Act = _ =>
+            {
+                _server["b.txt"] = moved;
+                throw new InvalidOperationException("operations/movefile failed (500): 500 Internal Server Error");
+            },
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => changes.MakeAsync(halfWay));
+        var result = await changes.MakeAsync(Move(moved));
+
+        Assert.Equal(ServerChangeOutcome.Made, result.Outcome);
+        Assert.False(_server.ContainsKey("a.txt"));
+        Assert.Same(moved, _server["b.txt"]);
+    }
+
     [Fact]
     public async Task AChangeLostOnItsWay_IsLookedAtAndSentAgain()
     {
