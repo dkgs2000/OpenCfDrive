@@ -1029,6 +1029,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         var first = drive.Next("Uploaded 'note.txt'");
         File.WriteAllText(path, "first\r\n");
         await first.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that sent it, which then makes it a placeholder
+        AssertInSync(path);
         var written = File.GetLastWriteTimeUtc(path);
 
         var renamed = drive.Next("Renamed remote");
