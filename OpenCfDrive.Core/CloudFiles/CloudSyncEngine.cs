@@ -807,7 +807,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         _rc ??= new RcloneRcClient(_rclone);
 
-        var items = WithoutUploadsUnderWay(await _rc.ListFilesAsync(_remote, cancellationToken).ConfigureAwait(false));
+        var items = await _rc.ListFilesAsync(_remote, cancellationToken).ConfigureAwait(false);
         if (items.Count == 0)
         {
             _log?.Invoke($"Remote '{_remote}' returned no items.");
@@ -970,7 +970,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // the first time too: a big folder opens as fast as its listing.
         // Only a time a change is told by is asked for (see ListingTimes).
         var withoutTimes = _capabilities.ListsWithoutTimes;
-        var items = WithoutUploadsUnderWay(await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false));
+        var items = await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false);
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
         if (withoutTimes)
         {
@@ -1190,7 +1190,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rc ??= new RcloneRcClient(_rclone);
         if (needed.Count > MaxTimeLookups)
         {
-            return WithoutUploadsUnderWay(await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false));
+            return await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false);
         }
 
         var looked = new Dictionary<string, CloudItem>(StringComparer.Ordinal);
@@ -4262,31 +4262,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var moved = rows.ToDictionary(r => r.RemotePath[(folder.Length + 1)..], StringComparer.Ordinal);
         var (fs, remote) = ResolveRemoteFile(newRelative);
-        var there = WithoutUploadsUnderWay(await Rc.ListFilesAsync(fs + remote, Listing(), cancellationToken).ConfigureAwait(false), under: newRelative);
+        var there = await Rc.ListFilesAsync(fs + remote, Listing(), cancellationToken).ConfigureAwait(false);
         return there.Where(item => !item.IsDirectory).All(item =>
             moved.TryGetValue(item.RelativePath, out var row) &&
             !FileVersions.Differs(row.Size, row.ModifiedUtc, row.Hash, item.Size, item.ModifiedTime, item.Hash));
-    }
-
-    /// <summary>
-    /// A listing without the temporary names of uploads under way (see
-    /// <see cref="RcloneRcClient.IsUploadUnderWay"/>), from this PC or
-    /// another: they would come here as files of their own, and go again.
-    /// A file of such a name the drive knows stays: left out, it would look
-    /// deleted on the server, and be deleted here.
-    /// </summary>
-    /// <param name="under">The folder the listing's paths are relative to, if not the drive's root.</param>
-    private IReadOnlyList<CloudItem> WithoutUploadsUnderWay(IReadOnlyList<CloudItem> items, string under = "")
-    {
-        if (!items.Any(item => !item.IsDirectory && RcloneRcClient.IsUploadUnderWay(item.Name)))
-        {
-            return items;
-        }
-
-        return items
-            .Where(item => item.IsDirectory || !RcloneRcClient.IsUploadUnderWay(item.Name) ||
-                           _store.GetByRemotePath(under.Length == 0 ? item.RelativePath : $"{under}/{item.RelativePath}") is not null)
-            .ToList();
     }
 
     private static bool IsCaseOnly(string oldRelative, string newRelative) =>

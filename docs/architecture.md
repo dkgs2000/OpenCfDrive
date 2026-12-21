@@ -811,11 +811,11 @@ move exist on only some remotes, so they aren't used either.
     rename (SFTP, FTP, SMB, a local disk), rclone sends it under a temporary
     name (`report.docx.1a2b3c4d.partial`) and renames it at the end, as rclone
     mount does, so an upload broken off leaves the server's file whole; sent
-    in place, it left the file cut short. Listings leave such names out
-    (`RcloneRcClient.IsUploadUnderWay`), unless the store knows a file of that
-    name, which is then a file as any other. Until it is sent it is held open for
-    reading, so a file that a program is writing is refused and none can
-    change it meanwhile.
+    in place, it left the file cut short. While it is sent, a listing shows
+    the temporary name as a file like any other, as it does to any rclone
+    client; it goes with the next listing after the rename. Until it is sent
+    it is held open for reading, so a file that a program is writing is
+    refused and none can change it meanwhile.
   - The folder is given as a local remote with names as they are on disk
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find
