@@ -4519,7 +4519,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 ? async cancellationToken =>
                 {
                     _movesBegun[(oldRelative, newRelative)] = 0;
-                    await Rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote, cancellationToken).ConfigureAwait(false);
+                    await Rc.MoveDirectoryAsync(fs, oldRemote, newRemote, cancellationToken).ConfigureAwait(false);
                     await Rc.RemoveEmptyDirectoriesAsync(fs, oldRemote, cancellationToken).ConfigureAwait(false);
                 }
                 : cancellationToken => Rc.MoveFileAsync(fs, oldRemote, newRemote, cancellationToken))).ConfigureAwait(false);

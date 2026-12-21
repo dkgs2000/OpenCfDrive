@@ -456,7 +456,7 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
-        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; OtherCalls = 0; Errors = 0
+        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; ConfigReads = 0; OtherCalls = 0; Errors = 0
     }
     $lines = New-Object System.Collections.Generic.List[string]
 
@@ -478,6 +478,8 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
             # name that is never there; it is not a lookup of a file.
             '^operations/stat$' { if ($parameters.Contains('.opencfdrive-check')) { $activity.ServerChecks++ } else { $activity.Lookups++ } }
             '^operations/hashsumfile$' { $activity.LocalHashes++ }
+            # rclone reads its own config file for it; the server is not asked.
+            '^config/get$' { $activity.ConfigReads++ }
             default { $activity.OtherCalls++ }
         }
         if ($parameters.Length -gt 160) { $parameters = $parameters.Substring(0, 160) + "..." }
@@ -499,9 +501,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 }
 
 function Format-Activity($Counts) {
-    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, other {9}, err {10}" -f `
+    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, config {9}, other {10}, err {11}" -f `
         $Counts.Uploads, $Counts.DownloadBytes, $Counts.ServerRenames, $Counts.ServerDeletes, $Counts.ServerFolders,
-        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.OtherCalls, $Counts.Errors
+        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.ConfigReads, $Counts.OtherCalls, $Counts.Errors
 }
 
 # Throws if the client did more than the scenario's budget allows. Listings
@@ -517,6 +519,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
         if ($key -in @("Uploads", "Lookups")) { $allowed += $Activity.Resends }
         # Each upload's hash is compared with the server's.
         if ($key -eq "LocalHashes" -and (Test-ServerHasHashes)) { $allowed += $Activity.Counts.Uploads }
+        # A move looks up what kind of remote it is for.
+        if ($key -eq "ConfigReads") { $allowed += $Activity.Counts.ServerRenames }
         if ($Activity.Counts[$key] -gt $allowed) { $over += "$key $($Activity.Counts[$key]) > $allowed" }
     }
     if ($over.Count -gt 0) {

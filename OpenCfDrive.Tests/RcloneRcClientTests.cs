@@ -211,11 +211,11 @@ public sealed class RcloneRcClientTests
         }
 
         await IsMoved(() => rc.MoveFileAsync(remote, "a.txt", "b.txt"), "a.txt", "b.txt");
-        await IsMoved(() => rc.MoveDirectoryAsync(remote + "folder", remote + "other"), "folder/x.txt", "other/x.txt");
+        await IsMoved(() => rc.MoveDirectoryAsync(remote, "folder", "other"), "folder/x.txt", "other/x.txt");
 
         // And one that is answered.
         await rc.MoveFileAsync(remote, "b.txt", "c.txt");
-        await rc.MoveDirectoryAsync(remote + "other", remote + "again");
+        await rc.MoveDirectoryAsync(remote, "other", "again");
         Assert.NotNull(await rc.StatAsync(remote, "c.txt", ListingOptions.Default));
         Assert.NotNull(await rc.StatAsync(remote, "again/x.txt", ListingOptions.Default));
     }

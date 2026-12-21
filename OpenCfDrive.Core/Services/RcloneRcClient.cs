@@ -762,19 +762,21 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
-    /// Moves a whole directory (<c>sync/move</c>). Uses the server's own
+    /// Moves a whole directory within the same remote (<c>sync/move</c>). Uses the server's own
     /// directory move where it has one; otherwise rclone copies and deletes.
     /// </summary>
-    public async Task MoveDirectoryAsync(string srcFs, string dstFs, CancellationToken cancellationToken = default)
+    public async Task MoveDirectoryAsync(string fs, string sourceRemote, string destinationRemote, CancellationToken cancellationToken = default)
     {
+        var once = await AskingOnceAsync(fs, cancellationToken).ConfigureAwait(false);
+
         // Empty folders move too: a folder made here is on the server even
         // with nothing in it, and must stay there under its new name.
         await PostWhileAliveAsync(
             "sync/move",
             new
             {
-                srcFs = AsFolderRoot(await AskingOnceAsync(srcFs, cancellationToken).ConfigureAwait(false)),
-                dstFs = AsFolderRoot(await AskingOnceAsync(dstFs, cancellationToken).ConfigureAwait(false)),
+                srcFs = AsFolderRoot(once + sourceRemote),
+                dstFs = AsFolderRoot(once + destinationRemote),
                 createEmptySrcDirs = true,
                 deleteEmptySrcDirs = true,
             },
@@ -794,7 +796,10 @@ public sealed partial class RcloneRcClient : IDisposable
     /// rclone opens one apart only for a setting of the remote's own: a
     /// description, which every kind has. A remote that wraps another (crypt,
     /// alias) is given the one it wraps like this. A rclone too old to know
-    /// <c>override.</c> goes on asking again.
+    /// <c>override.</c> goes on asking again. What the remotes are is read
+    /// from rclone's config for each move, which asks the server nothing:
+    /// remembered, a wrapped remote that was changed since would have the move
+    /// made where it pointed before.
     /// </remarks>
     private async Task<string> AskingOnceAsync(string fs, CancellationToken cancellationToken, int depth = 0)
     {
