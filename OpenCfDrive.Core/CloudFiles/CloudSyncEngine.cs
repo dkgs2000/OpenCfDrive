@@ -643,7 +643,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         _ = _scheduler?.SyncNowAsync();
                     }
                 };
-                _scheduler = new SyncScheduler(RunAsync, SyncScheduler.ConfiguredInterval());
+                _scheduler = new SyncScheduler(
+                    RunAsync,
+                    SyncScheduler.ConfiguredInterval(),
+                    failed: ex => ReportProblem($"A sync run failed: {ex.Message}"));
 
                 _connection = new SyncRootConnection(
                     _store,
@@ -1217,20 +1220,30 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     DiscoverLocalChanges();
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex)
             {
                 ReportProblem($"Looking for changes made while OpenCfDrive was not running failed: {ex.Message}");
             }
 
-            // Before the first run, which would have Windows list an
-            // online-only folder the next time it is read: one a window shows
-            // is kept current instead.
-            if (_shown is not null && !IsSimulated && !Task.Run(_shown.Find).Wait(FirstWindowsWait))
+            try
             {
-                _log?.Invoke("Explorer has not said which folders it shows yet; the sync starts without.");
+                // Before the first run, which would have Windows list an
+                // online-only folder the next time it is read: one a window
+                // shows is kept current instead.
+                if (_shown is not null && !IsSimulated && !Task.Run(_shown.Find).Wait(FirstWindowsWait))
+                {
+                    _log?.Invoke("Explorer has not said which folders it shows yet; the sync starts without.");
+                }
             }
-
-            _scheduler?.Start();
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Explorer could not be asked which folders it shows; the sync starts without: {ex.Message}");
+            }
+            finally
+            {
+                // Whatever happened above, the drive syncs.
+                _scheduler?.Start();
+            }
         });
     }
 
@@ -1287,6 +1300,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
+        LookAtWholeDriveIfDue(full);
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
         if (_server is not { IsOnline: false })
@@ -1314,8 +1328,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// then deletes (a folder's as one), new folders (parents first), then
     /// uploads, a few at a time. Offline nothing is sent and everything waits;
     /// a server that stops answering midway stops the run, and what is left
-    /// waits for the next one. A change that fails otherwise is logged and
-    /// dropped, as before.
+    /// waits for the next one. A step that fails otherwise is tried again
+    /// later, each time after a longer wait (<see cref="UploadRetries"/>). A
+    /// move or delete keeps its changes meanwhile (the journal keeps them
+    /// across a restart), and what is at or under its names waits with it:
+    /// sent before it, an upload there would go to the old place, or be
+    /// deleted by it.
     /// </summary>
     private async Task SendLocalChangesAsync(CancellationToken cancellationToken)
     {
@@ -1412,6 +1430,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        var held = new List<string>();
+        bool IsHeld(params string[] paths) => paths.Any(path => held.Any(h => LocalChanges.IsAtOrUnder(path, h)));
+        bool WaitsItsTurn(string path) => _retries.NextTry(path) is { } at && at > DateTimeOffset.UtcNow;
+
         var steps = plan.Moves.Count + plan.Deletes.Count + plan.Folders.Count + plan.Uploads.Count;
         if (steps > 0)
         {
@@ -1437,7 +1459,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var move in plan.Moves)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await StepAsync(move.From, $"Rename propagation failed for '{move.RemotePath}'", "Renaming it on the server failed.", async () =>
+                if (IsHeld(move.OldLocalPath, move.NewLocalPath) || WaitsItsTurn(move.NewLocalPath))
+                {
+                    held.AddRange([move.OldLocalPath, move.NewLocalPath]);
+                    AddSending(-1);
+                    underWay.Done(move.NewLocalPath);
+                    continue;
+                }
+
+                var moved = await StepAsync(move.From, $"Rename propagation failed for '{move.RemotePath}'", "Renaming it on the server failed.", async () =>
                 {
                     if (!await RenameRemoteAsync(move.RemotePath, move.NewLocalPath, move.Source).ConfigureAwait(false))
                     {
@@ -1457,21 +1487,47 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         Follow(move.NewLocalPath);
                         ForgetNotSent(move.OldLocalPath);
                     }
-                }).ConfigureAwait(false);
+                }, waitsAt: move.NewLocalPath).ConfigureAwait(false);
+                if (!moved)
+                {
+                    held.AddRange([move.OldLocalPath, move.NewLocalPath]);
+                }
+
                 underWay.Done(move.NewLocalPath);
             }
 
             foreach (var delete in plan.Deletes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (IsHeld(delete.LocalPath) || WaitsItsTurn(delete.LocalPath))
+                {
+                    held.Add(delete.LocalPath);
+                    AddSending(-1);
+                    continue;
+                }
+
                 var remotePath = delete.IsDirectory ? delete.RemotePath.TrimEnd('/') + "/" : delete.RemotePath;
-                ForgetNotSent(delete.LocalPath);
-                await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", "Deleting it on the server failed.", () => HandleRemoteDeleteAsync(remotePath)).ConfigureAwait(false);
+                var deleted = await StepAsync(delete.From, $"Delete propagation failed for '{remotePath}'", "Deleting it on the server failed.", async () =>
+                {
+                    await HandleRemoteDeleteAsync(remotePath).ConfigureAwait(false);
+                    ForgetNotSent(delete.LocalPath);
+                }, waitsAt: delete.LocalPath).ConfigureAwait(false);
+                if (!deleted)
+                {
+                    held.Add(delete.LocalPath);
+                }
             }
 
             while (folders.TryDequeue(out var folder))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (IsHeld(folder.LocalPath))
+                {
+                    AddSending(-1);
+                    underWay.Done(folder.LocalPath);
+                    continue;
+                }
+
                 await StepAsync(folder.From, $"Upload failed for folder '{RelativeOf(folder.LocalPath)}'", "Creating the folder on the server failed.", async () =>
                 {
                     foreach (var inside in await CreateRemoteFolderAsync(folder.LocalPath).ConfigureAwait(false))
@@ -1492,6 +1548,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             using var slots = new SemaphoreSlim(ParallelUploads);
             await Task.WhenAll(uploads.Select(async upload =>
             {
+                if (IsHeld(upload.LocalPath))
+                {
+                    AddSending(-1);
+                    underWay.Done(upload.LocalPath);
+                    return;
+                }
+
                 await slots.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
@@ -1531,41 +1594,45 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    /// <summary>How often a file that was lost on its way is sent again at once.</summary>
+    /// <summary>
+    /// How often a file that was lost on its way (the connection broke, and
+    /// the server said nothing) is sent again at once: each time looked at
+    /// first, which rclone's own tries do not do (see <see cref="ServerChanges"/>).
+    /// What fails after that waits (<see cref="UploadRetries"/>).
+    /// </summary>
     private const int Resends = 2;
 
-    /// <summary>
-    /// Sends a file, again at once if it was lost on its way (the connection
-    /// broke, and the server said nothing). Each time as from the start, so
-    /// what the server has meanwhile is looked at first, which rclone's own
-    /// tries do not do. What fails after that waits (<see cref="UploadRetries"/>).
-    /// </summary>
-    private async Task SendFileAsync(string localPath, CancellationToken cancellationToken)
-    {
-        for (var resends = 0; ; resends++)
-        {
-            try
-            {
-                await UploadAsync(localPath, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            catch (UploadFailedException ex) when (!ex.Answered && resends < Resends)
-            {
-                _log?.Invoke($"'{RelativeOf(localPath)}' was lost on its way and is sent again: {ex.Message}");
-            }
-        }
-    }
+    private Task SendFileAsync(string localPath, CancellationToken cancellationToken) => UploadAsync(localPath, cancellationToken);
+
+    /// <summary>The drive's rclone, asked over its rc API.</summary>
+    private RcloneRcClient Rc => _rc ??= new RcloneRcClient(_rclone);
 
     /// <summary>
-    /// One step of the plan; its changes are done with once it has run, or
-    /// failed for any reason but an unreachable server. A failure is shown on
-    /// the file (except while offline, when it is still waiting to upload).
+    /// Every change this client makes to the server goes through this: look,
+    /// act, and look again when the answer is in doubt, so that nothing
+    /// another device put there is written over or deleted (see <see cref="ServerChanges"/>).
+    /// </summary>
+    private ServerChanges Guarded => _guarded ??= new ServerChanges(
+        (path, cancellationToken) => Rc.StatAsync(_remote, path, Listing(), cancellationToken),
+        ex => _server is not null && ServerConnection.IsUnreachable(ex),
+        _log);
+
+    private ServerChanges? _guarded;
+
+    /// <summary>
+    /// One step of the plan. Its changes are done with once it has run, or
+    /// failed for any reason but an unreachable server; a move or delete that
+    /// failed keeps them, and is tried again after its wait. A failure is
+    /// shown on the file (except while offline, when it is still waiting to
+    /// upload). True when it ran.
     /// </summary>
     /// <param name="failure">What failed, for the log.</param>
     /// <param name="failed">What failed, for the user: "Upload failed."</param>
     /// <param name="sent">The file or folder the step sends: tried again later if it fails.</param>
-    private async Task StepAsync(IReadOnlyList<LocalChange> from, string failure, string failed, Func<Task> step, string? sent = null)
+    /// <param name="waitsAt">A move or delete: the path its wait is kept by, if it fails.</param>
+    private async Task<bool> StepAsync(IReadOnlyList<LocalChange> from, string failure, string failed, Func<Task> step, string? sent = null, string? waitsAt = null)
     {
+        var done = true;
         try
         {
             await step().ConfigureAwait(false);
@@ -1573,6 +1640,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 _retries.Forget(sent);
                 _transfers.RemoveNotSent(path => LocalChanges.Same(LocalPathOf(path), sent));
+            }
+
+            if (waitsAt is not null)
+            {
+                _retries.Forget(waitsAt);
             }
 
             ClearStates(from);
@@ -1595,17 +1667,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // Told once; a later try that fails the same way is only logged.
             var told = false;
-            if (sent is not null)
+            if ((sent ?? waitsAt) is { } retried)
             {
-                var (retry, isNew) = _retries.Failed(sent, ex.Message);
+                var (retry, isNew) = _retries.Failed(retried, ex.Message);
                 told = !isNew;
-                if (File.Exists(sent))
+                if (sent is not null && File.Exists(sent))
                 {
                     _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Failed, retry.Reason, retry.At);
                 }
 
-                _log?.Invoke($"'{RelativeOf(sent)}' is tried again in {retry.Wait}.");
+                _log?.Invoke($"'{RelativeOf(retried)}' is tried again in {retry.Wait}.");
             }
+
+            done = waitsAt is null;
 
             // Marked before it is told: the app, told, lists them.
             var problem = $"{failed} {ProblemText.Reason(ex.Message)}";
@@ -1627,8 +1701,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        _changes.Complete(from);
+        if (done)
+        {
+            _changes.Complete(from);
+        }
+
         AddSending(-1);
+        return done;
     }
 
     /// <summary>The local paths a plan step touched (a rename has both names).</summary>
@@ -2217,32 +2296,49 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        // Item by item: one that fails (a file in use, one gone meanwhile)
+        // stays as it is, and the next listing finds it again; the rest are
+        // applied.
+        async Task EachAsync(string remotePath, Func<Task> apply)
+        {
+            try
+            {
+                await apply().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ReportProblem($"Applying the server's change to '{remotePath}' failed: {ex.Message}");
+            }
+        }
+
         await _applyGate.WaitAsync().ConfigureAwait(false);
         try
         {
             foreach (var record in diff.Deleted)
             {
-                if (record.IsDirectory)
+                await EachAsync(record.RemotePath, () =>
                 {
-                    ApplyServerDirectoryDelete(record, diff.ListedAt);
-                }
-                else if (!IsOwnChangeInFlight(record.LocalPath, record.RemotePath, diff.ListedAt))
-                {
-                    ApplyServerFileDelete(record);
-                }
+                    if (record.IsDirectory)
+                    {
+                        ApplyServerDirectoryDelete(record, diff.ListedAt);
+                    }
+                    else if (!IsOwnChangeInFlight(record.LocalPath, record.RemotePath, diff.ListedAt))
+                    {
+                        ApplyServerFileDelete(record);
+                    }
+
+                    return Task.CompletedTask;
+                }).ConfigureAwait(false);
             }
 
             foreach (var change in diff.Changed)
             {
                 if (!IsOwnChangeInFlight(change.Record.LocalPath, change.Record.RemotePath, diff.ListedAt))
                 {
-                    await ApplyServerVersionAsync(change.Record.LocalPath, change.Record.RemotePath, change.Size, change.ModifiedUtc, change.Hash).ConfigureAwait(false);
+                    await EachAsync(change.Record.RemotePath, () =>
+                        ApplyServerVersionAsync(change.Record.LocalPath, change.Record.RemotePath, change.Size, change.ModifiedUtc, change.Hash)).ConfigureAwait(false);
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            ReportProblem($"Applying server changes in '{relativeDirectory}' failed: {ex.Message}");
         }
         finally
         {
@@ -3579,6 +3675,28 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
         _watcher.Renamed += (_, e) => RecordWatcherRename(e.OldFullPath, e.FullPath);
 
+        // More changes at once than its buffer holds (an archive unpacked, a
+        // build): what that burst did is lost. The next run reads the whole
+        // drive instead, as Nextcloud's client does then.
+        _watcher.Error += (_, e) =>
+        {
+            _log?.Invoke($"The watch of the drive lost changes ({e.GetException().Message}); the next run reads the whole drive.");
+            _wholeDriveDue = true;
+            if (_watcher is { EnableRaisingEvents: false } stopped)
+            {
+                try
+                {
+                    stopped.EnableRaisingEvents = true;
+                }
+                catch (Exception ex) when (ex is IOException or ArgumentException or FileNotFoundException)
+                {
+                    ReportProblem($"Changes made on the drive are not seen any more: {ex.Message}");
+                }
+            }
+
+            _scheduler?.RequestLocalRun();
+        };
+
         _log?.Invoke($"Watching '{_syncRootPath}' for local changes.");
     }
 
@@ -3817,100 +3935,73 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// The server version of a file deleted here changed since this client
-    /// last saw it: it is not deleted, and comes back here with the next
-    /// listing (Nextcloud restores it too, rather than lose the change).
+    /// Deletes a file on the server, as one guarded change: only the version
+    /// this client last saw goes. A version the server got since (from
+    /// another device), or a file at a path this client never had, stays,
+    /// and comes back here with the next listing (Nextcloud restores it too,
+    /// rather than lose the change). The row goes once the server has
+    /// answered, so a delete tried again still knows what it may delete.
     /// </summary>
-    private async Task<bool> ChangedOnServerSinceAsync(string relative, FileRecord? record)
-    {
-        if (record is null || record.IsDirectory)
-        {
-            return false;
-        }
-
-        _rc ??= new RcloneRcClient(_rclone);
-        var server = await _rc.StatAsync(_remote, relative, Listing()).ConfigureAwait(false);
-        if (server is { IsDirectory: false } && DiffersFromServer(record, server))
-        {
-            _log?.Invoke($"'{relative}' was deleted here, but it changed on the server since: the server's version is kept and comes back.");
-            return true;
-        }
-
-        return false;
-    }
-
     private async Task DeleteRemoteFileAsync(string relative, FileRecord? record)
     {
-        // Its row is claimed first; one already gone was deleted before.
-        if (record is not null && !_store.DeleteByRemotePath(relative))
-        {
-            return;
-        }
-
         var (fs, remoteFile) = ResolveRemoteFile(relative);
-        _rc ??= new RcloneRcClient(_rclone);
+        var result = await Guarded.MakeAsync(new ServerChange(
+            $"'{relative}'",
+            [new Guard(relative, Before: Expect.Row(record), After: Expect.Nothing)],
+            cancellationToken => Rc.TryDeleteFileAsync(fs, remoteFile, cancellationToken))).ConfigureAwait(false);
 
-        if (await ChangedOnServerSinceAsync(relative, record).ConfigureAwait(false))
+        switch (result.Outcome)
         {
-            return;
+            case ServerChangeOutcome.Conflict when IsSimulated && record is null && result.Found is { IsDirectory: true }:
+                // Mock mode keeps no folder rows: a folder deleted here goes if
+                // nothing is left in it, unless a folder above it is going too
+                // and takes it along. The run has deleted what it knows below
+                // it (deletes come before this in the order the watcher
+                // reports them).
+                var slash = relative.LastIndexOf('/');
+                if (slash <= 0 || Directory.Exists(Path.Combine(_syncRootPath, relative[..slash].Replace('/', Path.DirectorySeparatorChar))))
+                {
+                    await Rc.RemoveEmptyDirectoriesAsync(fs, remoteFile).ConfigureAwait(false);
+                    _log?.Invoke($"Removed remote folder '{fs}{remoteFile}' if it was empty.");
+                }
+
+                break;
+            case ServerChangeOutcome.Conflict:
+                _log?.Invoke($"'{relative}' was deleted here, but the server has a version this client did not see: the server's is kept and comes back.");
+                break;
+            case ServerChangeOutcome.AlreadyMade:
+                _log?.Invoke($"'{relative}' was deleted here, and the server has nothing there already.");
+                break;
+            default:
+                _log?.Invoke($"Deleted remote '{fs}{remoteFile}'.");
+                break;
         }
 
-        if (record is null && IsSimulated)
+        if (record is not null)
         {
-            // Mock mode tracks files only, so an unknown path is a folder or a
-            // file that never reached the server. The run has deleted what it
-            // knows below it (deletes come before this in the order the watcher
-            // reports them); now it goes if it is empty, unless a folder above
-            // it is going too and takes it along.
-            var slash = relative.LastIndexOf('/');
-            if (slash > 0 && !Directory.Exists(Path.Combine(_syncRootPath, relative[..slash].Replace('/', Path.DirectorySeparatorChar))))
-            {
-                return;
-            }
-
-            await _rc.RemoveEmptyDirectoriesAsync(fs, remoteFile).ConfigureAwait(false);
-            _log?.Invoke($"Removed remote folder '{fs}{remoteFile}' if it was one and is empty.");
-            return;
+            _store.DeleteByRemotePath(record.RemotePath);
         }
-
-        var deleted = false;
-        try
-        {
-            deleted = await _rc.TryDeleteFileAsync(fs, remoteFile).ConfigureAwait(false);
-        }
-        catch (Exception) when (record is null)
-        {
-            // Unknown path: it may have been a folder that was never tracked
-            // (mock mode keeps no folder rows); handled below.
-        }
-
-        if (record is null && !deleted)
-        {
-            await _rc.RemoveEmptyDirectoriesAsync(fs, remoteFile).ConfigureAwait(false);
-        }
-
-        _log?.Invoke(deleted
-            ? $"Deleted remote '{fs}{remoteFile}'."
-            : $"Remote delete reported failure for '{fs}{remoteFile}'.");
     }
 
     /// <summary>
     /// A folder deleted locally: deletes the files this client knows under
-    /// it, then removes the remote folder only if it is empty. A file added
-    /// on the server that this client never listed survives, together with
-    /// its folder; the next listing brings the folder back with it.
+    /// it, each as <see cref="DeleteRemoteFileAsync"/> does, then removes the
+    /// remote folder only if it is empty. A file the server got since, or one
+    /// this client never listed, survives, together with its folder; the next
+    /// listing brings the folder back with it. A file that could not be
+    /// deleted keeps its row, and the step fails once the rest are done: it
+    /// is tried again later.
     /// </summary>
     private async Task DeleteRemoteDirectoryAsync(string relativeDirectory)
     {
         var (fs, remoteDirectory) = ResolveRemoteFile(relativeDirectory);
-        _rc ??= new RcloneRcClient(_rclone);
 
         // A subfolder of a folder that is being deleted too: the parent's
         // delete covers everything below it, including this folder (this
         // folder's own rows are left for the parent to find). Mock mode keeps
         // no folder rows, but the watcher reports the parent's delete too, so
         // a parent that is gone is enough; its rows are no sign, since the
-        // files' own deletes may have claimed them all by now. (A run plans a
+        // files' own deletes may have taken them all by now. (A run plans a
         // folder deleted with what is inside as one delete; this is for one
         // whose parent's delete came in an earlier run.)
         var slash = relativeDirectory.LastIndexOf('/');
@@ -3925,33 +4016,29 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        Exception? failed = null;
         foreach (var row in _store.GetTree(relativeDirectory).Where(r => !r.IsDirectory))
         {
-            // Claimed here unless the file's own delete got to it first.
-            if (!_store.DeleteByRemotePath(row.RemotePath))
-            {
-                continue;
-            }
-
-            var (_, remoteFile) = ResolveRemoteFile(row.RemotePath);
             try
             {
-                // Changed on the server since: kept there, with its folder.
-                if (!await ChangedOnServerSinceAsync(row.RemotePath, row).ConfigureAwait(false))
-                {
-                    await _rc.TryDeleteFileAsync(fs, remoteFile).ConfigureAwait(false);
-                }
+                await DeleteRemoteFileAsync(row.RemotePath, row).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
             {
-                // One file must not stop the rest; the folder then stays.
-                ReportProblem($"Could not delete remote '{fs}{remoteFile}': {ex.Message}");
+                // One file must not stop the rest.
+                _log?.Invoke($"Deleting '{row.RemotePath}' on the server failed, and is tried again: {ex.Message}");
+                failed ??= ex;
             }
+        }
+
+        if (failed is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
         }
 
         _store.DeleteTree(relativeDirectory);
         _store.DeleteByRemotePath(relativeDirectory + "/");
-        await _rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
+        await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
 
         _log?.Invoke($"Deleted remote folder '{fs}{remoteDirectory}' (only if it held nothing this client has not seen).");
     }
@@ -4004,6 +4091,24 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return await RenameTrackedAsync(oldRelative, newRelative, newLocalPath, record, isTrackedDirectory, source).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// A file or folder renamed or moved here, moved on the server as one
+    /// guarded change (<see cref="MoveOnServerAsync"/>), then re-keyed in the
+    /// store and given its new identity. A download of it meanwhile waits,
+    /// and one under way is waited for (see <see cref="PrepareDownload"/>);
+    /// for a folder, a first listing of it too (see
+    /// <see cref="ListFolderForWindowsAsync"/>). The placeholders are updated
+    /// after: marking one in sync waits for a download of it.
+    /// <list type="bullet">
+    /// <item>Something else is at the new name on the server: both are kept.
+    /// This PC's item takes its conflict name, here and there, and the
+    /// server's comes here under the name with the next listing.</item>
+    /// <item>The item is gone from the server (deleted there meanwhile): the
+    /// move is recorded all the same, and the server's delete reaches the item
+    /// under its new name with the next listing, as any server delete does:
+    /// what has local changes stays, and goes back.</item>
+    /// </list>
+    /// </summary>
     private async Task<bool> RenameTrackedAsync(
         string oldRelative,
         string newRelative,
@@ -4012,37 +4117,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         bool isTrackedDirectory,
         SyncRootConnection.RenameSource? source)
     {
-        if (isTrackedDirectory)
-        {
-            await RenameRemoteDirectoryAsync(oldRelative, newRelative, newLocalPath, source).ConfigureAwait(false);
-            return true;
-        }
-
         // Never sent: whether there is anything to send under the new name
         // is the upload's call.
-        if (record is null)
+        if (record is null && !isTrackedDirectory)
         {
             return false;
         }
 
-        var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
-        var (_, newRemote) = ResolveRemoteFile(newRelative);
-
-        _rc ??= new RcloneRcClient(_rclone);
-
-        // A download of it meanwhile waits, and one starting is waited for
-        // (see PrepareDownload). The placeholder is updated after: marking
-        // it in sync waits for a download of it.
+        var oldLocalPath = Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar));
+        ServerChangeResult result;
         await _moveGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await _rc.MoveFileAsync(fs, oldRemote, newRemote).ConfigureAwait(false);
-
-            _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
-            _localChangeAt[newRelative] = DateTimeOffset.UtcNow;
-            if (_lastSyncedState.TryRemove(Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar)), out var state))
+            result = await MoveOnServerAsync(oldRelative, newRelative, record, isTrackedDirectory).ConfigureAwait(false);
+            if (!IsTakenOnServer(result, newRelative))
             {
-                _lastSyncedState[newLocalPath] = state;
+                RecordMove(oldRelative, newRelative, oldLocalPath, newLocalPath, isTrackedDirectory);
             }
         }
         finally
@@ -4050,16 +4140,118 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _moveGate.Release();
         }
 
-        _log?.Invoke($"Renamed remote '{fs}{oldRemote}' -> '{newRemote}'.");
+        if (IsTakenOnServer(result, newRelative))
+        {
+            var aside = MoveAsideHere(oldRelative, oldLocalPath, newLocalPath, isTrackedDirectory);
+            return await RenameTrackedAsync(oldRelative, RelativeOf(aside), aside, record, isTrackedDirectory, source).ConfigureAwait(false);
+        }
 
+        _log?.Invoke(result.Outcome == ServerChangeOutcome.Conflict
+            ? $"'{oldRelative}' was moved here to '{newRelative}', but the server no longer has it; it is gone there."
+            : $"Renamed remote '{oldRelative}' -> '{newRelative}'.");
         ClearState(newLocalPath);
 
         if (!IsSimulated)
         {
-            UpdateRenamedPlaceholder(newLocalPath, newRelative, source);
+            if (isTrackedDirectory)
+            {
+                UpdateMovedFolderPlaceholders(newRelative, source);
+            }
+            else
+            {
+                UpdateRenamedPlaceholder(newLocalPath, newRelative, source);
+            }
         }
 
         return true;
+    }
+
+    /// <summary>A move found something else at its new name on the server.</summary>
+    private static bool IsTakenOnServer(ServerChangeResult result, string newRelative) =>
+        result.Outcome == ServerChangeOutcome.Conflict && result.At?.Path == newRelative;
+
+    /// <summary>
+    /// Moves an item on the server, guarded: rclone moves over whatever is at
+    /// the new name, so that is looked at first. That the item is still at
+    /// its old name the server checks itself (a move of nothing fails).
+    /// </summary>
+    private Task<ServerChangeResult> MoveOnServerAsync(string oldRelative, string newRelative, FileRecord? record, bool isDirectory)
+    {
+        var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
+        var (_, newRemote) = ResolveRemoteFile(newRelative);
+
+        // Only the case of the name changes: a server that ignores case
+        // finds the item itself at its new name.
+        var caseOnly = string.Equals(oldRelative, newRelative, StringComparison.OrdinalIgnoreCase);
+        return Guarded.MakeAsync(new ServerChange(
+            $"'{oldRelative}' -> '{newRelative}'",
+            [
+                new Guard(newRelative, Before: caseOnly ? Expect.Anything : Expect.Nothing, After: isDirectory ? Expect.Folder : Expect.Row(record)),
+                new Guard(oldRelative, Before: isDirectory ? Expect.Folder : Expect.AnyFile, After: Expect.Nothing, ServerRefuses: true),
+            ],
+            isDirectory
+                ? async cancellationToken =>
+                {
+                    await Rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote, cancellationToken).ConfigureAwait(false);
+                    await Rc.RemoveEmptyDirectoriesAsync(fs, oldRemote, cancellationToken).ConfigureAwait(false);
+                }
+                : cancellationToken => Rc.MoveFileAsync(fs, oldRemote, newRemote, cancellationToken)));
+    }
+
+    /// <summary>The store and what is kept in memory follow a move the server has made.</summary>
+    private void RecordMove(string oldRelative, string newRelative, string oldLocalPath, string newLocalPath, bool isDirectory)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (isDirectory)
+        {
+            _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
+            foreach (var row in _store.GetTree(newRelative))
+            {
+                _localChangeAt[row.RemotePath] = now;
+            }
+
+            foreach (var key in _lastSyncedState.Keys.Where(k => k.StartsWith(oldLocalPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                if (_lastSyncedState.TryRemove(key, out var kept))
+                {
+                    _lastSyncedState[newLocalPath + key[oldLocalPath.Length..]] = kept;
+                }
+            }
+
+            return;
+        }
+
+        _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
+        _localChangeAt[newRelative] = now;
+        if (_lastSyncedState.TryRemove(oldLocalPath, out var state))
+        {
+            _lastSyncedState[newLocalPath] = state;
+        }
+    }
+
+    /// <summary>
+    /// An item moved here onto a name the server has something else at takes
+    /// its conflict name here; the move then goes to that name. Its row says
+    /// where it is first, so that the rename this makes, reported like any
+    /// other, is sent from the server path the item has.
+    /// </summary>
+    private string MoveAsideHere(string oldRelative, string oldLocalPath, string newLocalPath, bool isDirectory)
+    {
+        var aside = ConflictCopies.PathFor(newLocalPath, isDirectory ? Directory.GetLastWriteTime(newLocalPath) : File.GetLastWriteTime(newLocalPath));
+        if (isDirectory)
+        {
+            _store.RenameTree(oldRelative, oldRelative, oldLocalPath, newLocalPath);
+            Directory.Move(newLocalPath, aside);
+        }
+        else
+        {
+            _store.RenameRemotePath(oldRelative, oldRelative, newLocalPath, oldRelative);
+            File.Move(newLocalPath, aside);
+            _itemStates.ConflictCopy(aside);
+        }
+
+        _log?.Invoke($"Conflict: '{RelativeOf(newLocalPath)}' was moved here onto a name the server has something else at; both are kept, this PC's as '{RelativeOf(aside)}'.");
+        return aside;
     }
 
     /// <summary>
@@ -4097,50 +4289,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A folder renamed/moved locally: moves it on the server, then re-keys
-    /// every row below it and gives every placeholder below it its new
-    /// identity, so opening a file there still downloads from the right path.
-    /// A first listing of the folder or a download in it meanwhile waits (see
-    /// <see cref="ListFolderForWindowsAsync"/> and <see cref="PrepareDownload"/>),
-    /// and one under way is waited for. The placeholders are updated after
-    /// they may go: marking one in sync waits for a download of it.
+    /// After a folder's move has reached the server: the folder is marked in
+    /// sync as <see cref="UpdateRenamedPlaceholder"/> does; what is inside
+    /// keeps its in-sync state (only the folder was renamed) and is given its
+    /// new identity, so opening a file there still downloads from the right path.
     /// </summary>
-    private async Task RenameRemoteDirectoryAsync(
-        string oldRelative,
-        string newRelative,
-        string newLocalPath,
-        SyncRootConnection.RenameSource? source)
+    private void UpdateMovedFolderPlaceholders(string newRelative, SyncRootConnection.RenameSource? source)
     {
-        // Cloud Files reports the rename before it happens; the run that
-        // carries it out comes after it did.
-        var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
-        var (_, newRemote) = ResolveRemoteFile(newRelative);
-        _rc ??= new RcloneRcClient(_rclone);
-        var oldLocalPath = Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar));
-
-        await _moveGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            await _rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote).ConfigureAwait(false);
-            await _rc.RemoveEmptyDirectoriesAsync(fs, oldRemote).ConfigureAwait(false);
-            _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
-        }
-        finally
-        {
-            _moveGate.Release();
-        }
-
-        var now = DateTimeOffset.UtcNow;
         foreach (var row in _store.GetTree(newRelative))
         {
-            _localChangeAt[row.RemotePath] = now;
-            if (IsSimulated || !(File.Exists(row.LocalPath) || Directory.Exists(row.LocalPath)))
+            if (!(File.Exists(row.LocalPath) || Directory.Exists(row.LocalPath)))
             {
                 continue;
             }
 
-            // Only the folder itself was renamed; what is inside keeps its
-            // in-sync state and just needs the new identity.
             if (string.Equals(row.RemotePath, newRelative + "/", StringComparison.Ordinal))
             {
                 UpdateRenamedPlaceholder(row.LocalPath, row.RemotePath, source);
@@ -4150,17 +4312,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _placeholders.UpdateFileIdentity(row.LocalPath, CloudPlaceholderService.BuildFileIdentity(row.RemotePath));
             }
         }
-
-        foreach (var key in _lastSyncedState.Keys.Where(k => k.StartsWith(oldLocalPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)).ToList())
-        {
-            if (_lastSyncedState.TryRemove(key, out var state))
-            {
-                _lastSyncedState[newLocalPath + key[oldLocalPath.Length..]] = state;
-            }
-        }
-
-        _log?.Invoke($"Renamed remote folder '{fs}{oldRemote}' -> '{newRemote}'.");
-        ClearState(newLocalPath);
     }
 
     private string RelativeOf(string localPath) =>
@@ -4198,9 +4349,24 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return []; // a folder the server already has
         }
 
+        // Made over nothing, or over a folder the server has already. Over a
+        // file both are kept, this PC's folder under its conflict name. Not
+        // every server refuses that by itself (rclone's WebDAV takes the 405
+        // of a MKCOL over a file for a folder that is there), so it is looked
+        // up first, as any change.
         var (fs, remoteDirectory) = ResolveRemoteFile(relative);
-        _rc ??= new RcloneRcClient(_rclone);
-        await _rc.MakeDirectoryAsync(fs, remoteDirectory).ConfigureAwait(false);
+        var result = await Guarded.MakeAsync(new ServerChange(
+            $"'{relative}'",
+            [new Guard(relative, Before: Expect.NoFile, After: Expect.Folder)],
+            cancellationToken => Rc.MakeDirectoryAsync(fs, remoteDirectory, cancellationToken))).ConfigureAwait(false);
+        if (result.Outcome == ServerChangeOutcome.Conflict)
+        {
+            var aside = ConflictCopies.PathFor(localPath, Directory.GetLastWriteTime(localPath));
+            Directory.Move(localPath, aside);
+            _log?.Invoke($"Conflict: the server has a file at '{relative}', where a folder was made here; both are kept, this PC's as '{RelativeOf(aside)}'.");
+            return [aside];
+        }
+
         _store.UpsertFile(
             remotePath: remotePath,
             localPath: localPath,
@@ -4225,6 +4391,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
+    /// How often a full run reads the whole drive for changes the watch did
+    /// not report: Nextcloud's fullLocalDiscoveryInterval, an hour.
+    /// </summary>
+    private static readonly TimeSpan WholeDriveInterval = TimeSpan.FromHours(1);
+
+    private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
+    private volatile bool _wholeDriveDue;
+
+    /// <summary>
+    /// What the watch of the drive missed is found by reading the whole
+    /// drive, as Nextcloud does: after the watch lost changes, and every
+    /// <see cref="WholeDriveInterval"/>. Not in mock mode, where the watch is
+    /// all there is (as at start).
+    /// </summary>
+    private void LookAtWholeDriveIfDue(bool full)
+    {
+        if (IsSimulated || !(_wholeDriveDue || (full && DateTimeOffset.UtcNow - _wholeDriveLookedAt >= WholeDriveInterval)))
+        {
+            return;
+        }
+
+        _wholeDriveDue = false;
+        try
+        {
+            DiscoverLocalChanges();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ReportProblem($"Looking at the whole drive for changes failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Changes made here while the service was not running, found when it
     /// starts (Nextcloud's local discovery does the same): edited or new
     /// files are uploaded, new folders created on the server, with the first
@@ -4235,6 +4434,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void DiscoverLocalChanges()
     {
+        _wholeDriveLookedAt = DateTimeOffset.UtcNow;
         int files = 0, folders = 0;
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
         foreach (var folder in Directory.EnumerateDirectories(_syncRootPath, "*", options))
@@ -4262,7 +4462,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (files + folders > 0)
         {
-            _log?.Invoke($"Changes made while OpenCfDrive was not running: {files} file(s) and {folders} folder(s) are sent to the server.");
+            _log?.Invoke($"Changes found on the drive: {files} file(s) and {folders} folder(s) are sent to the server.");
         }
     }
 
@@ -4320,120 +4520,51 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
-        // A local change is only sent over the version this client last saw.
-        // If the server has moved on since, nothing is lost, as in Nextcloud:
-        // a file it changed, or one it got from elsewhere at this path, takes
-        // the server's version and the local one is kept as a conflict copy;
-        // a file it deleted is uploaded again.
-        _rc ??= new RcloneRcClient(_rclone);
-        var server = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
-        if (ServerMovedOn(record, server))
-        {
-            if (server is null)
-            {
-                _store.DeleteByRemotePath(record!.RemotePath);
-                _log?.Invoke($"Server deleted '{relative}', which has local changes: they are kept and uploaded again.");
-                record = null;
-            }
-            else if (server.IsDirectory)
-            {
-                // A folder took the name on the server: the file is kept
-                // under its conflict name, and the folder comes with the
-                // next listing.
-                if (KeepConflictCopy(localPath, relative) is not null)
-                {
-                    File.Delete(localPath);
-                    ClearState(localPath);
-                    if (record is not null)
-                    {
-                        _store.DeleteByRemotePath(record.RemotePath);
-                    }
-                }
-
-                return false;
-            }
-            else if (record is null && (SameAsServer(info, server) || await IsServerContentAsync(localPath, server.Hash).ConfigureAwait(false)))
-            {
-                // Added on both sides, the same file (Nextcloud takes equal
-                // size and time for equal, or the content hash): nothing to send.
-                _store.UpsertFile(
-                    remotePath: relative,
-                    localPath: localPath,
-                    fileIdentity: relative,
-                    fileId: state.FileId,
-                    isPlaceholder: true,
-                    isDirectory: false,
-                    size: server.Size,
-                    modifiedUtc: server.ModifiedTime,
-                    inSync: true,
-                    localSize: sent.Length,
-                    localWriteUtc: sent.WriteUtc,
-                    hash: server.Hash);
-                if (!IsSimulated)
-                {
-                    _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(relative), markInSync: true);
-                }
-
-                RememberSyncedState(localPath);
-                ClearState(localPath);
-                return false;
-            }
-            else
-            {
-                // A file this client never saw needs a row to take its version.
-                if (record is null)
-                {
-                    _store.UpsertFile(
-                        remotePath: relative,
-                        localPath: localPath,
-                        fileIdentity: relative,
-                        fileId: state.FileId,
-                        isPlaceholder: state.IsPlaceholder,
-                        isDirectory: false,
-                        size: server.Size,
-                        modifiedUtc: server.ModifiedTime,
-                        inSync: false);
-                }
-
-                // A file new on both sides was compared just above.
-                // Not while a kept file's download puts this version in place.
-                await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await ApplyServerVersionAsync(localPath, relative, server.Size, server.ModifiedTime, server.Hash, compareContent: record is not null, canWait: record is not null).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _applyGate.Release();
-                }
-
-                return false;
-            }
-        }
-
+        // Sent only over the version this client last saw, or where the
+        // server has nothing (see ServerChanges): anything else there is
+        // another device's, and both are kept, as in Nextcloud. The server's
+        // version gets the name, and this PC's is kept as a conflict copy,
+        // which is sent as a file of its own.
         var (fs, remoteFile) = ResolveRemoteFile(relative);
         var remoteDirectory = remoteFile.Contains('/')
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
+        var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+        var upload = new ServerChange(
+            $"'{relative}'",
+            [
+                new Guard(
+                    relative,
+                    Before: Expect.Row(record is { IsDirectory: false } ? record : null).Or(Expect.Nothing),
+                    After: Expect.Where("this PC's version", (found, _) => HoldsLocalContentAsync(localPath, info, found, hadIt: record is not null))),
+            ],
+            ct => Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer)))
+        {
+            Resends = Resends,
+            IsLost = ex => ex is UploadFailedException { Answered: false },
+        };
 
         // What the server has then is its metadata for the store, which is
         // what later listings are compared against, and it must be what was
         // sent. If it is not, nothing is taken from the server: the file only
         // counts as not sent, and goes again later.
-        CloudItem? arrived;
-        var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+        CloudItem? arrived = null;
+        ServerChangeResult result;
         try
         {
-            await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
-            (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
-            if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
+            result = await Guarded.MakeAsync(upload, cancellationToken).ConfigureAwait(false);
+            if (result.Outcome == ServerChangeOutcome.Made)
             {
-                if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))
+                (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
+                if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
                 {
-                    RememberOwnUpload(localPath, relative, record, state, arrived);
-                }
+                    if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))
+                    {
+                        RememberOwnUpload(localPath, relative, record, state, arrived);
+                    }
 
-                throw new InvalidOperationException(wrong);
+                    throw new InvalidOperationException(wrong);
+                }
             }
         }
         catch
@@ -4442,6 +4573,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // for a program, or no line at all.
             _transfers.Drop(transfer);
             throw;
+        }
+
+        if (result.Outcome != ServerChangeOutcome.Made)
+        {
+            _transfers.Drop(transfer);
+            await KeepBothAsync(localPath, relative, record, state, sent, result, cancellationToken).ConfigureAwait(false);
+            return false;
         }
 
         _transfers.Done(transfer);
@@ -4509,6 +4647,100 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         local.Length == server.Size &&
         server.ModifiedTime is { } serverTime &&
         (serverTime.UtcDateTime - local.LastWriteTimeUtc).Duration() < _capabilities.TimeTolerance;
+
+    /// <summary>
+    /// The server's item is this PC's file: the same content hash, where the
+    /// remote keeps one. Without one, the same size and time
+    /// (<see cref="SameAsServer"/>), and only for a file this client did not
+    /// have before (both sides added it): an edit made here and one made
+    /// elsewhere can well have the same size, and the same second.
+    /// </summary>
+    private async ValueTask<bool> HoldsLocalContentAsync(string localPath, FileInfo local, CloudItem? found, bool hadIt) =>
+        found is { IsDirectory: false } &&
+        (await HasServerContentAsync(localPath, found.Hash).ConfigureAwait(false) ?? (!hadIt && SameAsServer(local, found)));
+
+    /// <summary>
+    /// An upload found something other than the version it was to replace.
+    /// This PC's content already: recorded as in sync, nothing sent. Anything
+    /// else is another device's, and both are kept: a folder keeps the name
+    /// and the file is kept under its conflict name; a file takes the name,
+    /// and this PC's version is kept as a conflict copy (see
+    /// <see cref="ApplyServerVersionAsync"/>), each sent as a file of its own.
+    /// A file this client never saw gets its row only once its version is in
+    /// place: a row left with a version the client did not keep would let the
+    /// next try upload over it.
+    /// </summary>
+    private async Task KeepBothAsync(
+        string localPath,
+        string relative,
+        FileRecord? record,
+        PlaceholderState state,
+        (long Length, DateTime WriteUtc) sent,
+        ServerChangeResult result,
+        CancellationToken cancellationToken)
+    {
+        if (result.Seen.GetValueOrDefault(relative) is not { } found)
+        {
+            return;
+        }
+
+        if (result.Outcome == ServerChangeOutcome.AlreadyMade)
+        {
+            TakeAsInSync(localPath, relative, found.Size, found.ModifiedTime, found.Hash, sent);
+            ClearState(localPath);
+            return;
+        }
+
+        if (found.IsDirectory)
+        {
+            if (KeepConflictCopy(localPath, relative) is not null)
+            {
+                // The client's own delete: not sent (it would go to the folder).
+                _serverDeletes[relative] = DateTimeOffset.UtcNow;
+                File.Delete(localPath);
+                ClearState(localPath);
+                if (record is not null)
+                {
+                    _store.DeleteByRemotePath(record.RemotePath);
+                }
+            }
+
+            return;
+        }
+
+        if (record is null)
+        {
+            _store.UpsertFile(
+                remotePath: relative,
+                localPath: localPath,
+                fileIdentity: relative,
+                fileId: state.FileId,
+                isPlaceholder: state.IsPlaceholder,
+                isDirectory: false,
+                size: found.Size,
+                modifiedUtc: found.ModifiedTime,
+                inSync: false);
+        }
+
+        // Its content was compared already. Not while a kept file's download
+        // puts this version in place.
+        var applied = false;
+        await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            applied = await ApplyServerVersionAsync(
+                localPath, relative, found.Size, found.ModifiedTime, found.Hash, compareContent: false, canWait: record is not null).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!applied && record is null)
+            {
+                _store.DeleteByRemotePath(relative);
+            }
+
+            _applyGate.Release();
+        }
+    }
 
 
     public async ValueTask DisposeAsync()

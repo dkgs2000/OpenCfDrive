@@ -466,9 +466,19 @@ public sealed class SqliteMetadataStore
         var oldLocal = oldLocalDirectory.TrimEnd('\\');
         var newLocal = newLocalDirectory.TrimEnd('\\');
 
+        // Rows left at the new name describe what the server no longer has
+        // there: it had nothing when the folder was moved over it. Only
+        // while there is something to move: a move recorded already keeps
+        // its rows.
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
+            DELETE FROM Files
+             WHERE substr(RemotePath, 1, length(@newPrefix)) = @newPrefix
+               AND substr(RemotePath, 1, length(@oldPrefix)) <> @oldPrefix
+               AND EXISTS (SELECT 1 FROM Files WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix);
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
                    FileIdentity = @newPrefix || substr(FileIdentity, length(@oldPrefix) + 1),
@@ -478,7 +488,9 @@ public sealed class SqliteMetadataStore
         command.Parameters.AddWithValue("@newPrefix", newPrefix);
         command.Parameters.AddWithValue("@oldLocal", oldLocal);
         command.Parameters.AddWithValue("@newLocal", newLocal);
-        return command.ExecuteNonQuery();
+        var renamed = command.ExecuteNonQuery();
+        transaction.Commit();
+        return renamed;
     }
 
     /// <summary>Removes a directory row and every row below it.</summary>
@@ -503,12 +515,22 @@ public sealed class SqliteMetadataStore
         return command.ExecuteNonQuery() > 0;
     }
 
-    /// <summary>Re-keys a tracked item after a local rename/move.</summary>
+    /// <summary>
+    /// Re-keys a tracked item after a local rename/move. A row left at the
+    /// new name describes what the server no longer has there (it had
+    /// nothing when the item was moved over it), and goes; unless there is
+    /// nothing to move (a move recorded already keeps its row).
+    /// </summary>
     public bool RenameRemotePath(string oldRemotePath, string newRemotePath, string newLocalPath, string newFileIdentity)
     {
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
+            DELETE FROM Files
+             WHERE RemotePath = @newRemotePath AND @newRemotePath <> @oldRemotePath
+               AND EXISTS (SELECT 1 FROM Files WHERE RemotePath = @oldRemotePath);
             UPDATE Files
                SET RemotePath = @newRemotePath,
                    LocalPath = @newLocalPath,
@@ -518,7 +540,9 @@ public sealed class SqliteMetadataStore
         command.Parameters.AddWithValue("@newRemotePath", newRemotePath);
         command.Parameters.AddWithValue("@newLocalPath", newLocalPath);
         command.Parameters.AddWithValue("@newFileIdentity", newFileIdentity);
-        return command.ExecuteNonQuery() > 0;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return GetByRemotePath(newRemotePath) is not null;
     }
 
     /// <summary>How many files and folders the drive tracks.</summary>

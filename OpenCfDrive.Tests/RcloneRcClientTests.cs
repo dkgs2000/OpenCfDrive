@@ -24,6 +24,16 @@ public sealed class RcloneRcClientTests
     public void AsFolderRoot_EndsAFolderWithASlash(string fs, string expected) =>
         Assert.Equal(expected, RcloneRcClient.AsFolderRoot(fs));
 
+    /// <summary>An upload goes under a temporary name where the remote can rename; listings do not show it.</summary>
+    [Theory]
+    [InlineData("report.docx.78e800e4.partial", true)]
+    [InlineData("big.bin.Ab12Cd34.partial", true)]
+    [InlineData("notes.partial", false)]
+    [InlineData("report.docx", false)]
+    [InlineData("a.12345678.partial.txt", false)]
+    public void TheTemporaryNameOfAnUpload_IsToldApart(string name, bool underWay) =>
+        Assert.Equal(underWay, RcloneRcClient.IsUploadUnderWay(name));
+
     /// <summary>rclone repeats the whole request in a failed call's answer; the user is shown the error.</summary>
     [Theory]
     [InlineData("""{"error": "a <b> \"c\"", "input": {"srcFs": "C:\\Users"}, "status": 500}""", """{"error":"a <b> \"c\""}""")]

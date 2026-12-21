@@ -202,7 +202,7 @@ public sealed partial class RcloneRcClient : IDisposable
 
         foreach (var entry in listElement.EnumerateArray())
         {
-            if (ParseItem(entry, options.HashType) is { } item)
+            if (ParseItem(entry, options.HashType) is { } item && !(item is { IsDirectory: false } && IsUploadUnderWay(item.Name)))
             {
                 items.Add(item);
             }
@@ -210,6 +210,16 @@ public sealed partial class RcloneRcClient : IDisposable
 
         return items;
     }
+
+    /// <summary>
+    /// The temporary name rclone sends a file under, where the remote can
+    /// rename (rclone's partial uploads: "report.docx.1a2b3c4d.partial"):
+    /// an upload under way, from this PC or another, not a file of its own.
+    /// </summary>
+    public static bool IsUploadUnderWay(string name) => UploadUnderWay().IsMatch(name);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\.[0-9A-Za-z]{8}\.partial$")]
+    private static partial System.Text.RegularExpressions.Regex UploadUnderWay();
 
     /// <summary>
     /// One item's metadata (<c>operations/stat</c>), or null if there is
@@ -416,12 +426,16 @@ public sealed partial class RcloneRcClient : IDisposable
 
             // The caller has compared the file with the server's: it is sent
             // whatever its size and time, without asking for the server's
-            // again, and straight to its name (not under a temporary one that
-            // others would see, on SFTP and the like). And without rclone's
-            // check of what arrived (IgnoreSize, IgnoreChecksum). Once
-            // (LowLevelRetries): sent again by itself it would go over
-            // whatever another PC has put there meanwhile.
-            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
+            // again. And without rclone's check of what arrived (IgnoreSize,
+            // IgnoreChecksum). Once (LowLevelRetries): sent again by itself it
+            // would go over whatever another PC has put there meanwhile.
+            // Not in place: where the remote can rename (SFTP, FTP, SMB, a
+            // local disk), rclone sends it under a temporary name and renames
+            // it at the end, as rclone mount does, so an upload broken off
+            // leaves the server's file whole; sent in place, it left the file
+            // cut short, and the server's version was lost. Listings do not
+            // show the temporary name (IsUploadUnderWay).
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = false, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
             _group = group ?? "opencfdrive",
         };
 

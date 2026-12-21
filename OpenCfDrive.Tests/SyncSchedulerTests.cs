@@ -266,6 +266,25 @@ public sealed class SyncSchedulerTests : IDisposable
         }
     }
 
+    /// <summary>A run a timer started fails with no one waiting for it: the failure is told, and the next run still comes.</summary>
+    [Fact]
+    public async Task ARunThatFails_IsTold_AndTheRunsGoOn()
+    {
+        var failures = new List<Exception>();
+        var runs = 0;
+        using var scheduler = new SyncScheduler(
+            (_, _) => ++runs == 1 ? throw new InvalidOperationException("the store is locked") : Task.CompletedTask,
+            Interval,
+            new ManualTime(),
+            failures.Add);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scheduler.SyncNowAsync());
+        await scheduler.SyncNowAsync();
+
+        Assert.Equal("the store is locked", Assert.Single(failures).Message);
+        Assert.Equal(2, runs);
+    }
+
     public void Dispose()
     {
         _scheduler.Dispose();
