@@ -597,7 +597,7 @@ the path holds once it is made (`After`):
 |---|---|---|---|
 | Upload | the file | the version last seen, or nothing for a new file | this PC's content |
 | Delete | the file | the version last seen | nothing |
-| Rename or move | the new name | nothing (anything for a change of case only) | the version last seen, or a folder |
+| Rename or move | the new name | nothing; for a file moved over another here, also the version last seen there, unless that item is moving away itself (a swap); anything for a change of case only | the version last seen, or a folder |
 | | the old name | a file or a folder (the server refuses otherwise) | nothing |
 | New folder | the folder | no file | a folder |
 
@@ -614,7 +614,7 @@ the path holds once it is made (`After`):
    |---|---|
    | Upload over a version not seen here | Both are kept: this PC's becomes a conflict copy, the server's takes the name ([Putting the server's version in place](#putting-the-servers-version-in-place)). |
    | Delete of a file changed on the server | The server's version is kept and comes back. |
-   | Rename onto a name taken on the server | The moved item takes a conflict name (`a (conflicted copy …).txt`), here and on the server. Nothing is overwritten. |
+   | Rename onto a name taken on the server by something this client did not see there | The moved item takes a conflict name (`a (conflicted copy …).txt`), here and on the server. Nothing is overwritten. |
    | Rename whose source is gone from the server | The rename is recorded; the server's delete comes through the next listing. |
    | New folder where the server has a file | The local folder takes a conflict name and is sent under it. |
 
@@ -668,6 +668,10 @@ Known limits:
   request (an `If-Match`, as Nextcloud's client does). A server change that
   lands between them, within one request, is overwritten by an upload or a
   rename, or deleted by a delete.
+- Two files swapped here (`a` to `tmp`, `b` to `a`, `tmp` to `b`) are sent as
+  two moves, `a` to `b` and `b` to `a`. The first finds `b` still there, and
+  `a` takes a conflict name instead of `b`; nothing is lost. Sending it
+  through a temporary name on the server would keep the names.
 - rclone doesn't refuse a new folder over a file of the same name on every
   remote (its WebDAV takes the server's 405 for a folder that is there), so a
   new folder is looked up first too; within that window it isn't covered.

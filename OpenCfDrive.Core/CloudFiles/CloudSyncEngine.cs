@@ -4125,11 +4125,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var oldLocalPath = Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar));
+
+        // The file this one was moved over here (the user replaced it): the
+        // server's copy of it may be moved over, if it is the version last
+        // seen. Not one that is moving away itself (a swap): that is still
+        // to be moved, and is not overwritten.
+        var replaced = isTrackedDirectory || IsCaseOnly(oldRelative, newRelative) ? null
+            : _store.GetByRemotePath(newRelative) is { IsDirectory: false } row && !_changes.IsMovingAway(newLocalPath) ? row
+            : null;
+
         ServerChangeResult result;
         await _moveGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            result = await MoveOnServerAsync(oldRelative, newRelative, record, isTrackedDirectory).ConfigureAwait(false);
+            result = await MoveOnServerAsync(oldRelative, newRelative, record, replaced, isTrackedDirectory).ConfigureAwait(false);
             if (!IsTakenOnServer(result, newRelative))
             {
                 RecordMove(oldRelative, newRelative, oldLocalPath, newLocalPath, isTrackedDirectory);
@@ -4142,6 +4151,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (IsTakenOnServer(result, newRelative))
         {
+            // The server's item keeps the name, and comes back here with the
+            // next listing, as after a delete it changed since: the row of
+            // the file replaced here would say it is here already.
+            if (replaced is not null)
+            {
+                _store.DeleteByRemotePath(replaced.RemotePath);
+            }
+
             var aside = MoveAsideHere(oldRelative, oldLocalPath, newLocalPath, isTrackedDirectory);
             return await RenameTrackedAsync(oldRelative, RelativeOf(aside), aside, record, isTrackedDirectory, source).ConfigureAwait(false);
         }
@@ -4168,27 +4185,35 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
+    private static bool IsCaseOnly(string oldRelative, string newRelative) =>
+        string.Equals(oldRelative, newRelative, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>A move found something else at its new name on the server.</summary>
     private static bool IsTakenOnServer(ServerChangeResult result, string newRelative) =>
         result.Outcome == ServerChangeOutcome.Conflict && result.At?.Path == newRelative;
 
     /// <summary>
     /// Moves an item on the server, guarded: rclone moves over whatever is at
-    /// the new name, so that is looked at first. That the item is still at
-    /// its old name the server checks itself (a move of nothing fails).
+    /// the new name, so that is looked at first. It goes over nothing, or
+    /// over the version this client last saw of the file it replaced here,
+    /// as an upload of it would; not over anything else. That the item is
+    /// still at its old name the server checks itself (a move of nothing
+    /// fails).
     /// </summary>
-    private Task<ServerChangeResult> MoveOnServerAsync(string oldRelative, string newRelative, FileRecord? record, bool isDirectory)
+    private Task<ServerChangeResult> MoveOnServerAsync(string oldRelative, string newRelative, FileRecord? record, FileRecord? replaced, bool isDirectory)
     {
         var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
         var (_, newRemote) = ResolveRemoteFile(newRelative);
 
         // Only the case of the name changes: a server that ignores case
         // finds the item itself at its new name.
-        var caseOnly = string.Equals(oldRelative, newRelative, StringComparison.OrdinalIgnoreCase);
+        var overWhat = IsCaseOnly(oldRelative, newRelative) ? Expect.Anything
+            : replaced is not null ? Expect.Row(replaced).Or(Expect.Nothing)
+            : Expect.Nothing;
         return Guarded.MakeAsync(new ServerChange(
             $"'{oldRelative}' -> '{newRelative}'",
             [
-                new Guard(newRelative, Before: caseOnly ? Expect.Anything : Expect.Nothing, After: isDirectory ? Expect.Folder : Expect.Row(record)),
+                new Guard(newRelative, Before: overWhat, After: isDirectory ? Expect.Folder : Expect.Row(record)),
                 new Guard(oldRelative, Before: isDirectory ? Expect.Folder : Expect.AnyFile, After: Expect.Nothing, ServerRefuses: true),
             ],
             isDirectory

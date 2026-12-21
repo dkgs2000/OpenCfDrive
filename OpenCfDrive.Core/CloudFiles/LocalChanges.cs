@@ -203,6 +203,18 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
+    /// <summary>
+    /// A rename takes the item at this path elsewhere, and is still to reach
+    /// the server: what the server has there is still that item.
+    /// </summary>
+    public bool IsMovingAway(string localPath)
+    {
+        lock (_gate)
+        {
+            return _changes.Any(c => c.Kind == LocalChangeKind.Renamed && Same(c.LocalPath, localPath));
+        }
+    }
+
     /// <summary>Any change of this item is waiting.</summary>
     public bool HasChangeFor(string localPath) => HasChangeFor(localPath, []);
 

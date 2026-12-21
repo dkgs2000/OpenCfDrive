@@ -309,7 +309,8 @@ copy changed in the meantime. In that case:
 | folder deleted | files inside edited, not sent yet | Those files and their folders are kept and uploaded again. Everything else in the folder is removed. |
 | changed | deleted | Your delete isn't sent, and the server's version comes back. |
 | a new file | a different new file at the same path | Both are kept, yours as a conflict copy. Files with the same content hash, or the same size and time, count as the same file. (On a remote that can't set file times, such as plain WebDAV, the times never match.) |
-| a new file or folder at the name | a file or folder renamed or moved to that name | Both are kept. Yours takes a conflict name (`name (conflicted copy …).ext`), here and on the server, and the server's keeps the name. |
+| unchanged | a file moved or renamed over another one (**Replace the file in the destination**) | Not a conflict: the server's file is replaced too. |
+| changed, or a new file or folder at the name | a file or folder renamed or moved to that name | Both are kept. Yours takes a conflict name (`name (conflicted copy …).ext`), here and on the server, and the server's keeps the name. |
 | deleted | renamed or moved | The rename is dropped: the server's delete comes through. Anything edited inside is kept, as above. |
 | a file | a new folder with the same name | Both are kept. Your folder takes a conflict name. |
 | unchanged | edited | Not a conflict: your edit is uploaded. |

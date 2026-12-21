@@ -589,6 +589,80 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A file moved here over another one (Explorer's "Replace the file in the
+    /// destination"), where the server has the version this client last saw:
+    /// the server's is replaced too, as an upload would replace it. No
+    /// conflict: the user replaced it.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileMovedOverAnother_ReplacesItOnTheServer()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        foreach (var (name, text) in new[] { ("b.txt", "replaced"), ("a.txt", "moved") })
+        {
+            var sent = drive.Next($"Uploaded '{name}'");
+            File.WriteAllText(drive.PathOf(name), text);
+            await sent.WaitAsync(Timeout);
+        }
+
+        var renamed = drive.Next("Renamed remote 'probe:a.txt' -> 'b.txt'");
+        Run($"/c move /y \"{drive.PathOf("a.txt")}\" \"{drive.PathOf("b.txt")}\"");
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        Assert.Equal("moved", RcloneTestEnvironment.GetFile(env.WebDavUrl, "b.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "a.txt"));
+        Assert.Equal(["b.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        Assert.Equal("moved", File.ReadAllText(drive.PathOf("b.txt")));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// The same, but another PC changed the file on the server since: both
+    /// are kept. The moved file takes a conflict name, here and on the
+    /// server, and the server's version keeps the name and comes back here.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileMovedOverAnotherTheServerChanged_KeepsBoth()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        foreach (var (name, text) in new[] { ("b.txt", "replaced"), ("a.txt", "moved") })
+        {
+            var sent = drive.Next($"Uploaded '{name}'");
+            File.WriteAllText(drive.PathOf(name), text);
+            await sent.WaitAsync(Timeout);
+        }
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "b.txt", "another PC's"u8.ToArray());
+        var conflict = drive.Next("Conflict: 'b.txt' was moved here onto a name the server has something else at");
+        var back = drive.Next("Server added in '': b.txt");
+        Run($"/c move /y \"{drive.PathOf("a.txt")}\" \"{drive.PathOf("b.txt")}\"");
+        await conflict.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await back.WaitAsync(Timeout);
+
+        Assert.Equal("another PC's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "b.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "a.txt"));
+        var copy = Assert.Single(Directory.GetFiles(drive.Root).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.StartsWith("b (conflicted copy ", copy, StringComparison.Ordinal);
+        Assert.Equal("moved", RcloneTestEnvironment.GetFile(env.WebDavUrl, copy));
+        Assert.Equal("moved", File.ReadAllText(drive.PathOf(copy)));
+        Run($"/c type \"{drive.PathOf("b.txt")}\" > nul"); // downloads it
+        Assert.Equal("another PC's", File.ReadAllText(drive.PathOf("b.txt")));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
     /// Known: when the server cannot be asked right after an upload, there is
     /// nothing to compare, and the upload counts as fine. It is told, the file
     /// is not sent again for it, and is no conflict later.
