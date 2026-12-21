@@ -768,6 +768,22 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         Assert.Equal(expected, Names(server));
         Assert.Equal(expected, Names(drive.Root));
+
+        // An edit and the old name back, in one go: the edit was reported
+        // under the other case.
+        Run($"/c cd /d \"{drive.Root}\"&echo edited>{renamed.Replace('/', '\\')}&ren {(folder ? "Photos photos" : "NOTE.txt note.txt")}");
+        expected = folder ? ["photos", "photos/note.txt"] : ["note.txt"];
+        var deadline = DateTime.UtcNow + Timeout;
+        while (DateTime.UtcNow < deadline && !(Names(server).SequenceEqual(expected) && RcloneTestEnvironment.GetFile(env.WebDavUrl, old).Trim() == "edited"))
+        {
+            await Task.Delay(200);
+        }
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(expected, Names(server));
+        Assert.Equal(expected, Names(drive.Root));
+        Assert.Equal("edited", RcloneTestEnvironment.GetFile(env.WebDavUrl, old).Trim());
+        Assert.Equal("edited", File.ReadAllText(drive.PathOf(old)).Trim());
         Assert.Empty(drive.Problems);
     }
 

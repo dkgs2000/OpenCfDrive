@@ -686,11 +686,12 @@ public sealed partial class RcloneRcClient : IDisposable
     {
         // Where the server cannot move a file, rclone copies it there and
         // deletes it: a big file takes as long as its copy.
+        var once = await AskingOnceAsync(fs, cancellationToken).ConfigureAwait(false);
         var payload = new
         {
-            srcFs = fs,
+            srcFs = once,
             srcRemote = sourceRemote,
-            dstFs = fs,
+            dstFs = once,
             dstRemote = destinationRemote,
         };
 
@@ -770,8 +771,72 @@ public sealed partial class RcloneRcClient : IDisposable
         // with nothing in it, and must stay there under its new name.
         await PostWhileAliveAsync(
             "sync/move",
-            new { srcFs = AsFolderRoot(srcFs), dstFs = AsFolderRoot(dstFs), createEmptySrcDirs = true, deleteEmptySrcDirs = true },
+            new
+            {
+                srcFs = AsFolderRoot(await AskingOnceAsync(srcFs, cancellationToken).ConfigureAwait(false)),
+                dstFs = AsFolderRoot(await AskingOnceAsync(dstFs, cancellationToken).ConfigureAwait(false)),
+                createEmptySrcDirs = true,
+                deleteEmptySrcDirs = true,
+            },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The same remote, opened so that rclone asks a WebDAV server for a move
+    /// once. rclone asks again by itself when the answer is lost, and the move
+    /// is made by then: a server written in Go (rclone's own, Caddy's) first
+    /// clears the new name for it, and only then finds nothing at the old one.
+    /// The file or folder was lost, on the server and then here too. Asked
+    /// once, the move fails, and the caller looks at what came of it.
+    /// </summary>
+    /// <remarks>
+    /// The number of tries belongs to an opened remote, not to a request, and
+    /// rclone opens one apart only for a setting of the remote's own: a
+    /// description, which every kind has. A remote that wraps another (crypt,
+    /// alias) is given the one it wraps like this. A rclone too old to know
+    /// <c>override.</c> goes on asking again.
+    /// </remarks>
+    private async Task<string> AskingOnceAsync(string fs, CancellationToken cancellationToken, int depth = 0)
+    {
+        if (RemoteName().Match(fs) is not { Success: true } match || depth == 8)
+        {
+            return fs;
+        }
+
+        var (name, path) = (match.Groups["name"].Value, match.Groups["path"].Value);
+        var (type, wrapped) = await GetRemoteAsync(name, cancellationToken).ConfigureAwait(false);
+        if (type == "webdav")
+        {
+            return $"{name},description=once,override.low_level_retries=1:{path}";
+        }
+
+        if (string.IsNullOrEmpty(wrapped))
+        {
+            return fs;
+        }
+
+        var once = await AskingOnceAsync(wrapped, cancellationToken, depth + 1).ConfigureAwait(false);
+        return once == wrapped ? fs : $"{name},remote=\"{once.Replace("\"", "\"\"")}\":{path}";
+    }
+
+    // A remote by its name in rclone's config: "nas:folder". Not one with
+    // settings of its own ("nas,x=y:"), nor a drive letter's path.
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?<name>[^:,/\\""']{2,}|[^:,/\\""'A-Za-z]):(?<path>.*)$", System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex RemoteName();
+
+    /// <summary>A remote's kind, and the remote it wraps, if it does (<c>config/get</c>).</summary>
+    private async Task<(string? Type, string? Wrapped)> GetRemoteAsync(string name, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/config/get")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { name }), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync("config/get", response, cancellationToken).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+        string? Setting(string key) => doc.RootElement.TryGetProperty(key, out var value) ? value.ToString() : null;
+        return (Setting("type"), Setting("remote"));
     }
 
     /// <summary>
@@ -829,7 +894,7 @@ public sealed partial class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {body}");
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
         }
     }
 
@@ -847,7 +912,7 @@ public sealed partial class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {body}");
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
         }
     }
 

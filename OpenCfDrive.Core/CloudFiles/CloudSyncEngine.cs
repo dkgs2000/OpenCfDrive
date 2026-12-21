@@ -1876,6 +1876,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             : null;
     }
 
+    string? ILocalSide.NameOf(string localPath) => LocalFileVersion.NameAt(localPath);
+
     bool ILocalSide.IsHydrating(string localPath) => _connection?.IsHydratingUnder(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);
@@ -1901,7 +1903,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (!LocalChanges.Same(oldLocalPath, newLocalPath) && File.Exists(newLocalPath))
         {
-            _changes.Deleted(newLocalPath, RelativeOf(newLocalPath), _placeholders.QueryState(newLocalPath).FileId, isDirectory: false);
+            // By its own name, which can have another case.
+            var replaced = Path.Combine(Path.GetDirectoryName(newLocalPath)!, LocalFileVersion.NameAt(newLocalPath) ?? Path.GetFileName(newLocalPath));
+            _changes.Deleted(replaced, RelativeOf(replaced), _placeholders.QueryState(replaced).FileId, isDirectory: false);
         }
 
         _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
@@ -4091,7 +4095,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private (string Relative, FileRecord? Record, bool IsDirectory) OnServer(string localPath, bool isDirectory)
     {
         var record = _store.GetByLocalPath(localPath);
-        var relative = record?.RemotePath.TrimEnd('/') ?? RelativeOf(localPath);
+        var relative = record?.RemotePath.TrimEnd('/') ?? ServerPathFor(localPath);
         return (relative, record, isDirectory || record?.IsDirectory == true || _store.GetTree(relative).Count > 0);
     }
 
@@ -4243,7 +4247,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task<bool> RenameRemoteAsync(PlannedMove move)
     {
-        var newRelative = RelativeOf(move.NewLocalPath);
+        var newRelative = ServerPathFor(move.NewLocalPath);
         if (newRelative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(newRelative))
         {
             await HandleRemoteDeleteAsync(new PlannedDelete(move.OldLocalPath, move.IsDirectory, move.From)).ConfigureAwait(false);
@@ -4412,7 +4416,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             var aside = MoveAsideHere(oldRelative, oldLocalPath, newLocalPath, isDirectory);
-            await RenameTrackedAsync(oldRelative, RelativeOf(aside), oldLocalPath, aside, record, isDirectory, source).ConfigureAwait(false);
+            await RenameTrackedAsync(oldRelative, ServerPathFor(aside), oldLocalPath, aside, record, isDirectory, source).ConfigureAwait(false);
             return;
         }
 
@@ -4664,6 +4668,24 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Path.GetRelativePath(_syncRootPath, localPath).Replace('\\', '/');
 
     /// <summary>
+    /// Where something the server does not have yet goes: into the folder as
+    /// the server names it. Windows ignores case, and a change can be reported
+    /// under the case a folder had before; on a server that does not, the path
+    /// as it is here would then be another folder beside the one meant.
+    /// </summary>
+    /// <param name="name">Its name, where that is not the one in the path.</param>
+    private string ServerPathFor(string localPath, string? name = null)
+    {
+        name ??= Path.GetFileName(localPath);
+        if (Path.GetDirectoryName(localPath) is not { } folder || !LocalChanges.IsUnder(folder, _syncRootPath))
+        {
+            return RelativeOf(Path.Combine(Path.GetDirectoryName(localPath) ?? "", name));
+        }
+
+        return (_store.GetByLocalPath(folder) is { IsDirectory: true } row ? row.RemotePath.TrimEnd('/') : ServerPathFor(folder)) + "/" + name;
+    }
+
+    /// <summary>
     /// Maps a sync-root-relative path to the real rclone target. The DB stores
     /// paths relative to the configured remote, which is not a valid rclone
     /// spec on its own: uploadfile/deletefile would treat it as a local path.
@@ -4688,7 +4710,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return []; // renamed or deleted meanwhile
         }
 
-        var relative = RelativeOf(localPath);
+        var relative = _store.GetByLocalPath(localPath) is { IsDirectory: true } row
+            ? row.RemotePath.TrimEnd('/')
+            : ServerPathFor(localPath, LocalFileVersion.NameAt(localPath));
         var remotePath = relative + "/";
         if (_store.GetByRemotePath(remotePath) is not null && (IsSimulated || _placeholders.QueryState(localPath).IsPlaceholder))
         {
@@ -4834,8 +4858,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var info = new FileInfo(localPath);
         var version = LocalFileVersion.At(localPath) ?? new LocalFileVersion(0, info.Length, info.LastWriteTimeUtc);
-        var relative = RelativeOf(localPath);
         var record = _store.GetByLocalPath(localPath);
+        var relative = record?.RemotePath.TrimEnd('/') ?? ServerPathFor(localPath, LocalFileVersion.NameAt(localPath));
 
         // Nothing new to send? Size alone cannot tell (a same-size edit is
         // still an edit).

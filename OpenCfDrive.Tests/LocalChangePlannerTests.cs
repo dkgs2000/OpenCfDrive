@@ -36,6 +36,9 @@ public class LocalChangePlannerTests
 
         public LocalItem? Find(string localPath) => _items.GetValueOrDefault(localPath);
 
+        public string? NameOf(string localPath) =>
+            Path.GetFileName(_items.Keys.FirstOrDefault(path => LocalChanges.Same(path, localPath)));
+
         public bool IsHydrating(string localPath) => Hydrating.Contains(localPath);
 
         public bool IsOwnWrite(string localPath) => OwnWrites.Contains(localPath);
@@ -260,9 +263,18 @@ public class LocalChangePlannerTests
     [Fact]
     public void ARenameThatChangesOnlyTheCase_IsSent()
     {
-        var plan = LocalChangePlanner.Plan(InOrder(Renamed("readme.txt", "README.txt")), new Drive().File("README.txt"), Now);
+        // Windows finds the file under both names, with the same id: its name
+        // tells whether it was renamed (or was refused, or is not yet).
+        var renamed = Renamed("readme.txt", "README.txt") with { FileId = 7 };
+        Assert.Equal(["readme.txt -> README.txt"], Steps(LocalChangePlanner.Plan(InOrder(renamed), new Drive().File("README.txt", 7), Now)));
 
-        Assert.Equal(["readme.txt -> README.txt"], Steps(plan));
+        var notYet = LocalChangePlanner.Plan(InOrder(renamed), new Drive().File("readme.txt", 7), Now);
+        Assert.Empty(notYet.Steps);
+        Assert.Single(notYet.Later);
+
+        var refused = LocalChangePlanner.Plan(InOrder(renamed), new Drive().File("readme.txt", 7), Now + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(refused.Steps);
+        Assert.Contains("was not renamed after all", Assert.Single(refused.Dropped).Reason);
     }
 
     /// <summary>
@@ -286,7 +298,7 @@ public class LocalChangePlannerTests
     {
         private sealed record Node(long Id, bool IsFolder, int Version);
 
-        private static readonly string[] Names = ["a", "b", "c", "d"];
+        private static readonly string[] Names = ["a", "b", "c", "d", "A", "B"];
 
         private readonly Random _random = new(seed);
 
@@ -295,7 +307,9 @@ public class LocalChangePlannerTests
         // restart) tells none, of what was done.
         private readonly bool _tellsIds = seed % 2 == 0;
         private readonly SortedDictionary<string, Node> _drive = new(StringComparer.OrdinalIgnoreCase);
-        private readonly SortedDictionary<string, Node> _server = new(StringComparer.OrdinalIgnoreCase);
+
+        // Windows ignores case, and the server can or not.
+        private readonly SortedDictionary<string, Node> _server = new(seed % 4 < 2 ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private readonly List<LocalChange> _changes = [];
         private readonly List<string> _done = [];
         private long _ids;
@@ -303,6 +317,8 @@ public class LocalChangePlannerTests
 
         public LocalItem? Find(string localPath) =>
             _drive.TryGetValue(localPath, out var node) ? new LocalItem(node.IsFolder, node.Id, node.Version, default) : null;
+
+        public string? NameOf(string localPath) => Path.GetFileName(_drive.Keys.FirstOrDefault(path => LocalChanges.Same(path, localPath)));
 
         public bool IsHydrating(string localPath) => false;
 
@@ -332,7 +348,7 @@ public class LocalChangePlannerTests
             }
 
             Assert.True(
-                _drive.SequenceEqual(_server),
+                _drive.ToHashSet().SetEquals(_server),
                 $"Seed {seed}\n{string.Join('\n', _done)}\nhere:   {Text(_drive)}\nserver: {Text(_server)}");
         }
 
@@ -346,7 +362,8 @@ public class LocalChangePlannerTests
         }
 
         private static List<string> TreeOf(SortedDictionary<string, Node> side, string path) =>
-            side.Keys.Where(k => LocalChanges.IsAtOrUnder(k, path)).ToList();
+            side.Keys.Where(k => side.Comparer.Compare(k, path) == 0 ||
+                                 (LocalChanges.IsUnder(k, path) && side.Comparer.Compare(k[..path.Length], path) == 0)).ToList();
 
         private void Report(LocalChange change)
         {
@@ -400,7 +417,13 @@ public class LocalChangePlannerTests
 
                 default:
                     var to = AnyPath();
-                    if (LocalChanges.IsAtOrUnder(to, path) || (_drive.TryGetValue(to, out var there) && (there.IsFolder || node.IsFolder)))
+                    if (_random.Next(6) == 0)
+                    {
+                        to = Path.Combine(Path.GetDirectoryName(path)!, _random.Next(2) == 0 ? Path.GetFileName(path).ToUpperInvariant() : Path.GetFileName(path).ToLowerInvariant());
+                    }
+
+                    var onlyCase = LocalChanges.Same(to, path);
+                    if (to == path || LocalChanges.IsUnder(to, path) || (!onlyCase && _drive.TryGetValue(to, out var there) && (there.IsFolder || node.IsFolder)))
                     {
                         break;
                     }
@@ -421,29 +444,34 @@ public class LocalChangePlannerTests
         /// <summary>As the engine records it (RecordNotifiedRename).</summary>
         private void ReportMove(string from, string to)
         {
-            if (_drive.TryGetValue(to, out var replaced))
+            if (!LocalChanges.Same(from, to) && _drive.TryGetValue(to, out var replaced))
             {
-                Report(new LocalChange(0, LocalChangeKind.Deleted, to, null, "replaced", _tellsIds ? replaced.Id : 0));
+                Report(new LocalChange(0, LocalChangeKind.Deleted, Path.Combine(Path.GetDirectoryName(to)!, NameOf(to)!), null, "replaced", _tellsIds ? replaced.Id : 0));
             }
 
             var node = _drive[from];
             Report(new LocalChange(0, LocalChangeKind.Renamed, from, to, "moved" + (node.IsFolder ? "/" : ""), _tellsIds ? node.Id : 0, node.IsFolder));
-        }
-
-        private void Move(string from, string to)
-        {
-            ReportMove(from, to);
-            foreach (var path in TreeOf(_drive, from))
-            {
-                _drive[to + path[from.Length..]] = _drive[path];
-                _drive.Remove(path);
-            }
 
             // As LocalChanges.Renamed does.
             foreach (var written in _changes.Where(c => c.Kind == LocalChangeKind.Changed && LocalChanges.IsAtOrUnder(c.LocalPath, from)).ToList())
             {
                 Report(new LocalChange(0, LocalChangeKind.Changed, to + written.LocalPath[from.Length..]));
             }
+        }
+
+        private void Move(string from, string to)
+        {
+            ReportMove(from, to);
+            Take(_drive, to, Take(_drive, from));
+        }
+
+        /// <summary>Takes a tree off a side; given one, puts that in its place, under names of its own.</summary>
+        private static List<(string Below, Node Node)> Take(SortedDictionary<string, Node> side, string path, List<(string Below, Node Node)>? put = null)
+        {
+            var taken = TreeOf(side, path).Select(p => (p[path.Length..], side[p])).ToList();
+            TreeOf(side, path).ForEach(p => side.Remove(p));
+            put?.ForEach(item => side.Add(path + item.Below, item.Node));
+            return taken;
         }
 
         private void Delete(string path)
@@ -482,9 +510,9 @@ public class LocalChangePlannerTests
 
                 if (step is not PlannedMove move)
                 {
-                    Remove(paths[0]);
+                    Remove(OnServer(paths[0]) ?? paths[0]);
                 }
-                else if (TreeOf(_server, move.OldLocalPath).Count == 0)
+                else if (OnServer(move.OldLocalPath) is not { } from)
                 {
                     if (_drive.TryGetValue(move.NewLocalPath, out var made))
                     {
@@ -500,17 +528,16 @@ public class LocalChangePlannerTests
                 }
                 else
                 {
-                    if (_server.TryGetValue(move.NewLocalPath, out var there))
+                    var folder = Path.GetDirectoryName(move.NewLocalPath)!;
+                    var to = Path.Combine(OnServer(folder) ?? folder, Path.GetFileName(move.NewLocalPath));
+                    var moved = Take(_server, from);
+                    if (_server.TryGetValue(to, out var there))
                     {
-                        Assert.False(there.IsFolder || !_server.TryGetValue(move.OldLocalPath, out var moved) || moved.IsFolder, $"Seed {seed}: moved onto something else\n{string.Join('\n', _done)}");
-                        Remove(move.NewLocalPath);
+                        Assert.False(there.IsFolder || moved[0].Node.IsFolder, $"Seed {seed}: moved onto something else\n{string.Join('\n', _done)}");
+                        Remove(to);
                     }
 
-                    foreach (var path in TreeOf(_server, move.OldLocalPath))
-                    {
-                        _server[move.NewLocalPath + path[move.OldLocalPath.Length..]] = _server[path];
-                        _server.Remove(path);
-                    }
+                    Take(_server, to, moved);
                 }
 
                 Complete(step.From);
@@ -518,12 +545,12 @@ public class LocalChangePlannerTests
 
             while (folders.TryDequeue(out var folder))
             {
-                if (held.Any(h => LocalChanges.IsAtOrUnder(folder, h)) || !_drive.TryGetValue(folder, out var node) || (_server.TryGetValue(folder, out var known) && known == node))
+                if (held.Any(h => LocalChanges.IsAtOrUnder(folder, h)) || !_drive.TryGetValue(folder, out var node) || (OnServer(folder) is { } known && _server.GetValueOrDefault(known) == node))
                 {
                     continue;
                 }
 
-                Assert.False(_server.TryGetValue(folder, out var other) && !other.IsFolder, $"Seed {seed}: a folder over a file\n{string.Join('\n', _done)}");
+                Assert.False(OnServer(folder) is { } other && _server.GetValueOrDefault(other) is { IsFolder: false }, $"Seed {seed}: a folder over a file\n{string.Join('\n', _done)}");
                 Put(folder);
                 foreach (var inside in _drive.Where(e => LocalChanges.Same(Path.GetDirectoryName(e.Key)!, folder)))
                 {
@@ -547,15 +574,24 @@ public class LocalChangePlannerTests
             Complete(sent.SelectMany(i => i.From).ToList());
         }
 
-        private void Put(string path)
+        /// <summary>Where the server has it: what the store's rows tell the engine.</summary>
+        private string? OnServer(string path) =>
+            _server.Keys.FirstOrDefault(p => p == path) ??
+            _server.Keys.FirstOrDefault(p => LocalChanges.Same(p, path)) ??
+            _server.Keys.FirstOrDefault(p => LocalChanges.IsUnder(p, path))?[..path.Length]; // a folder known by what is in it
+
+        /// <summary>Sends an item, which makes the folders above it: where the server has it, else as the drive names it.</summary>
+        private string Put(string path)
         {
-            // An upload makes the folders above it.
-            for (var above = Path.GetDirectoryName(path)!; LocalChanges.IsUnder(above, Root); above = Path.GetDirectoryName(above)!)
+            if (LocalChanges.Same(path, Root))
             {
-                _server[above] = _drive[above];
+                return Root;
             }
 
-            _server[path] = _drive[path];
+            var folder = Put(Path.GetDirectoryName(path)!);
+            var at = OnServer(path) ?? Path.Combine(folder, NameOf(path)!);
+            _server[at] = _drive[path];
+            return at;
         }
 
         private void Remove(string path)

@@ -285,6 +285,12 @@ public interface ILocalSide
     /// <summary>The item at the path, or null when there is none.</summary>
     LocalItem? Find(string localPath);
 
+    /// <summary>
+    /// The item's name with the upper and lower case the drive has it in,
+    /// which <see cref="Find"/> ignores as Windows does; null when there is none.
+    /// </summary>
+    string? NameOf(string localPath);
+
     /// <summary>A download is on its way at or below the path.</summary>
     bool IsHydrating(string localPath);
 
@@ -417,7 +423,9 @@ public static class LocalChangePlanner
         // which something reported of it later says, or the drive now (it may
         // then only not be done yet: null; a move out of the drive downloads
         // the item first). Or if a renamed one never was at its new name: it
-        // is not there, and nothing reported took it from there.
+        // is not there, and nothing reported took it from there. A rename that
+        // changes only the case leaves it at both, as Windows has it: there
+        // the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var happened = new Dictionary<long, bool?>();
         bool? Happened(int index)
@@ -429,26 +437,29 @@ public static class LocalChangePlanner
             }
 
             var stayed = change.LocalPath; // where it is then, whatever its folder is called since
+            var onlyCase = change.NewLocalPath is { } cased && LocalChanges.Same(cased, change.LocalPath);
             for (var i = index + 1; i < left.Count; i++)
             {
                 var next = left[i];
-                if (next.FileId == change.FileId && LocalChanges.Same(next.LocalPath, stayed))
+                if (next.FileId == change.FileId && LocalChanges.Same(next.LocalPath, stayed) && (!onlyCase || next.LocalPath == stayed))
                 {
                     return false;
                 }
 
                 if (next.NewLocalPath is { } to && happened[next.Seq] == true)
                 {
-                    if (LocalChanges.IsUnder(stayed, to) || (next.FileId == change.FileId && LocalChanges.Same(to, stayed)))
+                    if (LocalChanges.IsUnder(stayed, next.LocalPath))
+                    {
+                        stayed = to + stayed[next.LocalPath.Length..];
+                    }
+                    else if (LocalChanges.IsUnder(stayed, to) || (next.FileId == change.FileId && LocalChanges.Same(to, stayed)))
                     {
                         return true; // brought back since
                     }
-
-                    stayed = LocalChanges.IsUnder(stayed, next.LocalPath) ? to + stayed[next.LocalPath.Length..] : stayed;
                 }
             }
 
-            if (side.Find(stayed)?.FileId == change.FileId)
+            if (side.Find(stayed)?.FileId == change.FileId && (!onlyCase || side.NameOf(stayed) == Path.GetFileName(stayed)))
             {
                 return stayed == change.LocalPath && (side.IsHydrating(stayed) || now - change.RecordedAt < LeaveTimeout) ? null : false;
             }
@@ -557,10 +568,13 @@ public static class LocalChangePlanner
 
             // Something else is there now, and is what the server gets. A file
             // goes over the file, by its upload or by the move that put it
-            // there: the delete is done with once that is.
+            // there: the delete is done with once that is. Not one whose name
+            // has another case: a server can have both.
             var next = after.FirstOrDefault(s => s.Touches(step.Names));
             var item = ChangedAt(place);
-            if (!step.IsDirectory && !there.IsDirectory && (next is null || (next is { IsDirectory: false, NewPath: { } to } && LocalChanges.Same(to, step.Path))))
+            var name = Path.GetFileName(step.Path);
+            if (!step.IsDirectory && !there.IsDirectory &&
+                (next is null ? side.NameOf(place) == name : next is { IsDirectory: false, NewPath: { } to } && LocalChanges.Same(to, step.Path) && Path.GetFileName(to) == name))
             {
                 steps.Remove(step);
                 (next?.From ?? item.From).AddRange(step.From);

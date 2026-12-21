@@ -28,7 +28,25 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
     /// </summary>
     public static LocalFileVersion? At(string path)
     {
-        using var handle = CreateFileW(
+        using var handle = Look(path);
+        return handle.IsInvalid ? null : Of(handle);
+    }
+
+    /// <summary>
+    /// The name the file or folder at a path has, with its own upper and lower
+    /// case, which Windows ignores in the path; null when none is there. As
+    /// <see cref="At"/>, and without listing its folder, which Windows may
+    /// have to ask the server for.
+    /// </summary>
+    public static string? NameAt(string path)
+    {
+        using var handle = Look(path);
+        var name = handle.IsInvalid ? null : Path.GetFileName(FinalPathOf(handle));
+        return string.Equals(name, Path.GetFileName(path), StringComparison.OrdinalIgnoreCase) ? name : null; // else a link's target
+    }
+
+    private static SafeFileHandle Look(string path) =>
+        CreateFileW(
             path,
             FILE_READ_ATTRIBUTES,
             FileShare.ReadWrite | FileShare.Delete,
@@ -36,8 +54,6 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
             FileMode.Open,
             FILE_FLAG_BACKUP_SEMANTICS,
             IntPtr.Zero);
-        return handle.IsInvalid ? null : Of(handle);
-    }
 
     /// <summary>
     /// Where the file with that id is now, if it is in <paramref name="folder"/>
@@ -51,14 +67,7 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
             return null;
         }
 
-        using var root = CreateFileW(
-            folder,
-            FILE_READ_ATTRIBUTES,
-            FileShare.ReadWrite | FileShare.Delete,
-            IntPtr.Zero,
-            FileMode.Open,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            IntPtr.Zero);
+        using var root = Look(folder);
         if (root.IsInvalid)
         {
             return null;

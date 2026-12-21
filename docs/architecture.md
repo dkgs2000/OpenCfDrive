@@ -363,7 +363,16 @@ The invariants below spell out how.
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
   deletes that first. If the second move fails, the store knows the name the
-  server has it under, and the next try goes on from there.
+  server has it under, and the next try goes on from there. Windows finds the
+  item under both names, with the same file id, so whether it was renamed its
+  own name on the drive tells (`LocalFileVersion.NameAt`).
+- **The server path of an item is the one its row has,** not its path here:
+  Windows ignores case and a server may not, and a change can be reported
+  under the case a name had before. By the path here, an edit could make a
+  second file beside the one edited. What has no row yet goes into its
+  folder's server path, under the name the drive has it by. For the same
+  reason a delete is done with by what replaced the file only if that has
+  exactly its name.
 - **Mock mode has only the file watcher, which reports a move between folders
   as delete + create.** A file appearing elsewhere with the size and exact
   write time the deleted one last had in sync (or the same file id) is the
@@ -950,6 +959,14 @@ move exist on only some remotes, so they aren't used either.
     most, by the engine: from the start, so the check of the server's version
     comes first each time. rclone's own tries would go over whatever another
     PC has put there meanwhile.
+  - A WebDAV server is asked for a move once, too. rclone asks again by itself
+    when the answer is lost, and a server written in Go (rclone's own,
+    Caddy's) clears the new name for that before it finds the old one gone:
+    the file or folder was lost there, and then here. How often rclone asks
+    belongs to an opened remote, so moves go through the remote opened a
+    second time (`remote,description=once,override.low_level_retries=1:`), or
+    the one it wraps (crypt, alias). rclone knows `override.` since 1.71; an
+    older one goes on asking again.
   - What fails for any reason but an unreachable server is sent again
     (`UploadRetries`), as Nextcloud does it: after 25 s, then five times as
     long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
