@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using OpenCfDrive.Core.Interop;
+using OpenCfDrive.Core.Models;
 
 namespace OpenCfDrive.Core.CloudFiles;
 
@@ -343,10 +344,7 @@ public sealed class CloudPlaceholderService
     }
 
     private static (long Length, DateTime WriteUtc)? LocalVersion(IntPtr handle) =>
-        GetFileInformationByHandle(handle, out var info)
-            ? (((long)info.FileSizeHigh << 32) | info.FileSizeLow,
-               DateTime.FromFileTimeUtc(((long)info.LastWriteTimeHigh << 32) | info.LastWriteTimeLow))
-            : null;
+        LocalFileVersion.Of(handle)?.SizeAndTime;
 
     /// <summary>
     /// Windows leaves a placeholder's size as it is when the new one is 0,
@@ -457,16 +455,17 @@ public sealed class CloudPlaceholderService
 
     /// <summary>
     /// Runs <paramref name="action"/> with a handle that has no data access
-    /// (WRITE_DAC only), for updates that change only a placeholder's
-    /// metadata. A write-access open of a placeholder that is not fully on
-    /// disk makes the platform download it first (pinned by
-    /// UpdatePlaceholderContractTest).
+    /// (WRITE_DAC, and FILE_READ_ATTRIBUTES to read which file it is), for
+    /// updates that change only a placeholder's metadata. A write-access open
+    /// of a placeholder that is not fully on disk makes the platform download
+    /// it first (pinned by UpdatePlaceholderContractTest). Neither access is
+    /// one that Windows checks against other programs' sharing.
     /// </summary>
     private static int WithMetadataHandle(string localPath, Func<IntPtr, int> action)
     {
         var handle = CreateFileW(
             localPath,
-            WRITE_DAC,
+            WRITE_DAC | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             IntPtr.Zero,
             OPEN_EXISTING,
@@ -687,17 +686,29 @@ public sealed class CloudPlaceholderService
     /// up space (the rest reads as zeros). Nextcloud's updatePlaceholderInfo
     /// passes it on every upload too.
     /// </param>
-    public bool MarkInSync(string localPath, byte[] fileIdentity, long? fileSize = null)
+    /// <param name="unchangedFrom">
+    /// Given, only that version of the file is marked, checked through the
+    /// handle that marks it: not one saved over it from another file (a new
+    /// file id) or written since (size or time). False when it is not.
+    /// </param>
+    public bool MarkInSync(string localPath, byte[] fileIdentity, long? fileSize = null, LocalFileVersion? unchangedFrom = null)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
             return false;
         }
 
-        return UpdateWithIdentity(localPath, fileIdentity, CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC, fileSize);
+        return UpdateWithIdentity(localPath, fileIdentity, CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC, fileSize, unchangedFrom);
     }
 
-    private static bool UpdateWithIdentity(string localPath, byte[] fileIdentity, CF_UPDATE_FLAGS flags, long? fileSize = null)
+    /// <summary>The action, if the file the handle is open on is still that version; else <see cref="ChangedSinceLookedAt"/>.</summary>
+    private static Func<IntPtr, int> IfUnchanged(LocalFileVersion? unchangedFrom, Func<IntPtr, int> action) =>
+        unchangedFrom is not { } expected
+            ? action
+            : handle => LocalFileVersion.Of(handle) == expected ? action(handle) : ChangedSinceLookedAt;
+
+    private static bool UpdateWithIdentity(
+        string localPath, byte[] fileIdentity, CF_UPDATE_FLAGS flags, long? fileSize = null, LocalFileVersion? unchangedFrom = null)
     {
         var identityPtr = Marshal.AllocHGlobal(fileIdentity.Length == 0 ? 1 : fileIdentity.Length);
         var metadataPtr = fileSize is null ? IntPtr.Zero : Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
@@ -710,7 +721,7 @@ public sealed class CloudPlaceholderService
                 Marshal.StructureToPtr(new CF_FS_METADATA { FileSize = size }, metadataPtr, fDeleteOld: false);
             }
 
-            return CfApi.Succeeded(WithMetadataHandle(localPath, handle => CfApi.CfUpdatePlaceholder(
+            return CfApi.Succeeded(WithMetadataHandle(localPath, IfUnchanged(unchangedFrom, handle => CfApi.CfUpdatePlaceholder(
                 handle,
                 metadataPtr,
                 identityPtr,
@@ -719,7 +730,7 @@ public sealed class CloudPlaceholderService
                 0,
                 flags,
                 out _,
-                IntPtr.Zero)));
+                IntPtr.Zero))));
         }
         finally
         {
@@ -819,7 +830,11 @@ public sealed class CloudPlaceholderService
     /// tracked. A folder converted with <paramref name="enableOnDemandPopulation"/>
     /// asks the provider for its contents when it is opened.
     /// </summary>
-    public bool ConvertToPlaceholder(string localPath, byte[] fileIdentity, bool markInSync, bool enableOnDemandPopulation = false)
+    /// <param name="unchangedFrom">
+    /// Given, only that version of a file is converted (see <see cref="MarkInSync"/>).
+    /// </param>
+    public bool ConvertToPlaceholder(
+        string localPath, byte[] fileIdentity, bool markInSync, bool enableOnDemandPopulation = false, LocalFileVersion? unchangedFrom = null)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
@@ -852,8 +867,8 @@ public sealed class CloudPlaceholderService
             // and an edit saved right after a file's first upload failed as
             // "in use" (ConvertToPlaceholder_KeepsNoProgramOut). A folder
             // goes through the Cloud Files handle, as Nextcloud's does.
-            return CfApi.Succeeded(File.Exists(localPath)
-                ? WithMetadataHandle(localPath, Convert)
+            return CfApi.Succeeded(File.Exists(localPath) || unchangedFrom is not null
+                ? WithMetadataHandle(localPath, IfUnchanged(unchangedFrom, Convert))
                 : WithWin32Handle(localPath, Convert));
         }
         finally

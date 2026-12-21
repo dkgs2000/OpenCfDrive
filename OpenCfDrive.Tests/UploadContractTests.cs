@@ -824,15 +824,19 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// While a file is on its way, a program can neither write to it, save
-    /// over it from another file (as Word does), nor delete it: each is
-    /// refused, and the server gets the file as it was sent. What the program
-    /// saves once it is sent goes next. (Nextcloud lets the program write
-    /// instead, and sends the file again: "Local file changed during sync",
-    /// propagateuploadng.cpp.)
+    /// While a file is on its way, a program cannot write into it: that is
+    /// refused, and the server gets the file as it was sent. It can save over
+    /// it from another file as Word does (the file renamed away, the new one
+    /// renamed to its name): the server gets the version that was on its way
+    /// first, then the saved one, which is not marked in sync before its own
+    /// upload. (Nextcloud lets the program write too, and sends the file
+    /// again: "Local file changed during sync", propagateuploadng.cpp. Here
+    /// rclone would stop the upload, and its WebDAV would delete the server's
+    /// copy.) A rename that replaces the file in one step (cmd's move /y) is
+    /// refused while it is sent: Windows does not replace a file that is open.
     /// </summary>
     [SkippableFact]
-    public async Task AFileOnItsWay_CannotBeChanged_AndTheNextSaveIsSent()
+    public async Task AFileOnItsWay_CannotBeWrittenInto_ButCanBeSavedOver_WhichIsSentNext()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -851,26 +855,254 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Edit(path, "second version");
         await server.Held.Task.WaitAsync(Timeout);
         var sending = File.ReadAllText(path);
-
-        // Another program, outside the drive, writes the file it saves over it with.
-        var saved = Path.Combine(Path.GetDirectoryName(drive.Root)!, "saved.tmp");
-        File.WriteAllText(saved, "third version");
         Assert.NotEqual(0, TryRun($"/c echo third version> \"{path}\""));
-        Assert.NotEqual(0, TryRun($"/c move /y \"{saved}\" \"{path}\""));
-        TryRun($"/c del \"{path}\""); // its exit code says nothing either way
         Assert.Equal(sending, File.ReadAllText(path));
 
-        server.Release();
+        // Saved as Word saves, from another process: the new version is
+        // written aside (here outside the drive), the file renamed away, the
+        // new one renamed to its name, and the old one deleted.
+        var saved = Path.Combine(Path.GetDirectoryName(drive.Root)!, "saved.tmp");
+        File.WriteAllText(saved, "third version");
+        var (exit, said) = RunAndRead(
+            $"/c ren \"{path}\" ~WRL0001.tmp && move \"{saved}\" \"{path}\" && del \"{drive.PathOf("~WRL0001.tmp")}\"");
+        Assert.True(exit == 0, $"Saving over the file was refused while it was sent: {said}");
+        Assert.Equal("third version", File.ReadAllText(path));
+
+        server.Release(holdTheNext: true);
         await second.WaitAsync(Timeout);
         Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt").Trim());
 
-        // Saved again, now that it may be.
+        // The saved version, on its way in turn, was not taken for the one sent.
+        await server.Held.Task.WaitAsync(Timeout);
+        Assert.False(new CloudPlaceholderService().QueryState(path).InSync, "The saved version was marked in sync before it was sent.");
         var third = drive.Next("Uploaded 'note.txt'");
-        Assert.Equal(0, TryRun($"/c move /y \"{saved}\" \"{path}\""));
+        server.Release();
         await third.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that marks it
+
         Assert.Equal("third version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
         Assert.Equal(3, server.Uploads.Count);
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "~WRL0001.tmp"));
+        AssertInSync(path);
         Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A new file renamed while its first upload is on its way, as when
+    /// Explorer's New makes it (empty) and the name is typed a moment later.
+    /// The rename was refused as "in use". Now it is not, the file is sent
+    /// once, under the name it had, and renamed on the server after, as
+    /// Nextcloud does: the server ends up with the new name only, and the
+    /// file is in sync.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("")]
+    [InlineData("typed")]
+    public async Task ANewFileOnItsWay_CanBeRenamed(string content)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl) { SaysChecksums = true };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("New Text Document.txt");
+
+        server.Hold();
+        File.WriteAllText(path, content);
+        await server.Held.Task.WaitAsync(Timeout);
+
+        var (exit, said) = RunAndRead($"/c ren \"{path}\" renamed.txt");
+        Assert.True(exit == 0, $"The rename was refused while the file was sent: {said}");
+        var renamed = drive.Next("Renamed remote");
+        server.Release();
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that renamed it
+
+        Assert.Equal(content, RcloneTestEnvironment.GetFile(env.WebDavUrl, "renamed.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "New Text Document.txt"));
+        Assert.Single(server.Uploads);
+        Assert.Equal(content, File.ReadAllText(drive.PathOf("renamed.txt")));
+        AssertInSync(drive.PathOf("renamed.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// An edit renamed while it is on its way: it is sent under the old name,
+    /// then renamed on the server, and the file is in sync under its new name
+    /// (it showed as waiting to upload).
+    /// </summary>
+    [SkippableFact]
+    public async Task AnEditOnItsWay_CanBeRenamed()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl) { SaysChecksums = true };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("note.txt");
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(path, "first");
+        await first.WaitAsync(Timeout);
+
+        server.Hold();
+        Edit(path, "second version");
+        await server.Held.Task.WaitAsync(Timeout);
+        var (exit, said) = RunAndRead($"/c ren \"{path}\" other.txt");
+        Assert.True(exit == 0, $"The rename was refused while the file was sent: {said}");
+        var renamed = drive.Next("Renamed remote");
+        server.Release();
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that renamed it
+
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt").Trim());
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Assert.Equal(2, server.Uploads.Count);
+        AssertInSync(drive.PathOf("other.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// An edit renamed while it is on its way, which arrives as other bytes
+    /// of the same size: that is found where the file is now, under its new
+    /// name, and the edit is sent again there. The server's wrong copy is not
+    /// taken for it, nor is the file marked in sync over it.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnEditOnItsWayThatArrivesWrong_IsSentAgainUnderItsNewName()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl) { SaysChecksums = true };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url, "owncloud");
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("note.txt");
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(path, "first");
+        await first.WaitAsync(Timeout);
+
+        server.KeepOfNextUpload(bytes => [.. bytes.Select(_ => (byte)'y')]);
+        server.Hold();
+        var failed = drive.Next("Upload failed for");
+        Edit(path, "second version");
+        await server.Held.Task.WaitAsync(Timeout);
+        var (exit, said) = RunAndRead($"/c ren \"{path}\" other.txt");
+        Assert.True(exit == 0, $"The rename was refused while the file was sent: {said}");
+        var again = drive.Next("Uploaded 'other.txt'");
+        server.Release();
+        Assert.Contains("is not what was sent", await failed.WaitAsync(Timeout));
+        await again.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that sent it
+
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt").Trim());
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Assert.Equal(3, server.Uploads.Count);
+        AssertInSync(drive.PathOf("other.txt"));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// An edit made in place that keeps the file's size and write time (a
+    /// program may set the time back), renamed before it is sent: the rename
+    /// does not take it for the version the server has, though the file is
+    /// the same one, and the edit is sent under the new name. Only a file
+    /// whose upload ended while it was renamed is marked in sync by the
+    /// rename alone. (Written in place, it stays a placeholder that is not in
+    /// sync; a program that writes it anew makes it a plain file, which a
+    /// rename takes by its size and time.)
+    /// </summary>
+    [SkippableFact]
+    public async Task AnEditThatKeepsSizeAndTime_RenamedBeforeItIsSent_IsSent()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("note.txt");
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(path, "first\r\n");
+        await first.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that sent it, which then makes it a placeholder
+        AssertInSync(path);
+        var written = File.GetLastWriteTimeUtc(path);
+
+        var renamed = drive.Next("Renamed remote");
+        using (var file = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            RandomAccess.Write(file, "other"u8, 0); // as many bytes
+        }
+
+        File.SetLastWriteTimeUtc(path, written);
+        Assert.True(new CloudPlaceholderService().QueryState(path) is { IsPlaceholder: true, InSync: false }, "The edit did not leave a placeholder that is not in sync.");
+        Run($"/c ren \"{path}\" other.txt");
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // after the run that renamed it
+
+        Assert.Equal("other", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt").Trim());
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        AssertInSync(drive.PathOf("other.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A new file, or an edit, deleted while it is on its way: it is sent
+    /// whole, under its name, and deleted on the server after. (Nextcloud
+    /// stops the upload instead; for rclone that is a failed upload, after
+    /// which its WebDAV deletes the server's copy.)
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFileOnItsWay_CanBeDeleted(bool edit)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var path = drive.PathOf("note.txt");
+        if (edit)
+        {
+            var first = drive.Next("Uploaded 'note.txt'");
+            File.WriteAllText(path, "first");
+            await first.WaitAsync(Timeout);
+        }
+
+        server.Hold();
+        if (edit)
+        {
+            Edit(path, "second version");
+        }
+        else
+        {
+            File.WriteAllText(path, "new");
+        }
+
+        await server.Held.Task.WaitAsync(Timeout);
+        TryRun($"/c del \"{path}\""); // its exit code says nothing either way
+        Assert.False(File.Exists(path), "The file was not deleted while it was sent.");
+        var deleted = drive.Next("Deleted remote 'probe:note.txt'");
+        server.Release();
+        await deleted.WaitAsync(Timeout);
+
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
+        Assert.Equal(edit ? 2 : 1, server.Uploads.Count);
+        Assert.Empty(drive.Problems);
+    }
+
+    private static void AssertInSync(string path)
+    {
+        var state = new CloudPlaceholderService().QueryState(path);
+        Assert.True(state is { IsPlaceholder: true, InSync: true }, $"'{Path.GetFileName(path)}' is not an in-sync placeholder: {state}");
     }
 
     /// <summary>
@@ -1061,6 +1293,22 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { CreateNoWindow = true, UseShellExecute = false })!;
         process.WaitForExit();
         return process.ExitCode;
+    }
+
+    /// <summary>Through another process, as <see cref="TryRun"/>: its exit code and what it wrote.</summary>
+    private static (int Exit, string Said) RunAndRead(string arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments)
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        })!;
+        var said = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        return (process.ExitCode, (said.Result + error).Trim());
     }
 
     private static string MakeFile(string folder, string name, int size)
