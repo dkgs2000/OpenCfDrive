@@ -410,11 +410,14 @@ function New-StagingDirectory {
     return $staging
 }
 
-function Set-RemoteBytes([string]$Path, [byte[]]$Bytes) {
+# With -Time, the file is sent with that time: a server that keeps times
+# takes it, one that does not stamps its own.
+function Set-RemoteBytes([string]$Path, [byte[]]$Bytes, [Nullable[DateTime]]$Time = $null) {
     $staging = New-StagingDirectory
     try {
         $file = Join-Path $staging "payload"
         [System.IO.File]::WriteAllBytes($file, $Bytes)
+        if ($null -ne $Time) { [System.IO.File]::SetLastWriteTimeUtc($file, [DateTime]$Time) }
         # --ignore-times: always upload. On a server without modification
         # times (plain WebDAV) rclone otherwise compares sizes only and skips
         # a same-size update.
@@ -424,8 +427,8 @@ function Set-RemoteBytes([string]$Path, [byte[]]$Bytes) {
     }
 }
 
-function Set-RemoteFile([string]$Path, [string]$Content) {
-    Set-RemoteBytes $Path ([System.Text.Encoding]::UTF8.GetBytes($Content))
+function Set-RemoteFile([string]$Path, [string]$Content, [Nullable[DateTime]]$Time = $null) {
+    Set-RemoteBytes $Path ([System.Text.Encoding]::UTF8.GetBytes($Content)) $Time
 }
 
 function Get-RemoteBytes([string]$Path) {

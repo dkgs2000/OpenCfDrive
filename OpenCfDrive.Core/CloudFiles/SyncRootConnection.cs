@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Services;
@@ -21,6 +22,12 @@ public sealed class SyncRootConnection : IDisposable
     /// A multiple of 4 KiB, which every chunk but the last of a range must be.
     /// </summary>
     private const int TransferChunkSize = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Restarts of one file's download in a row (<see cref="Restart"/>) before
+    /// its request fails: a server that has another version each time.
+    /// </summary>
+    private const int MaxRestarts = 3;
 
     /// <summary>
     /// How often progress is reported while bytes arrive: every this many
@@ -80,6 +87,17 @@ public sealed class SyncRootConnection : IDisposable
     // Full local path -> downloads of it under way; gone at none.
     private readonly ConcurrentDictionary<string, int> _hydratingPaths =
         new(StringComparer.OrdinalIgnoreCase);
+
+    // Full local path -> its download's restarts in a row (Restart).
+    private readonly ConcurrentDictionary<string, int> _restarts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // Server path -> when a restarted download last recorded the server's
+    // version of it (Restart; see VersionRecordedAt).
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _versionRecordedAt =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly object _restartGate = new();
 
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
@@ -213,8 +231,26 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>A download failed; <see cref="DownloadEnded"/> follows.</summary>
     public event Action<string, Exception>? DownloadFailed;
 
+    /// <summary>
+    /// A download failed because the server has another version of the file
+    /// than its placeholder describes, and it could not be restarted as that
+    /// version (<see cref="ServerFileChangedException"/>),
+    /// with the server path it was read from. Raised on the callback thread
+    /// once the request was answered: handlers must not block.
+    /// </summary>
+    public event Action<string>? ServerFileChanged;
+
     /// <summary>The files being downloaded now.</summary>
     public int ActiveDownloads => _hydratingPaths.Count;
+
+    /// <summary>
+    /// When a download restarted as the server's newer version last recorded
+    /// that version for the file (<see cref="Restart"/>); null when none did.
+    /// A listing asked for before then can have the version before, and must
+    /// not take it for a server change.
+    /// </summary>
+    public DateTimeOffset? VersionRecordedAt(string remotePath) =>
+        _versionRecordedAt.TryGetValue(remotePath, out var at) ? at : null;
 
     /// <summary>
     /// Raised on the callback thread after a directory was listed from the
@@ -350,6 +386,8 @@ public sealed class SyncRootConnection : IDisposable
                     return;
                 }
 
+                // Also the file's row: another path than the placeholder's
+                // only once the move re-keyed the row there.
                 remotePath = download.RemotePath;
             }
 
@@ -364,6 +402,7 @@ public sealed class SyncRootConnection : IDisposable
             _hydratingPaths.AddOrUpdate(guardKey, 1, (_, active) => active + 1);
             DownloadStarted?.Invoke(guardKey);
 
+            var restarted = false;
             try
             {
                 // Only the required range is transferred; the platform issues
@@ -375,6 +414,15 @@ public sealed class SyncRootConnection : IDisposable
 
                 TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
             }
+            catch (ServerFileChangedException changed)
+            {
+                restarted = Restart(info, remotePath, guardKey, changed);
+                if (!restarted)
+                {
+                    DownloadFailed?.Invoke(guardKey, changed);
+                    throw;
+                }
+            }
             catch (Exception ex)
             {
                 DownloadFailed?.Invoke(guardKey, ex);
@@ -382,7 +430,18 @@ public sealed class SyncRootConnection : IDisposable
             }
             finally
             {
+                if (!restarted)
+                {
+                    _restarts.TryRemove(guardKey, out _);
+                }
+
                 EndDownload(guardKey);
+            }
+
+            // Windows asks for the file again, as the version the server has.
+            if (restarted)
+            {
+                return;
             }
 
             _server?.Succeeded();
@@ -416,6 +475,20 @@ public sealed class SyncRootConnection : IDisposable
             {
                 // ignored: never throw across the native boundary
             }
+
+            // Once the request is answered, so what this sets off does not
+            // meet the download still running.
+            if (ex is ServerFileChangedException changed)
+            {
+                try
+                {
+                    ServerFileChanged?.Invoke(changed.RemotePath);
+                }
+                catch
+                {
+                    // ignored: never throw across the native boundary
+                }
+            }
         }
         finally
         {
@@ -435,6 +508,10 @@ public sealed class SyncRootConnection : IDisposable
     ///     is rejected with ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017C).
     /// <paramref name="delivered"/> counts the bytes the platform accepted.
     /// <paramref name="hold"/> is let go once the server is sending.
+    /// What the server has is checked before any byte is sent
+    /// (<see cref="CheckVersion"/>): another version than the placeholder's
+    /// fails with <see cref="ServerFileChangedException"/>, and the download
+    /// is restarted as it (<see cref="Restart"/>).
     /// </summary>
     private void TransferRange(
         CF_CALLBACK_INFO info,
@@ -449,12 +526,171 @@ public sealed class SyncRootConnection : IDisposable
             return;
         }
 
+        var placeholderSize = info.FileSize;
         using var source = _serve
-            .OpenRangeAsync(remotePath, offset, length)
+            .OpenRangeAsync(
+                remotePath,
+                offset,
+                length,
+                check: served => CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(remotePath), served))
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();
         TransferRange(info, source, remotePath, localPath, offset, length, ref delivered);
+    }
+
+    /// <summary>
+    /// Refuses another version of the file than the one its placeholder
+    /// describes, the one Windows, and any program that asked, were told
+    /// about. Told by the rule the engine tells a server change by
+    /// (<see cref="FileVersions.Differs"/>): the size the placeholder has,
+    /// then the server's time recorded for it, to within a second (rclone
+    /// gives it to the second; its answer carries no hash). A time not known
+    /// on either side is not compared: the size alone tells.
+    /// </summary>
+    /// <param name="recorded">The file's row, null when the store has none (only the size is compared then).</param>
+    /// <exception cref="ServerFileChangedException">The server has another version.</exception>
+    internal static void CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served)
+    {
+        var size = served.Size ?? placeholderSize;
+        if (size == placeholderSize && !FileVersions.Differs(size, recorded?.ModifiedUtc, null, size, served.Modified, null))
+        {
+            return;
+        }
+
+        var recordedTime = DateTimeOffset.TryParse(
+            recorded?.ModifiedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time)
+            ? time
+            : (DateTimeOffset?)null;
+        throw new ServerFileChangedException(remotePath, placeholderSize, recordedTime, served);
+    }
+
+    /// <summary>
+    /// The server has another version of the file than its placeholder
+    /// describes (<see cref="CheckVersion"/>), and none of its bytes were
+    /// sent: the download is restarted as that version
+    /// (CF_OPERATION_TYPE_RESTART_HYDRATION), which gives the placeholder its
+    /// size and time, in sync. Windows then asks for the file again at that
+    /// size, and the program that opened it gets all of the new version, with
+    /// no error, also one that opened it to write (pinned by
+    /// <c>DownloadContractTest</c>). So no file is ever left cut to an old
+    /// size, or made of two versions, and no read or write fails for it. A
+    /// program that took the size before it read can still read only that
+    /// much, as of any file that changes between the two.
+    /// That version is recorded as the server's, and as the file's own: the
+    /// file is then in sync with the server, as after a listing that found
+    /// the change. So an edit made after it is uploaded as an edit of the new
+    /// version (no conflict copy), and the next listing finds nothing changed
+    /// (no second download).
+    /// A write that was on its way when the download started (the one that
+    /// made Windows download the file) is taken as an edit of the new version
+    /// too, though it was decided before that version was seen: the same as
+    /// when a listing finds the change just before such a write.
+    /// </summary>
+    /// <returns>False when it could not be restarted (Windows refused, or the server had yet another version each time): the request then fails, and its folder is listed again.</returns>
+    private bool Restart(CF_CALLBACK_INFO info, string remotePath, string localPath, ServerFileChangedException changed)
+    {
+        if (_restarts.AddOrUpdate(localPath, 1, (_, count) => count + 1) > MaxRestarts)
+        {
+            _log?.Invoke($"'{changed.RemotePath}' had another version on the server each time it was downloaded again; this request fails.");
+            return false;
+        }
+
+        var size = changed.Served.Size ?? changed.ExpectedSize;
+        var modified = changed.Served.Modified;
+
+        // One at a time: a restart that fails puts back what it found, which
+        // must not be from before another one's (requests for one file at once).
+        lock (_restartGate)
+        {
+            return RestartInTurn(info, remotePath, localPath, changed, size, modified);
+        }
+    }
+
+    private bool RestartInTurn(
+        CF_CALLBACK_INFO info, string remotePath, string localPath, ServerFileChangedException changed, long size, DateTimeOffset? modified)
+    {
+        // Recorded first: Windows asks again as soon as the restart is made,
+        // and that request is checked against it (CheckVersion). No hash:
+        // rclone's answer has none; the next listing that has one sets it.
+        // And when: a listing asked for before it has the version before
+        // (VersionRecordedAt).
+        var before = _store.GetByRemotePath(remotePath);
+        var recordedBefore = _versionRecordedAt.TryGetValue(remotePath, out var earlier) ? earlier : (DateTimeOffset?)null;
+        _versionRecordedAt[remotePath] = DateTimeOffset.UtcNow;
+        _store.UpdateRemoteMetadata(remotePath, size, modified, dehydrated: false);
+
+        var metadata = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
+        try
+        {
+            // Zero times mean "unchanged" (FILE_BASIC_INFO semantics).
+            var time = modified?.UtcDateTime.ToFileTimeUtc() ?? 0;
+            Marshal.StructureToPtr(
+                new CF_FS_METADATA
+                {
+                    BasicInfo = new CF_FILE_BASIC_INFO { LastWriteTime = time, ChangeTime = time },
+                    FileSize = size,
+                },
+                metadata,
+                fDeleteOld: false);
+            var opInfo = new CF_OPERATION_INFO
+            {
+                StructSize = (uint)Marshal.SizeOf<CF_OPERATION_INFO>(),
+                Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_RESTART_HYDRATION,
+                ConnectionKey = info.ConnectionKey,
+                TransferKey = info.TransferKey,
+                CorrelationVector = IntPtr.Zero,
+            };
+            var parameters = new CF_OPERATION_PARAMETERS_RESTART
+            {
+                ParamSize = 8 + 32,
+                Flags = CF_OPERATION_RESTART_HYDRATION_FLAGS.CF_OPERATION_RESTART_HYDRATION_FLAG_MARK_IN_SYNC,
+                FsMetadata = metadata,
+            };
+            var hr = CfApi.CfExecute(ref opInfo, ref parameters);
+            if (!CfApi.Succeeded(hr))
+            {
+                _log?.Invoke($"Restarting the download of '{changed.RemotePath}' as the server's version failed with {HResult.Describe(hr)}.");
+                if (before is not null)
+                {
+                    _store.RestoreVersions(before);
+                }
+
+                if (recordedBefore is { } then)
+                {
+                    _versionRecordedAt[remotePath] = then;
+                }
+                else
+                {
+                    _versionRecordedAt.TryRemove(remotePath, out _);
+                }
+
+                return false;
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(metadata);
+        }
+
+        _log?.Invoke(
+            $"[{DateTimeOffset.Now:HH:mm:ss.fff}] '{changed.RemotePath}' changed on the server since its placeholder was made " +
+            $"({changed.Difference()}): downloading it again as the server's version.");
+        // No time given: the file keeps its own, with the new size; the
+        // server's stays unknown.
+        if (modified is null && Path.IsPathFullyQualified(localPath))
+        {
+            try
+            {
+                _store.RecordLocalVersion(remotePath, size, File.GetLastWriteTimeUtc(localPath));
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Could not record the new size of '{localPath}': {ex.Message}");
+            }
+        }
+
+        return true;
     }
 
     /// <summary>One required range from a file on this PC, sent as a download's is.</summary>

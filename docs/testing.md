@@ -203,7 +203,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S42`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S43`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -236,6 +236,11 @@ Explorer does, and expects the local side to match:
   Explorer, in a window opened by its path and in one opened from the drive's
   entry in the navigation pane: each shows up after F5, with no sync run (S42;
   skipped where no Explorer window can be opened)
+- a file changes on the server after its folder was listed, and nothing lists
+  the folder again: reading it by its path gives the whole new version at its
+  new size, with no error, for a file that grew and for one rewritten at the
+  same size; an edit of it then is uploaded with no conflict copy, and a sync
+  run afterwards finds nothing changed (S43)
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the

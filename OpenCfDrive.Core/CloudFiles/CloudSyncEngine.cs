@@ -683,6 +683,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         EndDownload(transfer, ex);
                     }
                 };
+                _connection.ServerFileChanged += LookAgainAtFolderOf;
 
                 // A change that waited for a download can go now, whether it
                 // was sent or failed.
@@ -2040,13 +2041,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// A look at a folder a window shows (see <see cref="ShownFolders"/>). One
     /// Windows has not had listed yet, or is to list again when it is read, is
-    /// left to that. False, to be asked again after the next run, while
-    /// offline, or while the folder itself (or one above it) was renamed or
-    /// deleted here and that is not sent yet. What was renamed or deleted in
-    /// it is no reason to wait, which could be for as long as a large upload
-    /// takes: the listing leaves those items alone.
+    /// left to that: the window reads it.
     /// </summary>
-    private async Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken)
+    private Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken) =>
+        LookAtNowAsync(directory, leaveToWindows: true, cancellationToken);
+
+    /// <summary>
+    /// Lists a folder now, beside the runs, and applies what changed, as a
+    /// run does. With <paramref name="leaveToWindows"/>, one Windows has not
+    /// had listed yet, or is to list again when it is read, is left to that.
+    /// False, to be asked again after the next run, while offline, or while
+    /// the folder itself (or one above it) was renamed or deleted here and
+    /// that is not sent yet. What was renamed or deleted in it is no reason
+    /// to wait, which could be for as long as a large upload takes: the
+    /// listing leaves those items alone.
+    /// </summary>
+    private async Task<bool> LookAtNowAsync(string directory, bool leaveToWindows, CancellationToken cancellationToken)
     {
         if (_server is not { IsOnline: true } server)
         {
@@ -2068,9 +2078,50 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             // False where that finds the server gone: again once it is back.
-            return !IsListed(localDirectory) ||
+            return (leaveToWindows && !IsListed(localDirectory)) ||
                    await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// A download found the server has another version of a file than its
+    /// placeholder describes, and failed (see <see cref="ServerFileChangedException"/>):
+    /// the folder it is in is listed now, so its placeholder takes that
+    /// version and the file opens with it next time. Its turn could be far
+    /// off: a folder holding nothing local is listed only when it is next
+    /// opened, and a program that opens the file by its path does not open
+    /// the folder. So, unlike a look at a folder a window shows, one Windows
+    /// is to list when it is next read is listed too. One look per folder at
+    /// a time.
+    /// </summary>
+    private void LookAgainAtFolderOf(string remotePath)
+    {
+        var directory = FolderPollSchedule.ParentOf(remotePath);
+        if (_stopping.IsCancellationRequested || !_lookingAgain.TryAdd(directory, 0))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _log?.Invoke($"'{remotePath}' changed on the server since '{directory}' was listed; looking at it again.");
+                await LookAtNowAsync(directory, leaveToWindows: false, _stopping.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                // Stopping.
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Looking at '{directory}' again failed: {ex.Message}");
+            }
+            finally
+            {
+                _lookingAgain.TryRemove(directory, out _);
+            }
+        });
     }
 
     /// <summary>
@@ -2659,6 +2710,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly SemaphoreSlim _keptGate = new(ParallelUploads);
     private readonly CancellationTokenSource _stopping = new();
     private int _newVersionsComing;
+
+    /// <summary>Folders looked at again because a download found a file in them changed (see <see cref="LookAgainAtFolderOf"/>).</summary>
+    private readonly ConcurrentDictionary<string, byte> _lookingAgain = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>For tests, which set the room on the disks.</summary>
     internal KeptVersions NewVersions => _keptVersions;
@@ -3327,11 +3381,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// checks the server itself before sending, and the server wins there
     /// too), or an upload or rename that landed around when the listing was
     /// taken. That is not a conflict, just a listing that may predate the change.
+    /// So is a version a restarted download took from the server around then
+    /// (<see cref="SyncRootConnection.VersionRecordedAt"/>): the listing can
+    /// have the one before, which would put that back.
     /// </summary>
     private bool IsOwnChangeInFlight(string localPath, string remotePath, DateTimeOffset listedAt) =>
         _changes.HasChangeFor(localPath) ||
         _beingSent.ContainsKey(localPath) ||
-        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2));
+        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2)) ||
+        (_connection?.VersionRecordedAt(remotePath) is { } recordedAt && recordedAt >= listedAt - TimeSpan.FromSeconds(2));
 
     /// <summary>
     /// True when the local file holds something the server does not have: a

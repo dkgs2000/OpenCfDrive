@@ -107,6 +107,75 @@ public class RcloneContractTests
     }
 
     /// <summary>
+    /// rclone tells what it serves with every range: the size the file has
+    /// now (the total of Content-Range) and its time (Last-Modified), which
+    /// is the time its listing gives, cut to the second. It serves the first
+    /// bytes of whatever version is there, so a download checks these against
+    /// the version its placeholder describes, whose time the store took from
+    /// a listing: a file that grew, or was rewritten at another time, is told
+    /// from it, and the same version within a second is not.
+    /// </summary>
+    [SkippableFact]
+    public void RcServe_TellsTheSizeAndTimeTheFileHasNow_WithEveryRange()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]>
+        {
+            ["alpha.txt"] = "v1"u8.ToArray(),
+        });
+
+        var rc = new RcloneRcClient(env.RcUrl);
+        using var serve = new RcloneServeClient(env.RcUrl, env.RemoteSpec);
+        void AssertServedAsListed(long size)
+        {
+            var listed = Assert.Single(rc.ListFilesAsync(env.RemoteSpec).GetAwaiter().GetResult(), item => item.Path == "alpha.txt");
+            var time = listed.ModifiedTime!.Value;
+            ServedVersion? told = null;
+            using var stream = serve.OpenRangeAsync("alpha.txt", 0, 2, check: served => told = served).GetAwaiter().GetResult();
+            Assert.Equal(new ServedVersion(size, time.AddTicks(-(time.UtcTicks % TimeSpan.TicksPerSecond))), told);
+        }
+
+        AssertServedAsListed(2);
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "alpha.txt", "version-two"u8.ToArray());
+        AssertServedAsListed(11);
+    }
+
+    /// <summary>
+    /// A range the file no longer has, because it shrank below it or is empty
+    /// now, still tells the size the file has there (in rclone's 416 answer),
+    /// so a download is restarted as that version instead of failing.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("", 0)]
+    [InlineData("ab", 4)]
+    public void RcServe_ARangeTheFileNoLongerHas_TellsTheSizeItHasNow(string now, long offset)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]>
+        {
+            ["alpha.txt"] = "0123456789"u8.ToArray(),
+        });
+        using var serve = new RcloneServeClient(env.RcUrl, env.RemoteSpec);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "alpha.txt", System.Text.Encoding.UTF8.GetBytes(now));
+
+        ServedVersion? told = null;
+        var refused = Assert.Throws<IOException>(() => serve
+            .OpenRangeAsync("alpha.txt", offset, 10 - offset, check: served =>
+            {
+                told = served;
+                throw new IOException("another version");
+            })
+            .GetAwaiter()
+            .GetResult());
+
+        Assert.Equal("another version", refused.Message);
+        Assert.Equal(now.Length, told?.Size);
+    }
+
+    /// <summary>
     /// A drive whose remote has a path ("remote:folder") downloads through the
     /// remote's root, the path in the URL: rclone never opens the folder
     /// itself as a root, which some servers answer with a redirect it refuses.
