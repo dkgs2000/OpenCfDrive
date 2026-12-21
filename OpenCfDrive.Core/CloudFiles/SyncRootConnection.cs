@@ -24,6 +24,12 @@ public sealed class SyncRootConnection : IDisposable
     private const int TransferChunkSize = 4 * 1024 * 1024;
 
     /// <summary>
+    /// Restarts of one file's download in a row (<see cref="Restart"/>) before
+    /// its request fails: a server that has another version each time.
+    /// </summary>
+    private const int MaxRestarts = 3;
+
+    /// <summary>
     /// How often progress is reported while bytes arrive: every this many
     /// bytes, or every this long, whichever comes first. Each report resets
     /// the platform's 60 s callback timeout.
@@ -80,6 +86,10 @@ public sealed class SyncRootConnection : IDisposable
     private readonly List<CF_CALLBACK> _callbackRoots = [];
     // Full local path -> downloads of it under way; gone at none.
     private readonly ConcurrentDictionary<string, int> _hydratingPaths =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // Full local path -> its download's restarts in a row (Restart).
+    private readonly ConcurrentDictionary<string, int> _restarts =
         new(StringComparer.OrdinalIgnoreCase);
 
     private CF_CONNECTION_KEY _connectionKey;
@@ -215,8 +225,9 @@ public sealed class SyncRootConnection : IDisposable
     public event Action<string, Exception>? DownloadFailed;
 
     /// <summary>
-    /// A download failed because the server has a version of the file that
-    /// could not be handed over (<see cref="ServerFileChangedException"/>),
+    /// A download failed because the server has another version of the file
+    /// than its placeholder describes, and it could not be restarted as that
+    /// version (<see cref="ServerFileChangedException"/>),
     /// with the server path it was read from. Raised on the callback thread
     /// once the request was answered: handlers must not block.
     /// </summary>
@@ -311,7 +322,6 @@ public sealed class SyncRootConnection : IDisposable
         CF_CALLBACK_INFO info = default;
         CF_CALLBACK_FETCH_DATA_PARAMETERS fetch = default;
         var delivered = 0L;
-        DateTimeOffset? newer = null;
         DownloadSource? download = null;
         var askedForHere = false;
         try
@@ -348,6 +358,7 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             var normalizedPath = Marshal.PtrToStringUni(info.NormalizedPath) ?? string.Empty;
+            var storePath = remotePath;
 
             // Renamed or moved here, or inside a folder that was: where the
             // server has it depends on whether that move has reached it.
@@ -374,6 +385,7 @@ public sealed class SyncRootConnection : IDisposable
             _hydratingPaths.AddOrUpdate(guardKey, 1, (_, active) => active + 1);
             DownloadStarted?.Invoke(guardKey);
 
+            var restarted = false;
             try
             {
                 // Only the required range is transferred; the platform issues
@@ -383,7 +395,16 @@ public sealed class SyncRootConnection : IDisposable
                     _log?.Invoke($"  optional range {fetch.OptionalFileOffset}+{fetch.OptionalLength} deferred.");
                 }
 
-                newer = TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+                TransferRange(info, remotePath, storePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+            }
+            catch (ServerFileChangedException changed)
+            {
+                restarted = Restart(info, storePath, guardKey, changed);
+                if (!restarted)
+                {
+                    DownloadFailed?.Invoke(guardKey, changed);
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -392,15 +413,22 @@ public sealed class SyncRootConnection : IDisposable
             }
             finally
             {
+                if (!restarted)
+                {
+                    _restarts.TryRemove(guardKey, out _);
+                }
+
                 EndDownload(guardKey);
+            }
+
+            // Windows asks for the file again, as the version the server has.
+            if (restarted)
+            {
+                return;
             }
 
             _server?.Succeeded();
             _store.MarkHydrated(remotePath);
-            if (newer is { } modified)
-            {
-                RecordNewerVersion(remotePath, modified);
-            }
         }
         catch (Exception ex)
         {
@@ -464,13 +492,14 @@ public sealed class SyncRootConnection : IDisposable
     /// <paramref name="delivered"/> counts the bytes the platform accepted.
     /// <paramref name="hold"/> is let go once the server is sending.
     /// What the server has is checked before any byte is sent
-    /// (<see cref="CheckVersion"/>): a version that cannot be handed over
-    /// fails with <see cref="ServerFileChangedException"/>.
+    /// (<see cref="CheckVersion"/>): another version than the placeholder's
+    /// fails with <see cref="ServerFileChangedException"/>, and the download
+    /// is restarted as it (<see cref="Restart"/>).
     /// </summary>
-    /// <returns>The time of a newer version than the recorded one that was handed over, to be recorded; null when it was the recorded one.</returns>
-    private DateTimeOffset? TransferRange(
+    /// <param name="storePath">The file's path in the store (<paramref name="remotePath"/> is where the server has it now).</param>
+    private void TransferRange(
         CF_CALLBACK_INFO info,
-        string remotePath, string localPath,
+        string remotePath, string storePath, string localPath,
         long offset,
         long length,
         ref long delivered,
@@ -478,61 +507,44 @@ public sealed class SyncRootConnection : IDisposable
     {
         if (length <= 0)
         {
-            return null;
+            return;
         }
 
         var placeholderSize = info.FileSize;
-        var wholeFile = offset == 0 && length >= placeholderSize;
-        DateTimeOffset? newer = null;
         using var source = _serve
             .OpenRangeAsync(
                 remotePath,
                 offset,
                 length,
-                check: served => newer = CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(remotePath), served, wholeFile))
+                check: served => CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(storePath), served))
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();
         TransferRange(info, source, remotePath, localPath, offset, length, ref delivered);
-        return newer;
     }
 
     /// <summary>
-    /// Whether what the server has now may be handed over for a request, a
-    /// version told from the recorded one by the rule the engine tells a
-    /// server change by (<see cref="FileVersions.Differs"/>): the size, then
-    /// the server's time the store recorded, to within a second (rclone gives
-    /// it to the second; its answer carries no hash, and a time the store
-    /// does not know is not compared).
-    /// <list type="bullet">
-    /// <item>Another size is refused. Windows has the placeholder's size for
-    /// the file, and so has a program that asked for it before reading: the
-    /// new version would be cut to it, or what is missing made up.</item>
-    /// <item>The same size with another time is taken when the whole file is
-    /// asked for: one answer is one version, and the size the program was
-    /// told is right. Its time is returned, to be recorded. For a part of the
-    /// file it is refused: the other parts are, or will be, the recorded
-    /// version, and the file would be made of two.</item>
-    /// </list>
-    /// A refused one fails with <see cref="ServerFileChangedException"/>, and
-    /// its folder is listed again, so the next request is for the new version.
+    /// Refuses another version of the file than the one its placeholder
+    /// describes, the one Windows, and any program that asked, were told
+    /// about. Told by the rule the engine tells a server change by
+    /// (<see cref="FileVersions.Differs"/>): the size the placeholder has,
+    /// then the server's time recorded for it, to within a second (rclone
+    /// gives it to the second; its answer carries no hash). That time is the
+    /// store's for the server's version, or the file's own after a restarted
+    /// download gave it the version the server had then (<see cref="Restart"/>).
+    /// A time not known on either side is not compared: the size alone tells.
     /// </summary>
     /// <param name="recorded">The file's row, null when the store has none (only the size is compared then).</param>
-    /// <param name="wholeFile">Whether the request is for all of the file.</param>
-    /// <returns>The newer version's time when one is taken; null when it is the recorded version.</returns>
-    /// <exception cref="ServerFileChangedException">The server has a version that cannot be handed over for this request.</exception>
-    internal static DateTimeOffset? CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served, bool wholeFile)
+    /// <exception cref="ServerFileChangedException">The server has another version.</exception>
+    internal static void CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served)
     {
         var size = served.Size ?? placeholderSize;
-        if (!FileVersions.Differs(placeholderSize, recorded?.ModifiedUtc, null, size, served.Modified, null))
+        if (size == placeholderSize &&
+            (!FileVersions.Differs(size, recorded?.ModifiedUtc, null, size, served.Modified, null) ||
+             (recorded is { LocalSize: { } localSize, LocalWriteUtc: { } written } && localSize == size &&
+              served.Modified is { } modified && Math.Abs((modified.UtcDateTime - written).TotalSeconds) < 1)))
         {
-            return null;
-        }
-
-        // Of the same size, only the time can tell it apart.
-        if (size == placeholderSize && wholeFile)
-        {
-            return served.Modified;
+            return;
         }
 
         var recordedTime = DateTimeOffset.TryParse(
@@ -543,30 +555,103 @@ public sealed class SyncRootConnection : IDisposable
     }
 
     /// <summary>
-    /// A newer version of the file than the recorded one was handed over
-    /// whole: recorded as the server's version the file now has. The file
-    /// keeps the time it had (it may be open), so it is recorded as it is
-    /// here too, or it would look edited; the server's version is not taken
-    /// for a change then, by a listing or before an upload.
+    /// The server has another version of the file than its placeholder
+    /// describes (<see cref="CheckVersion"/>), and none of its bytes were
+    /// sent: the download is restarted as that version
+    /// (CF_OPERATION_TYPE_RESTART_HYDRATION), which gives the placeholder its
+    /// size and time, in sync. Windows then asks for the file again at that
+    /// size, and the program that opened it gets all of the new version, with
+    /// no error, also one that opened it to write (pinned by
+    /// <c>DownloadContractTest</c>). So no file is ever left cut to an old
+    /// size, or made of two versions, and no read or write fails for it. A
+    /// program that took the size before it read can still read only that
+    /// much, as of any file that changes between the two.
+    /// The file is recorded as it is now (its size and time), so it does not
+    /// look edited. The server's version recorded stays the one last synced,
+    /// as Nextcloud keeps it until it syncs: the next listing brings the new
+    /// one, and an edit made before that is kept beside it (a conflict copy).
     /// </summary>
-    private void RecordNewerVersion(string remotePath, DateTimeOffset modified)
+    /// <returns>False when it could not be restarted (Windows refused, or the server had yet another version each time): the request then fails, and its folder is listed again.</returns>
+    private bool Restart(CF_CALLBACK_INFO info, string storePath, string localPath, ServerFileChangedException changed)
     {
+        if (_restarts.AddOrUpdate(localPath, 1, (_, count) => count + 1) > MaxRestarts)
+        {
+            _log?.Invoke($"'{changed.RemotePath}' had another version on the server each time it was downloaded again; this request fails.");
+            return false;
+        }
+
+        var size = changed.Served.Size ?? changed.ExpectedSize;
+        var modified = changed.Served.Modified;
+
+        // Recorded first: Windows asks again as soon as the restart is made,
+        // and that request is told the version by it (CheckVersion).
+        var before = _store.GetByRemotePath(storePath);
+        if (modified is { } restartedAt)
+        {
+            _store.RecordLocalVersion(storePath, size, restartedAt.UtcDateTime);
+        }
+
+        var metadata = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
         try
         {
-            if (_store.GetByRemotePath(remotePath) is not { SyncedLocalState: { } here })
+            // Zero times mean "unchanged" (FILE_BASIC_INFO semantics).
+            var time = modified?.UtcDateTime.ToFileTimeUtc() ?? 0;
+            Marshal.StructureToPtr(
+                new CF_FS_METADATA
+                {
+                    BasicInfo = new CF_FILE_BASIC_INFO { LastWriteTime = time, ChangeTime = time },
+                    FileSize = size,
+                },
+                metadata,
+                fDeleteOld: false);
+            var opInfo = new CF_OPERATION_INFO
             {
-                return;
-            }
+                StructSize = (uint)Marshal.SizeOf<CF_OPERATION_INFO>(),
+                Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_RESTART_HYDRATION,
+                ConnectionKey = info.ConnectionKey,
+                TransferKey = info.TransferKey,
+                CorrelationVector = IntPtr.Zero,
+            };
+            var parameters = new CF_OPERATION_PARAMETERS_RESTART
+            {
+                ParamSize = 8 + 32,
+                Flags = CF_OPERATION_RESTART_HYDRATION_FLAGS.CF_OPERATION_RESTART_HYDRATION_FLAG_MARK_IN_SYNC,
+                FsMetadata = metadata,
+            };
+            var hr = CfApi.CfExecute(ref opInfo, ref parameters);
+            if (!CfApi.Succeeded(hr))
+            {
+                _log?.Invoke($"Restarting the download of '{changed.RemotePath}' as the server's version failed with {HResult.Describe(hr)}.");
+                if (modified is not null && before is not null)
+                {
+                    _store.RecordLocalVersion(storePath, before.LocalSize, before.LocalWriteUtc);
+                }
 
-            _store.RecordServerVersion(remotePath, modified, here.Size, here.WriteUtc);
-            _log?.Invoke(
-                $"'{remotePath}' changed on the server since its folder was listed, at the same size: " +
-                $"its new version (last changed {modified.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC) was downloaded whole, and is recorded.");
+                return false;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            _log?.Invoke($"Could not record the new version of '{remotePath}': {ex.Message}");
+            Marshal.FreeHGlobal(metadata);
         }
+
+        _log?.Invoke(
+            $"[{DateTimeOffset.Now:HH:mm:ss.fff}] '{changed.RemotePath}' changed on the server since its placeholder was made " +
+            $"({changed.Difference()}): downloading it again as the server's version.");
+        // No time given: the file keeps its own, with the new size.
+        if (modified is null && Path.IsPathFullyQualified(localPath))
+        {
+            try
+            {
+                _store.RecordLocalVersion(storePath, size, File.GetLastWriteTimeUtc(localPath));
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Could not record the new size of '{localPath}': {ex.Message}");
+            }
+        }
+
+        return true;
     }
 
     /// <summary>One required range from a file on this PC, sent as a download's is.</summary>

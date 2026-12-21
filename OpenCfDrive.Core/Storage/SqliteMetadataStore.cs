@@ -391,29 +391,26 @@ public sealed class SqliteMetadataStore
     }
 
     /// <summary>
-    /// The local copy is a newer version of the server's than the one
-    /// recorded, with its own time there: as after an upload the server
-    /// stamped with its own time, the file is recorded as it is here
-    /// (<paramref name="localSize"/>, <paramref name="localWriteUtc"/>, so it
-    /// does not look edited) and the server's version by
-    /// <paramref name="modifiedUtc"/>. The recorded hash was the old
-    /// version's: the next listing records the new one.
+    /// The file here was given another size and time than the server's
+    /// version recorded (a download restarted with the version the server has
+    /// now): it is recorded as it is here, so it does not look edited. The
+    /// server's version stays as recorded, so the next listing takes the new
+    /// one for a server change, and an edit made before that is kept beside
+    /// it, as Nextcloud keeps the version it last synced until it syncs again.
     /// </summary>
-    public void RecordServerVersion(string remotePath, DateTimeOffset modifiedUtc, long localSize, DateTime localWriteUtc)
+    /// <param name="localSize">Null, with <paramref name="localWriteUtc"/>, for the server's (as a placeholder made from a listing has).</param>
+    public void RecordLocalVersion(string remotePath, long? localSize, DateTime? localWriteUtc)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = @"
             UPDATE Files
-               SET ModifiedUtc = @modifiedUtc,
-                   Hash = NULL,
-                   LocalSize = @localSize,
+               SET LocalSize = @localSize,
                    LocalWriteUtc = @localWriteUtc
              WHERE RemotePath = @remotePath;";
         command.Parameters.AddWithValue("@remotePath", remotePath);
-        command.Parameters.AddWithValue("@modifiedUtc", modifiedUtc.UtcDateTime.ToString("O"));
-        command.Parameters.AddWithValue("@localSize", localSize);
-        command.Parameters.AddWithValue("@localWriteUtc", localWriteUtc.ToUniversalTime().Ticks);
+        command.Parameters.AddWithValue("@localSize", localSize ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@localWriteUtc", localWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value);
         command.ExecuteNonQuery();
     }
 

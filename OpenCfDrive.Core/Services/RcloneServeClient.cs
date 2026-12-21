@@ -77,6 +77,24 @@ public sealed class RcloneServeClient : IDisposable
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken);
 
+        // A range the file no longer has (it shrank below it, or is empty):
+        // the answer is 416 with the size the file has (bytes */N), which is
+        // another version for the check too.
+        if (check is not null &&
+            response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
+            response.Content.Headers.ContentRange?.Length is { } total)
+        {
+            try
+            {
+                check(new ServedVersion(total, response.Content.Headers.LastModified));
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+        }
+
         response.EnsureSuccessStatusCode();
 
         var partial = response.StatusCode == HttpStatusCode.PartialContent;

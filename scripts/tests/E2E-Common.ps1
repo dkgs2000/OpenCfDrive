@@ -431,14 +431,6 @@ function Set-RemoteFile([string]$Path, [string]$Content, [Nullable[DateTime]]$Ti
     Set-RemoteBytes $Path ([System.Text.Encoding]::UTF8.GetBytes($Content)) $Time
 }
 
-# The server's time of a file as rclone lists it, in UTC.
-function Get-RemoteTime([string]$Path) {
-    $item = @((Invoke-ServerRclone @("lsjson", (Join-RemoteSpec $Path))) -join "" | ConvertFrom-Json)[0]
-    if (-not $item) { throw "Remote file '$Path' does not exist." }
-    if ($item.ModTime -is [DateTime]) { return $item.ModTime.ToUniversalTime() }
-    return [DateTimeOffset]::Parse($item.ModTime, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
-}
-
 function Get-RemoteBytes([string]$Path) {
     $staging = New-StagingDirectory
     try {

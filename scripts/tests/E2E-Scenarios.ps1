@@ -1164,18 +1164,17 @@ function Get-E2EScenarios {
             }
         }
 
-        # A file changed on the server since its folder was listed. One that
-        # grew is never handed over cut to the size its placeholder has: the
-        # read fails, the drive lists the folder at once, and the next read
-        # gets all of the new version. One rewritten at the same size is read
-        # whole (the size the program was told is right), and the drive
-        # records it as the version the file has, where it can tell it by its
-        # time: a sync run after that neither drops it nor sends it back. The
-        # folder holds nothing local, so the sync run before marks it to be
-        # listed only when it is next opened, and nothing here opens it: only
-        # the drive can bring the change. A failed read can be two (Defender
-        # reads a file as it is opened).
-        New-E2EScenario "S43" "a file changed on the server is read whole or not at all" -Budget @{ DownloadBytes = 38; Errors = 2 } -CloudOnly {
+        # A file changed on the server since its folder was listed is read
+        # whole as the server's version, at its new size, with no error: the
+        # download is restarted as that version. One grew; one was rewritten at
+        # the same size, told by its time where the server keeps the time it
+        # is sent (one that stamps its own can give the second of the version
+        # before, and then it is handed over as it is). The folder holds
+        # nothing local, so the sync run before marks it to be listed only when
+        # it is next opened, and nothing here opens it: only the download can
+        # find the change. A sync run after the reads sends nothing back and
+        # keeps no conflict copy: neither file was edited here.
+        New-E2EScenario "S43" "a file changed on the server is read whole at its new size" -Budget @{ DownloadBytes = 43 } -CloudOnly {
             Set-RemoteFile "s43-dir/grows.txt" "s43-v1"
             Set-RemoteFile "s43-dir/same.txt" "s43-same-v1"
             Wait-Local "" { Test-Local "s43-dir" } "s43-dir did not appear locally."
@@ -1184,36 +1183,18 @@ function Get-E2EScenarios {
             if ((Get-LocalLength "s43-dir/grows.txt") -ne 6) { throw "s43-dir\grows.txt is not 6 bytes before the server changes it." }
 
             Set-RemoteFile "s43-dir/grows.txt" "s43-version-two"
-            $first = try { Read-Local "s43-dir/grows.txt" } catch { $null }
-            if ($null -ne $first -and $first -ne "s43-version-two") {
-                throw "Reading s43-dir\grows.txt gave '$first': the server's new version, cut to the old size."
-            }
-
-            if (-not (Wait-ForCondition { try { (Get-LocalLength "s43-dir/grows.txt") -eq 15 } catch { $false } } -TimeoutSeconds 20)) {
-                throw "The drive did not list s43-dir again after the failed read: s43-dir\grows.txt is still $(Get-LocalLength 's43-dir/grows.txt') bytes."
-            }
-            Assert-Local "s43-dir/grows.txt" "s43-version-two"
-
-            # Sent with a time of its own: a server that keeps times takes it;
-            # one that stamps its own can give the second of the version
-            # before, and then nothing tells the two apart (the read still
-            # gets the new one).
-            $before = Get-RemoteTime "s43-dir/same.txt"
             Set-RemoteFile "s43-dir/same.txt" "s43-same-v2" -Time ([DateTime]::new(2020, 1, 2, 3, 4, 5, [DateTimeKind]::Utc))
-            $second = Read-Local "s43-dir/same.txt"
-            if ($second -ne "s43-same-v2") { throw "Reading s43-dir\same.txt gave '$second', not the server's new version." }
-
-            if ([Math]::Abs(((Get-RemoteTime "s43-dir/same.txt") - $before).TotalSeconds) -lt 1) {
-                Write-E2ELog "S43: the server gave s43-dir\same.txt's new version the second of the one before; its recording is not checked"
-                return
-            }
-            if (Test-ServerListsWithoutTimes) { return }   # no time recorded: the size alone tells
-
-            Sync-Remote
-            if (((Get-Item -LiteralPath (Get-LocalPath "s43-dir/same.txt") -Force).Attributes -band 0x400000) -ne 0) {
-                throw "A sync run dropped s43-dir\same.txt, read as the server's new version: it took it for a change on the server."
+            Assert-Local "s43-dir/grows.txt" "s43-version-two"
+            if ((Get-LocalLength "s43-dir/grows.txt") -ne 15) {
+                throw "s43-dir\grows.txt was read whole, but its size is $(Get-LocalLength 's43-dir/grows.txt'), not the server's 15."
             }
             Assert-Local "s43-dir/same.txt" "s43-same-v2"
+
+            Sync-Remote
+            Assert-RemoteText "s43-dir/grows.txt" "s43-version-two"
+            Assert-RemoteText "s43-dir/same.txt" "s43-same-v2"
+            $copies = @(Get-ChildItem -LiteralPath (Get-LocalPath "s43-dir") -Force -File | Where-Object { $_.Name -like "*(conflicted copy *" })
+            if ($copies.Count -gt 0) { throw "A sync run kept a conflict copy in s43-dir of a file that was only read: $(@($copies | ForEach-Object { $_.Name }) -join ', ')" }
         }
 
         # ---------------- client side -> server ----------------

@@ -56,6 +56,9 @@ internal static class CfApi
 
     [DllImport("cldapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     internal static extern int CfExecute(ref CF_OPERATION_INFO opInfo, ref CF_OPERATION_PARAMETERS opParams);
+    // Same native entry point; the union is overlaid with its RestartHydration member.
+    [DllImport("cldapi.dll", EntryPoint = "CfExecute", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    internal static extern int CfExecute(ref CF_OPERATION_INFO opInfo, ref CF_OPERATION_PARAMETERS_RESTART opParams);
     // Same native entry point; the union is overlaid with its
     // TransferPlaceholders member instead of TransferData.
     [DllImport("cldapi.dll", EntryPoint = "CfExecute", ExactSpelling = true, CharSet = CharSet.Unicode)]
@@ -369,6 +372,36 @@ internal struct CF_OPERATION_TRANSFER_DATA
     public IntPtr Buffer;
     public long Offset;
     public long Length;
+}
+
+// The 48-byte union with its RestartHydration member: struct { flags;
+// const CF_FS_METADATA* FsMetadata; const VOID* FileIdentity; DWORD
+// FileIdentityLength; } at the union offset (8). ParamSize is 8 + 32 = 40, as
+// for TransferData. A null identity keeps the placeholder's.
+[StructLayout(LayoutKind.Explicit, Size = 48)]
+internal struct CF_OPERATION_PARAMETERS_RESTART
+{
+    [FieldOffset(0)]
+    public uint ParamSize;
+
+    [FieldOffset(8)]
+    public CF_OPERATION_RESTART_HYDRATION_FLAGS Flags;
+
+    [FieldOffset(16)]
+    public IntPtr FsMetadata;
+
+    [FieldOffset(24)]
+    public IntPtr FileIdentity;
+
+    [FieldOffset(32)]
+    public uint FileIdentityLength;
+}
+
+[Flags]
+internal enum CF_OPERATION_RESTART_HYDRATION_FLAGS : uint
+{
+    CF_OPERATION_RESTART_HYDRATION_FLAG_NONE = 0,
+    CF_OPERATION_RESTART_HYDRATION_FLAG_MARK_IN_SYNC = 0x1,
 }
 
 // The same 48-byte union as CF_OPERATION_PARAMETERS, carrying the

@@ -16,7 +16,11 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// 200, as a server that does not do ranges answers). Each connection is
 /// answered on its own, and one the client closes early (it has the range it
 /// wanted) does not stop the next. <c>lastModified</c> is sent as rclone sends
-/// a file's time (Last-Modified, to the second).
+/// a file's time (Last-Modified, to the second). <see cref="Body"/> and
+/// <see cref="LastModified"/> can change between requests, as the file on a
+/// server does; a range that starts past the body's end gets a 416 with the
+/// size the body has (bytes */N), as HTTP servers answer;
+/// <see cref="BreakAfter"/> cuts the next answer off, as a lost connection.
 /// </summary>
 internal sealed class OneByteServer : IDisposable
 {
@@ -26,11 +30,9 @@ internal sealed class OneByteServer : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Func<Task> _beforeAnswer;
     private readonly bool _fail;
-    private readonly byte[] _body;
     private readonly int _chunkSize;
     private readonly TimeSpan? _pause;
     private readonly bool _ignoreRange;
-    private readonly DateTimeOffset? _lastModified;
 
     public OneByteServer(
         Func<Task> beforeAnswer,
@@ -42,10 +44,10 @@ internal sealed class OneByteServer : IDisposable
         DateTimeOffset? lastModified = null)
     {
         _ignoreRange = ignoreRange;
-        _lastModified = lastModified;
+        LastModified = lastModified;
         _beforeAnswer = beforeAnswer;
         _fail = fail;
-        _body = body ?? "z"u8.ToArray();
+        Body = body ?? "z"u8.ToArray();
         _chunkSize = chunkSize;
         _pause = pause;
         _listener.Start();
@@ -70,6 +72,15 @@ internal sealed class OneByteServer : IDisposable
     }
 
     public string Url { get; }
+
+    /// <summary>The file served from the next request on.</summary>
+    public byte[] Body { get; set; }
+
+    /// <summary>The file's time sent from the next request on; none when null.</summary>
+    public DateTimeOffset? LastModified { get; set; }
+
+    /// <summary>The next answer ends after this many bytes of the file, its connection closed; null for whole answers.</summary>
+    public long? BreakAfter { get; set; }
 
     /// <summary>Each request's first line ("GET /path HTTP/1.1").</summary>
     public ConcurrentQueue<string> Requests { get; } = new();
@@ -104,27 +115,43 @@ internal sealed class OneByteServer : IDisposable
                     return;
                 }
 
+                var body = Body;
+                var lastModified = LastModified;
+                var breakAfter = BreakAfter;
+                BreakAfter = null;
+                var timeHeader = lastModified is { } modified
+                    ? $"Last-Modified: {modified.ToUniversalTime().ToString("r", System.Globalization.CultureInfo.InvariantCulture)}\r\n"
+                    : "";
+
                 // The range asked for, else the whole body.
-                var (start, end, status) = (0L, _body.Length - 1L, "200 OK");
+                var (start, end, status) = (0L, body.Length - 1L, "200 OK");
                 var range = RangeHeader.Match(text);
-                if (range.Success && _body.Length > 0 && !_ignoreRange)
+                if (range.Success && !_ignoreRange)
                 {
-                    start = Math.Min(long.Parse(range.Groups[1].Value), _body.Length - 1L);
-                    end = range.Groups[2].Value.Length > 0 ? Math.Min(long.Parse(range.Groups[2].Value), _body.Length - 1L) : _body.Length - 1L;
+                    start = long.Parse(range.Groups[1].Value);
+                    if (start >= body.Length)
+                    {
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{body.Length}\r\nContent-Length: 0\r\n{timeHeader}Connection: close\r\n\r\n"), _stop.Token);
+                        return;
+                    }
+
+                    end = range.Groups[2].Value.Length > 0 ? Math.Min(long.Parse(range.Groups[2].Value), body.Length - 1L) : body.Length - 1L;
                     status = "206 Partial Content";
                 }
 
                 var length = (int)(end - start + 1);
                 var header = $"HTTP/1.1 {status}\r\nContent-Length: {length}\r\n" +
-                             (status.StartsWith("206", StringComparison.Ordinal) ? $"Content-Range: bytes {start}-{end}/{_body.Length}\r\n" : "") +
-                             (_lastModified is { } modified ? $"Last-Modified: {modified.ToUniversalTime().ToString("r", System.Globalization.CultureInfo.InvariantCulture)}\r\n" : "") +
+                             (status.StartsWith("206", StringComparison.Ordinal) ? $"Content-Range: bytes {start}-{end}/{body.Length}\r\n" : "") +
+                             timeHeader +
                              "Connection: close\r\n\r\n";
                 await stream.WriteAsync(Encoding.ASCII.GetBytes(header), _stop.Token);
 
-                var size = _chunkSize > 0 ? _chunkSize : length;
-                for (var offset = 0; offset < length; offset += size)
+                var sent = breakAfter is { } cut ? (int)Math.Min(cut, length) : length;
+                var size = _chunkSize > 0 ? _chunkSize : Math.Max(sent, 1);
+                for (var offset = 0; offset < sent; offset += size)
                 {
-                    await stream.WriteAsync(_body.AsMemory((int)start + offset, Math.Min(size, length - offset)), _stop.Token);
+                    await stream.WriteAsync(body.AsMemory((int)start + offset, Math.Min(size, sent - offset)), _stop.Token);
                     if (_pause is { } wait)
                     {
                         await Task.Delay(wait, _stop.Token);

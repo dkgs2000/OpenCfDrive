@@ -12,7 +12,8 @@ public sealed class ServerFileChangedException(
     long expectedSize,
     DateTimeOffset? expectedModified,
     ServedVersion served)
-    : IOException(Describe(expectedSize, expectedModified, served))
+    : IOException($"the server has another version of it now ({Difference(expectedSize, expectedModified, served)}); " +
+                  "it can be opened once its folder is listed again")
 {
     /// <summary>The file's server path, as it was asked for.</summary>
     public string RemotePath { get; } = remotePath;
@@ -26,13 +27,15 @@ public sealed class ServerFileChangedException(
     /// <summary>What rclone said of the file it served.</summary>
     public ServedVersion Served { get; } = served;
 
-    private static string Describe(long expectedSize, DateTimeOffset? expectedModified, ServedVersion served)
+    /// <summary>How the two versions differ: "15 bytes there, 6 here", or their times.</summary>
+    public string Difference() => Difference(ExpectedSize, ExpectedModified, Served);
+
+    private static string Difference(long expectedSize, DateTimeOffset? expectedModified, ServedVersion served)
     {
         var (there, here) = served.Size is { } size && size != expectedSize
             ? ($"{size} bytes", $"{expectedSize}")
             : ($"last changed {Time(served.Modified)}", Time(expectedModified));
-        return $"the server has another version of it now ({there} there, {here} here); " +
-               "it can be opened once its folder is listed again";
+        return $"{there} there, {here} here";
     }
 
     private static string Time(DateTimeOffset? time) =>
