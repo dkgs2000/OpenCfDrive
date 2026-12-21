@@ -397,8 +397,9 @@ function New-E2EScenario {
         # Takes the server offline (Suspend-E2EBackend): only a server the run
         # started can be, so it is skipped against a real one.
         [switch]$PausesServer,
-        # Has the server slow to list a folder (Suspend-E2EListing): only an
-        # HTTP server the run started is behind the proxy that does it.
+        # Has the server slow to list a folder (Suspend-E2EListing), or holds
+        # an upload on its way (Suspend-E2EUpload): only an HTTP server the
+        # run started is behind the proxy that does it.
         [switch]$SlowsServer,
         # Puts many files on the server: skipped against a real one.
         [switch]$LoadsServer
@@ -1516,6 +1517,25 @@ function Get-E2EScenarios {
             $lately = @($list.Recent | Select-Object -First 2 | ForEach-Object { "$($_.Kind) $($_.Path) $($_.State) $($_.Size)" }) -join "; "
             if ($lately -ne "Upload c34.txt Done 6; Upload c34-folder/first.txt Done 5") { throw "The service lists: $lately" }
             if (@($list.Active).Count -ne 0) { throw "The service lists $(@($list.Active).Count) file(s) on their way." }
+        }
+        # Explorer's New makes an empty file, and the name is typed a moment
+        # later: here while the file's first upload is on its way (the proxy
+        # holds it). The upload's own handle used to refuse the rename as "in
+        # use". Now the file is sent once, under its first name, and renamed on
+        # the server after, as Nextcloud does: the server ends up with the new
+        # name only.
+        New-E2EScenario "C35" "client makes a new file and renames it while its first upload is on its way (Explorer's New)" -Budget @{ Uploads = 1; Lookups = 2; ServerRenames = 1 } -SlowsServer {
+            Suspend-E2EUpload "c35-New Text Document.txt"
+            try {
+                Write-Local "c35-New Text Document.txt" ""
+                Wait-E2EProxyHold "The upload of c35-New Text Document.txt was not held."
+                Rename-Item -LiteralPath (Get-LocalPath "c35-New Text Document.txt") -NewName "c35-renamed.txt"
+            } finally {
+                Resume-E2EUpload
+            }
+            Wait-Remote { Test-RemoteItem "c35-renamed.txt" } "c35-renamed.txt did not reach the server."
+            Assert-RemoteMissing "c35-New Text Document.txt"
+            Assert-Local "c35-renamed.txt" ""
         }
 
         # ---------------- a slow or big server ----------------

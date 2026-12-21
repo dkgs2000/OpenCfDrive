@@ -45,8 +45,10 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>The paths of the uploads that began, in order.</summary>
     public ConcurrentQueue<string> Uploads { get; } = new();
 
-    /// <summary>Completes when a held upload is half way.</summary>
-    public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when a held upload is half way (an empty one: all here); a new one with each <see cref="Hold"/>.</summary>
+    public TaskCompletionSource Held => _held;
 
     /// <summary>
     /// The next uploads lose their connection half way. What is there stays,
@@ -111,9 +113,25 @@ internal sealed class TamperingServer : IDisposable
     public void RefuseUploads(int count) => Volatile.Write(ref _refuse, count);
 
     /// <summary>Uploads stop half way until <see cref="Release"/>.</summary>
-    public void Hold() => _hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void Hold()
+    {
+        _held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
-    public void Release() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
+    /// <summary>The uploads held go on.</summary>
+    /// <param name="holdTheNext">Those that start after them are held in turn, with a new <see cref="Held"/>.</param>
+    public void Release(bool holdTheNext = false)
+    {
+        TaskCompletionSource? next = null;
+        if (holdTheNext)
+        {
+            _held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            next = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        Interlocked.Exchange(ref _hold, next)?.TrySetResult();
+    }
 
     /// <summary>The files downloaded (GET), in order.</summary>
     public ConcurrentQueue<string> Downloads { get; } = new();
@@ -210,6 +228,13 @@ internal sealed class TamperingServer : IDisposable
                     await hold.Task.ConfigureAwait(false);
                     hold = null;
                 }
+            }
+
+            // An empty file has no half way: it is held once it is all here.
+            if (hold is not null)
+            {
+                Held.TrySetResult();
+                await hold.Task.ConfigureAwait(false);
             }
 
             if (Interlocked.Decrement(ref _refuse) >= 0)

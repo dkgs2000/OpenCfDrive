@@ -4,7 +4,9 @@
 // Host header too, which S3 signs), except that a test can have it hold the
 // listing of one folder, as a server that answers but is slow to list a big
 // folder: until the test lets it go, or until a request it names (the
-// client's check of the server) has been answered.
+// client's check of the server) has been answered. Or hold the upload of
+// one file before it reaches the server, so that a test can change the file
+// while it is on its way.
 //
 //   E2E-Proxy <port> <server url> <log file>
 //
@@ -12,10 +14,14 @@
 //   POST hold?folder=<name>[&until=<text>]  hold the next listing of a folder
 //        of that name; with until, only until a request whose path or query
 //        has that text has been answered
-//   POST release                            let every held listing go on
-//   GET  state                              {"held":n,"holding":n}: listings
+//   POST hold?upload=<name>                 hold the next upload (a PUT, not a
+//        copy on the server) of a file whose path has that text
+//   POST release                            let every held request go on
+//   GET  state                              {"held":n,"holding":n}: requests
 //        held since the last hold, and held now
-// A listing is let go after 6 minutes in any case: longer than the client
+//   GET  wait                               the state, once a request is held
+//        (or after a minute)
+// A request is let go after 6 minutes in any case: longer than the client
 // waits for one.
 #:sdk Microsoft.NET.Sdk.Web
 #:property TargetFramework=net10.0
@@ -83,7 +89,7 @@ async Task HandleAsync(HttpContext context)
     {
         if (holds.Matching(request) is { } hold)
         {
-            Log($"{request.Method} {target}: holding the listing of '{hold.Folder}'");
+            Log($"{request.Method} {target}: holding {hold.What}");
             await Task.WhenAny(hold.Released.Task, Task.Delay(TimeSpan.FromMinutes(6), context.RequestAborted)).ConfigureAwait(false);
             context.RequestAborted.ThrowIfCancellationRequested();
             held = $" (held {clock.ElapsedMilliseconds} ms)";
@@ -158,15 +164,18 @@ async Task AnswerTestAsync(HttpContext context, string command)
     switch (command)
     {
         case "/hold":
-            var folder = query["folder"].ToString();
             var until = query["until"].ToString();
-            holds.Arm(folder, until);
-            Log($"Test: hold the next listing of '{folder}'" + (until.Length > 0 ? $" until '{until}' is answered" : " until released"));
+            var hold = query["upload"].ToString() is { Length: > 0 } upload ? Hold.Upload(upload) : Hold.Listing(query["folder"].ToString());
+            holds.Arm(hold, until);
+            Log($"Test: hold {hold.What}" + (until.Length > 0 ? $" until '{until}' is answered" : " until released"));
             break;
         case "/release":
             Log($"Test: release ({holds.Release()} held)");
             break;
         case "/state":
+            break;
+        case "/wait":
+            await holds.WaitForOneAsync(TimeSpan.FromMinutes(1), context.RequestAborted);
             break;
         default:
             context.Response.StatusCode = StatusCodes.Status404NotFound;
@@ -189,7 +198,7 @@ static bool IsHopByHop(string name) =>
 static string Depth(HttpRequest request) =>
     request.Headers.TryGetValue("Depth", out var depth) ? $" depth={depth}" : "";
 
-/// <summary>The listing a test asked to hold, and the ones held.</summary>
+/// <summary>The request a test asked to hold, and the ones held.</summary>
 sealed class Holds
 {
     private readonly object _gate = new();
@@ -197,27 +206,41 @@ sealed class Holds
     private Hold? _armed;
     private readonly List<Hold> _holding = [];
     private int _held;
+    private TaskCompletionSource _oneHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public int Held { get { lock (_gate) { return _held; } } }
 
     public int Holding { get { lock (_gate) { return _holding.Count; } } }
 
-    public void Arm(string folder, string until)
+    public void Arm(Hold hold, string until)
     {
         lock (_gate)
         {
             _until = until;
-            _armed = new Hold(folder);
+            _armed = hold;
             _held = 0;
+            _oneHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
     }
 
-    /// <summary>The hold for <paramref name="request"/>, if it is the listing a test asked to hold.</summary>
+    /// <summary>Until a request is held since the last <see cref="Arm"/>, or the time is up.</summary>
+    public async Task WaitForOneAsync(TimeSpan within, CancellationToken cancellationToken)
+    {
+        Task held;
+        lock (_gate)
+        {
+            held = _oneHeld.Task;
+        }
+
+        await Task.WhenAny(held, Task.Delay(within, cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <summary>The hold for <paramref name="request"/>, if it is the one a test asked to hold.</summary>
     public Hold? Matching(HttpRequest request)
     {
         lock (_gate)
         {
-            if (_armed is not { } hold || !Lists(request, hold.Folder))
+            if (_armed is not { } hold || !hold.Matches(request))
             {
                 return null;
             }
@@ -225,6 +248,7 @@ sealed class Holds
             _armed = null;
             _holding.Add(hold);
             _held++;
+            _oneHeld.TrySetResult();
             return hold;
         }
     }
@@ -263,11 +287,21 @@ sealed class Holds
         return count;
     }
 
+}
+
+sealed class Hold(string what, Func<HttpRequest, bool> matches)
+{
+    public string What { get; } = what;
+
+    public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public bool Matches(HttpRequest request) => matches(request);
+
     /// <summary>
-    /// Whether <paramref name="request"/> lists the folder <paramref name="folder"/>:
-    /// a WebDAV PROPFIND of its children, or an S3 listing of the keys under it.
+    /// The listing of the folder <paramref name="folder"/>: a WebDAV PROPFIND
+    /// of its children, or an S3 listing of the keys under it.
     /// </summary>
-    private static bool Lists(HttpRequest request, string folder)
+    public static Hold Listing(string folder) => new($"the listing of '{folder}'", request =>
     {
         if (request.Method == "PROPFIND")
         {
@@ -279,12 +313,15 @@ sealed class Holds
                request.Query.ContainsKey("delimiter") &&
                request.Query["prefix"].ToString() is { } prefix &&
                (prefix == folder + "/" || prefix.EndsWith("/" + folder + "/", StringComparison.Ordinal));
-    }
-}
+    });
 
-sealed class Hold(string folder)
-{
-    public string Folder { get; } = folder;
-
-    public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>
+    /// The upload of a file whose path has <paramref name="name"/> in it: a
+    /// PUT, WebDAV's and S3's, but not S3's copy on the server, which is a PUT
+    /// too.
+    /// </summary>
+    public static Hold Upload(string name) => new($"the upload of '{name}'", request =>
+        HttpMethods.IsPut(request.Method) &&
+        !request.Headers.ContainsKey("x-amz-copy-source") &&
+        Uri.UnescapeDataString(request.Path.Value ?? "").Contains(name, StringComparison.Ordinal));
 }

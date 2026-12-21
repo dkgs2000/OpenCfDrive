@@ -884,6 +884,25 @@ function Resume-E2EListing {
     if ($script:E2EProxyUrl) { Invoke-E2EProxy "release" | Out-Null }
 }
 
+# Has the proxy hold the next upload of a file whose path has $Name in it,
+# before it reaches the server, until Resume-E2EUpload: the file stays on its
+# way meanwhile. Wait-E2EProxyHold waits until it is held.
+function Suspend-E2EUpload([string]$Name) {
+    if (-not $script:E2EProxyUrl) { throw "Only a server behind the proxy can hold an upload." }
+    Invoke-E2EProxy ("hold?upload=" + [Uri]::EscapeDataString($Name)) | Out-Null
+}
+
+function Resume-E2EUpload {
+    if ($script:E2EProxyUrl) { Invoke-E2EProxy "release" | Out-Null }
+}
+
+# Until the proxy holds what it was asked to (it answers then, or after a
+# minute); throws $Because if it does not.
+function Wait-E2EProxyHold([string]$Because) {
+    $state = Invoke-RestMethod -Method Get -Uri "$($script:E2EProxyUrl).e2e-proxy/wait" -UseBasicParsing -TimeoutSec 90
+    if ($state.holding -lt 1) { throw $Because }
+}
+
 # The listings the proxy held since the last Suspend-E2EListing (.held) and
 # holds now (.holding).
 function Get-E2EProxyState {

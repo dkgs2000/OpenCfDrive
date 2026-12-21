@@ -71,9 +71,10 @@ as it would any server.
 An HTTP server (WebDAV, S3) is reached through the tests' own proxy
 (`scripts\tests\E2E-Proxy.cs`, built at the start of the run), as a user's
 server may be behind a reverse proxy. The proxy passes every request on as it
-came, and a scenario can have it hold the listing of one folder: a server that
-answers, but is slow to list. The scenarios' own server-side rclone goes to the
-server itself. Its log is `proxy.log` in the run's temp folder.
+came, and a scenario can have it hold the listing of one folder (a server that
+answers, but is slow to list) or the upload of one file (a file still on its
+way). The scenarios' own server-side rclone goes to the server itself. Its
+log is `proxy.log` in the run's temp folder.
 
 ```powershell
 .\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
@@ -112,7 +113,7 @@ As with Apache, the container is paused for the scenarios that take the server
 offline, so none of them is skipped, and removed at the end. Over SFTP rclone
 makes a hash by reading the whole file, so the client uses none, and the
 scenarios expect none. No proxy stands in front of an SFTP server, so the
-scenarios that slow the server (S37, S38) are skipped.
+scenarios that slow the server or hold an upload (S37, S38, C35) are skipped.
 
 CI's Windows machines can't run Linux containers, so there both run without
 Docker:
@@ -141,7 +142,8 @@ the end:
   `rclone backend features` instead of assumed.
 - The scenarios that take the server offline (S18, S31, S33, C24, C30) are
   skipped: only a server the run started can be paused. So are those that slow
-  it (S37, S38), and the one that puts 10,000 files on it (S39).
+  it or hold an upload (S37, S38, C35), and the one that puts 10,000 files on
+  it (S39).
 
 While it runs, a drive of yours on that remote shows the folder too.
 
@@ -258,7 +260,7 @@ Explorer does, and expects the local side to match:
 Mock mode skips these. It's a test stand-in over a plain folder, with no way
 to know when a folder is opened, so it copies the server once at startup.
 
-**Client side (`C01`–`C34`, both modes unless noted).** A local action in the
+**Client side (`C01`–`C35`, both modes unless noted).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
@@ -280,6 +282,10 @@ drive, after which the server is expected to match:
   between: the check before the upload sees it, and both versions are kept
 - rename a file, then edit it: the edit is uploaded (a rename isn't mistaken
   for a server change)
+- make a new file and rename it while its first upload is on its way (the
+  proxy holds it), as Explorer's New is followed by typing a name: the rename
+  goes through, the file is sent once, and the server ends up with the new
+  name only (C35; WebDAV and S3)
 - append to a downloaded file that ends on a page boundary: the edit is
   uploaded
 - create an empty folder; create one and rename it right away (Explorer's New

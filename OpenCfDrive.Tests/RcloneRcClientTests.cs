@@ -164,6 +164,80 @@ public sealed class RcloneRcClientTests
         }
     }
 
+    /// <summary>
+    /// rclone opens the file by its path, a moment after the upload opened it.
+    /// Renamed between the two, rclone does not find it: that is the rename,
+    /// which the next sync sends, and no failed upload. A failure of a file
+    /// still there stays one. And the upload's own handle lets the rename be.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACopyThatFailsAfterARename_IsTheRename(bool renamed)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"opencfdrive-upload-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        var localFile = Path.Combine(folder, "New Text Document.txt");
+        await File.WriteAllTextAsync(localFile, "the-bytes");
+        using var listener = new HttpListener();
+        var url = $"http://127.0.0.1:{RcloneTestEnvironment.GetFreePort()}/";
+        listener.Prefixes.Add(url);
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                try
+                {
+                    var context = await listener.GetContextAsync();
+                    await context.Request.InputStream.CopyToAsync(Stream.Null);
+                    if (context.Request.Url!.AbsolutePath == "/operations/copyfile")
+                    {
+                        if (renamed)
+                        {
+                            File.Move(localFile, Path.Combine(folder, "renamed.txt"));
+                        }
+
+                        context.Response.StatusCode = 404;
+                        await context.Response.OutputStream.WriteAsync("""{"error":"object not found","status":404}"""u8.ToArray());
+                    }
+                    else
+                    {
+                        await context.Response.OutputStream.WriteAsync("""{"item":{"Name":"x"}}"""u8.ToArray());
+                    }
+
+                    context.Response.Close();
+                }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
+                {
+                    return;
+                }
+            }
+        });
+
+        try
+        {
+            using var rc = new RcloneRcClient(url);
+            var upload = rc.UploadFileAsync("e2e:", "folder", localFile).WaitAsync(TimeSpan.FromSeconds(30));
+            if (renamed)
+            {
+                var gone = await Assert.ThrowsAsync<LocalFileGoneException>(() => upload);
+                Assert.IsAssignableFrom<FileNotFoundException>(gone);
+                Assert.Contains("object not found", gone.Message);
+                Assert.True(File.Exists(Path.Combine(folder, "renamed.txt")));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<UploadFailedException>(() => upload);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     /// <summary>A local folder is left as it is.</summary>
     [Theory]
     [InlineData(@"C:\Users\someone\OpenCfDrive")]
