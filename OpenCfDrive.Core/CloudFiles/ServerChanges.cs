@@ -150,7 +150,9 @@ public sealed class ServerChanges(
                 var (outcome, at) = await AssessAsync(change, seen, cancellationToken).ConfigureAwait(false);
                 if (outcome is { } done)
                 {
-                    return new ServerChangeResult(done, seen, at);
+                    // Found made after it was lost on its way: it was made
+                    // now, and only its answer was lost.
+                    return new ServerChangeResult(done == ServerChangeOutcome.AlreadyMade && resends > 0 ? ServerChangeOutcome.Made : done, seen, at);
                 }
 
                 log?.Invoke($"{change.What} is partly made already (an earlier try); the rest is made now.");

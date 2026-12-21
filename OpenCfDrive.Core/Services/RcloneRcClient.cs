@@ -321,35 +321,72 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
+    /// How an upload holds its file until it is sent: other programs may read
+    /// it, rename it, delete it or save over it from another file (Nextcloud
+    /// opens it so too, and rclone itself shares everything), but not write
+    /// into it. An upload is refused while a program has it open for writing.
+    /// </summary>
+    public const FileShare UploadSharing = FileShare.Read | FileShare.Delete;
+
+    /// <summary>
     /// Uploads a local file over whatever the server has at that path. With
     /// rclone's copy of one file (<c>operations/copyfile</c>) where rclone can
     /// read it itself: rclone then knows its size, so it makes no temporary
     /// copy first on servers that cannot take a stream, tries again after a
     /// lost connection, and keeps the file's time where the server does. An
     /// rclone on another PC is sent the bytes instead (<c>operations/uploadfile</c>).
-    /// Until it is sent the file is held as it is: refused while a program has
-    /// it open for writing, and no program can change it meanwhile.
-    /// What arrived is the caller's to compare: rclone's own check deletes the
-    /// file from the server if it differs, whoever wrote what is there.
+    /// Until it is sent the file is held open (<see cref="UploadSharing"/>), so
+    /// what is sent is the version it was opened at, renamed or deleted
+    /// meanwhile or not. What arrived is the caller's to compare: rclone's own
+    /// check deletes the file from the server if it differs, whoever wrote
+    /// what is there.
     /// </summary>
     /// <param name="group">What <see cref="GetUploadProgressAsync"/> names this upload.</param>
+    /// <param name="opened">
+    /// Told the version that is sent, the file as it was opened, before it
+    /// goes: an upload that fails may have reached the server all the same.
+    /// </param>
+    /// <exception cref="LocalFileGoneException">
+    /// rclone's copy failed, and the file it was to read is no longer at its
+    /// path: renamed, deleted or saved over between this open and rclone's own.
+    /// </exception>
     public async Task UploadFileAsync(
         string fs,
         string remoteDirectory,
         string localFilePath,
         CancellationToken cancellationToken = default,
-        string? group = null)
+        string? group = null,
+        Action<LocalFileVersion>? opened = null)
     {
-        await using var file = File.OpenRead(localFilePath);
+        await using var file = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, UploadSharing);
+        var sent = LocalFileVersion.Of(file.SafeFileHandle) ??
+                   new LocalFileVersion(0, file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle));
+        opened?.Invoke(sent);
         if (await SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
         {
-            await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, group, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, group, cancellationToken).ConfigureAwait(false);
+            }
+            catch (UploadFailedException ex) when (!IsStillAt(localFilePath, sent))
+            {
+                // rclone opens the file by its path, a moment after this open:
+                // whatever it says (not found; or the file is being updated,
+                // when saved over between its look and its open), the change
+                // made here is what the next sync sends.
+                throw new LocalFileGoneException(
+                    $"'{Path.GetFileName(localFilePath)}' was renamed, deleted or saved over before rclone read it: {ex.Message}", localFilePath, ex);
+            }
         }
         else
         {
             await SendFileAsync(fs, remoteDirectory.Trim('/'), file, Path.GetFileName(localFilePath), cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Whether the file at a path is still the one opened: a rename keeps its id, a save over it does not.</summary>
+    private static bool IsStillAt(string path, LocalFileVersion opened) =>
+        LocalFileVersion.At(path) is { } there && (opened.FileId == 0 || there.FileId == opened.FileId);
 
     /// <summary>
     /// Whether this rclone reads the files of this PC: one that runs on
@@ -796,6 +833,14 @@ public sealed partial class RcloneRcClient : IDisposable
         _uploads.Dispose();
     }
 }
+
+/// <summary>
+/// A file to upload that is no longer at its path: renamed, deleted or saved
+/// over here before rclone read it. That change was made here, and the next
+/// sync sends it (Nextcloud's "File Removed (start upload)").
+/// </summary>
+public sealed class LocalFileGoneException(string message, string fileName, Exception inner)
+    : FileNotFoundException(message, fileName, inner);
 
 /// <summary>An upload that rclone could not make.</summary>
 /// <param name="answered">The server answered, and did not take it; else it was lost on its way.</param>

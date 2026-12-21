@@ -397,8 +397,9 @@ function New-E2EScenario {
         # Takes the server offline (Suspend-E2EBackend): only a server the run
         # started can be, so it is skipped against a real one.
         [switch]$PausesServer,
-        # Has the server slow to list a folder (Suspend-E2EListing): only an
-        # HTTP server the run started is behind the proxy that does it.
+        # Has the server slow to list a folder (Suspend-E2EListing), or holds
+        # an upload on its way (Suspend-E2EUpload): only an HTTP server the
+        # run started is behind the proxy that does it.
         [switch]$SlowsServer,
         # Puts many files on the server: skipped against a real one.
         [switch]$LoadsServer
@@ -1164,6 +1165,44 @@ function Get-E2EScenarios {
             }
         }
 
+        # A file changed on the server since its folder was listed is read
+        # whole as the server's version, at its new size, with no error: the
+        # download is restarted as that version. One grew; one was rewritten at
+        # the same size, told by its time where the server keeps the time it
+        # is sent (one that stamps its own can give the second of the version
+        # before, and then it is handed over as it is). The folder holds
+        # nothing local, so the sync run before marks it to be listed only when
+        # it is next opened, and nothing here opens it: only the download can
+        # find the change. A sync run after the reads sends nothing back and
+        # keeps no conflict copy: neither file was edited here.
+        New-E2EScenario "S43" "a file changed on the server is read whole at its new size, and an edit of it is no conflict" -Budget @{ DownloadBytes = 43; Uploads = 1 } -CloudOnly {
+            Set-RemoteFile "s43-dir/grows.txt" "s43-v1"
+            Set-RemoteFile "s43-dir/same.txt" "s43-same-v1"
+            Wait-Local "" { Test-Local "s43-dir" } "s43-dir did not appear locally."
+            Wait-Local "s43-dir" { (Test-Local "s43-dir/grows.txt") -and (Test-Local "s43-dir/same.txt") } "s43-dir's files did not appear locally."
+            Sync-Remote
+            if ((Get-LocalLength "s43-dir/grows.txt") -ne 6) { throw "s43-dir\grows.txt is not 6 bytes before the server changes it." }
+
+            Set-RemoteFile "s43-dir/grows.txt" "s43-version-two"
+            Set-RemoteFile "s43-dir/same.txt" "s43-same-v2" -Time ([DateTime]::new(2020, 1, 2, 3, 4, 5, [DateTimeKind]::Utc))
+            Assert-Local "s43-dir/grows.txt" "s43-version-two"
+            if ((Get-LocalLength "s43-dir/grows.txt") -ne 15) {
+                throw "s43-dir\grows.txt was read whole, but its size is $(Get-LocalLength 's43-dir/grows.txt'), not the server's 15."
+            }
+            Assert-Local "s43-dir/same.txt" "s43-same-v2"
+
+            # The download recorded the version it got as the server's: an
+            # edit of it is uploaded as one, with no conflict copy.
+            [System.IO.File]::AppendAllText((Get-LocalPath "s43-dir/grows.txt"), "-edited")
+            Assert-RemoteText "s43-dir/grows.txt" "s43-version-two-edited"
+
+            Sync-Remote
+            Assert-RemoteText "s43-dir/grows.txt" "s43-version-two-edited"
+            Assert-RemoteText "s43-dir/same.txt" "s43-same-v2"
+            $copies = @(Get-ChildItem -LiteralPath (Get-LocalPath "s43-dir") -Force -File | Where-Object { $_.Name -like "*(conflicted copy *" })
+            if ($copies.Count -gt 0) { throw "A conflict copy was kept in s43-dir: $(@($copies | ForEach-Object { $_.Name }) -join ', ')" }
+        }
+
         # ---------------- client side -> server ----------------
         New-E2EScenario "C01" "client adds a file" -Budget @{ Uploads = 1; Lookups = 2 } {
             Write-Local "c01.txt" "c01"
@@ -1262,8 +1301,12 @@ function Get-E2EScenarios {
             Assert-RemoteText "c17-many/f40.txt" "c17-40"
         }
         # No sync run in between, so only the check before the upload can see
-        # the server's change. The file is opened before the server changes
-        # it, so saving looks up no name. Both versions are kept.
+        # the server's change. The file is opened and read before the server
+        # changes it, as an editor does, so it is downloaded then (on every
+        # PC: on some, Windows Defender downloads a file when it is opened; not on
+        # others) and saving looks up no name. Both versions are kept. (A save
+        # that itself made Windows download the file would get the server's
+        # new version first, and be taken as an edit of it: S43.)
         # The wait reads only the file's size, through its folder: a read of
         # the file at the moment the client puts the server's version in
         # place makes that fail ("in use by another process"), and in mock
@@ -1273,6 +1316,8 @@ function Get-E2EScenarios {
             $c18File = Get-LocalPath "client/conflict.txt"
             $stream = [System.IO.File]::Open($c18File, 'Open', 'ReadWrite', 'ReadWrite')
             try {
+                $c18Read = New-Object byte[] 64
+                if ($stream.Read($c18Read, 0, $c18Read.Length) -le 0) { throw "client\conflict.txt read empty." }
                 Set-RemoteFile "client/conflict.txt" "conflict-server-v2"
                 $edit = [System.Text.Encoding]::UTF8.GetBytes("conflict-local-edit")
                 $stream.SetLength(0)
@@ -1518,6 +1563,25 @@ function Get-E2EScenarios {
             $lately = @($list.Recent | Select-Object -First 2 | ForEach-Object { "$($_.Kind) $($_.Path) $($_.State) $($_.Size)" }) -join "; "
             if ($lately -ne "Upload c34.txt Done 6; Upload c34-folder/first.txt Done 5") { throw "The service lists: $lately" }
             if (@($list.Active).Count -ne 0) { throw "The service lists $(@($list.Active).Count) file(s) on their way." }
+        }
+        # Explorer's New makes an empty file, and the name is typed a moment
+        # later: here while the file's first upload is on its way (the proxy
+        # holds it). The upload's own handle used to refuse the rename as "in
+        # use". Now the file is sent once, under its first name, and renamed on
+        # the server after, as Nextcloud does: the server ends up with the new
+        # name only.
+        New-E2EScenario "C35" "client makes a new file and renames it while its first upload is on its way (Explorer's New)" -Budget @{ Uploads = 1; Lookups = 3; ServerRenames = 1 } -SlowsServer {
+            Suspend-E2EUpload "c35-New Text Document.txt"
+            try {
+                Write-Local "c35-New Text Document.txt" ""
+                Wait-E2EProxyHold "The upload of c35-New Text Document.txt was not held."
+                Rename-Item -LiteralPath (Get-LocalPath "c35-New Text Document.txt") -NewName "c35-renamed.txt"
+            } finally {
+                Resume-E2EUpload
+            }
+            Wait-Remote { Test-RemoteItem "c35-renamed.txt" } "c35-renamed.txt did not reach the server."
+            Assert-RemoteMissing "c35-New Text Document.txt"
+            Assert-Local "c35-renamed.txt" ""
         }
 
         # ---------------- a slow or big server ----------------

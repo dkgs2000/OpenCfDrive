@@ -389,6 +389,44 @@ The invariants below spell out how.
   place, and the run that is sending the earlier one leaves it for the next
   run. An edit saved while the previous version is uploading is sent once that
   upload ends.
+- **A file renamed, deleted or saved over while it is sent is a change right
+  after it,** as in Nextcloud. The upload holds the file open for reading,
+  sharing reads and deletes but not writes (`RcloneRcClient.UploadSharing`):
+  a program that renames the file, deletes it, or saves over it as Word does
+  (the file renamed away, a new one renamed to its name; `ReplaceFile` too)
+  goes through, and one that writes into it is refused until the upload ends.
+  So is a rename that replaces it in one step (`MoveFileEx` with
+  `MOVEFILE_REPLACE_EXISTING`: cmd's `move /y`, .NET's `File.Move` with
+  overwrite): Windows does not replace a file that is open, whatever it
+  shares. Writes stay out because rclone checks the
+  file's size and time as it reads and stops if they change ("source file is
+  being updated"), and rclone's WebDAV deletes the server's file after an
+  upload that failed (below).
+  - The upload goes on with the version it opened. Its size, write time and
+    file id are read from the upload's own handle, and the store records that
+    version under the name it was sent as, also when the file has gone from
+    that name meanwhile. The next run then sends the change as any other: a
+    rename is one server move, a delete one server delete, a version saved
+    over it one more upload.
+  - Only the version sent is marked in sync, made a placeholder, or freed up.
+    The same handle that does it reads the file's id, size and write time
+    first (`unchangedFrom`), and leaves anything else as it is, making sure
+    its change is queued. A file whose upload ended while it was renamed (in
+    the drive, found by its file id) is marked in sync under its new name
+    once the rename reaches the server, if it is still the version sent.
+    Nothing else is marked in sync by a rename alone: a file renamed with an
+    edit not yet sent keeps that edit to send, though its id, size and time
+    may be the store's.
+  - What arrived is compared with the version sent where that version is
+    now: renamed meanwhile, it is hashed under its new name. Deleted, only its
+    size is compared.
+  - `copyfile` opens the file again, by its path, after the engine has. If
+    the file was renamed or deleted in between, the copy fails; when the path
+    no longer holds the file the engine opened, that is the rename or the
+    delete, not a failed upload (`LocalFileGoneException`).
+  - Not copied from Nextcloud: it stops an upload whose file is removed half
+    way, and sends no file younger than 2 s. Here the upload ends with the
+    version it opened, and a run starts 1 s after the last change anyway.
 - **Changes and deletes are applied after the reply.** `TRANSFER_PLACEHOLDERS`
   can only add entries, so the same listing is compared against the store (which
   holds the server's last known size and time, also after uploads). The next
@@ -419,8 +457,10 @@ The invariants below spell out how.
   handle (`CfOpenFileWithOplock`) to a placeholder that is not fully on disk,
   exclusive or not, with write access or not, makes the platform download all
   of it first. So a new identity, `MARK_IN_SYNC`, and a server change to a file
-  that is not fully local go through a `WRITE_DAC`-only handle
-  (`WithMetadataHandle`), and nothing is downloaded.
+  that is not fully local go through a handle with only `WRITE_DAC` and
+  `FILE_READ_ATTRIBUTES` (`WithMetadataHandle`; the second reads the file's
+  id, size and time), and nothing is downloaded. Windows leaves both out of
+  the sharing check.
 - **A file is made a placeholder through a handle without data access.**
   Windows leaves such a handle out of the sharing check, so it keeps no
   program out; Nextcloud converts a file the same way. The Cloud Files handle
@@ -598,7 +638,7 @@ the path holds once it is made (`After`):
 
 | Change | Path | Before | After |
 |---|---|---|---|
-| Upload | the file | the version last seen, or nothing for a new file | this PC's content |
+| Upload | the file | the version last seen, or nothing | the version sent |
 | Delete | the file | the version last seen | nothing |
 | Rename or move | the new name | nothing; for a file moved over another here, also the version last seen there, unless that item is moving away itself (a swap); anything for a change of case only | the version last seen, or a folder |
 | | the old name | a file or a folder (the server refuses otherwise) | nothing |
@@ -630,6 +670,14 @@ the path holds once it is made (`After`):
    conflict, or nothing changed, and then the failure stands and the step is
    tried again later (`UploadRetries`). An unreachable server isn't looked at:
    the run stops and the drive is offline.
+   For an upload, "the version sent" is the file as the upload opened it, not
+   whatever is at the path by then: it can be renamed, deleted or saved over
+   meanwhile. It is told by its content hash, read where that version is now
+   (found by its file id), where the server keeps one. Else, or if it is no
+   longer here, by its size and time, where the server keeps times and no
+   longer has the version last seen. So an upload whose answer was lost is
+   recorded as sent, and what was done to the file meanwhile goes next, as
+   after any upload.
 5. **A change made in part is finished, not a conflict.** A folder move is
    file by file on a remote that can't move folders (S3, Swift, B2): one that
    stops half way leaves some files under the old name and some under the new.
@@ -688,6 +736,9 @@ Known limits:
   request (an `If-Match`, as Nextcloud's client does). A server change that
   lands between them, within one request, is overwritten by an upload or a
   rename, or deleted by a delete.
+- An upload whose answer was lost is taken for another device's version, and
+  becomes a conflict copy, on a server that keeps neither content hashes nor
+  the file's time (plain WebDAV): nothing there tells whose it is.
 - Two files swapped here (`a` to `tmp`, `b` to `a`, `tmp` to `b`) are sent as
   two moves, `a` to `b` and `b` to `a`. The first finds `b` still there, and
   `a` takes a conflict name instead of `b`; nothing is lost. Sending it
@@ -699,6 +750,13 @@ Known limits:
   listing that may predate that change. The check before the upload covers it.
 - A file renamed or deleted here while it's being uploaded isn't a failed
   upload. That change was recorded too, and the next run sends it.
+- A file saved over (renamed away, a new one renamed to its name) in the
+  moment before rclone opens it, between rclone's look at the file and its
+  open, makes rclone stop the upload, and rclone's WebDAV then deletes the
+  server's file. On ownCloud
+  and Nextcloud-type WebDAV remotes that moment also covers rclone's reading
+  of the file for its checksum (`OC-Checksum`) before the upload. The next
+  run uploads the saved version.
 
 ## What tells a change
 
@@ -814,8 +872,9 @@ move exist on only some remotes, so they aren't used either.
     in place, it left the file cut short. While it is sent, a listing shows
     the temporary name as a file like any other, as it does to any rclone
     client; it goes with the next listing after the rename. Until it is sent
-    it is held open for reading, so a file that a program is writing is
-    refused and none can change it meanwhile.
+    it is held open for reading: a program can rename it, delete it or save
+    over it meanwhile, but not write into it (see "A file renamed, deleted or
+    saved over while it is sent" above).
   - The folder is given as a local remote with names as they are on disk
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find

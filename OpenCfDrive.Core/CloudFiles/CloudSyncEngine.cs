@@ -177,6 +177,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    /// <summary>The version that was sent, not the file as it is now: one changed meanwhile still differs from it.</summary>
+    private void RememberSyncedState(string localPath, LocalFileVersion sent) =>
+        _lastSyncedState[localPath] = sent.SizeAndTime;
+
+    /// <summary>
+    /// The versions whose upload ended while they were renamed here, by file
+    /// id: what the server got under the old name. Once the rename reaches
+    /// the server, such a file is in sync under its new name if it is still
+    /// that version (<see cref="UpdateRenamedPlaceholder"/>). In memory only:
+    /// after a restart, the rename is told from the journal, and the file by
+    /// its size and time.
+    /// </summary>
+    private readonly ConcurrentDictionary<long, LocalFileVersion> _sentWhileRenamed = new();
+
     /// <summary>Server-side changes found by a listing, applied after the shell got its reply.</summary>
     private readonly ConcurrentDictionary<string, DirectoryDiff> _pendingDiffs =
         new(StringComparer.OrdinalIgnoreCase);
@@ -449,7 +463,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         try
         {
-            using var file = File.OpenRead(localPath);
+            using var file = new FileStream(localPath, FileMode.Open, FileAccess.Read, RcloneRcClient.UploadSharing);
             return false;
         }
         catch (IOException ex)
@@ -694,6 +708,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         EndDownload(transfer, ex);
                     }
                 };
+                _connection.ServerFileChanged += LookAgainAtFolderOf;
 
                 // A change that waited for a download can go now, whether it
                 // was sent or failed.
@@ -1488,12 +1503,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         }
                     }
                     else if (File.Exists(move.NewLocalPath) &&
-                             (_retries.Has(move.OldLocalPath) || (!IsSimulated && !_placeholders.QueryState(move.NewLocalPath).IsPlaceholder)))
+                             (_retries.Has(move.OldLocalPath) || (!IsSimulated && HasUnsyncedLocalChanges(move.NewLocalPath))))
                     {
-                        // Its edit failed and waits under the old name. Or:
-                        // renamed just as its upload finished, before it was
-                        // made a placeholder; the upload step makes it one
-                        // (and sends it only if it changed since).
+                        // Its edit failed and waits under the old name. Or it
+                        // has a change not sent yet, as the start of the
+                        // service would find: an edit made just before the
+                        // rename, recorded under the old name. Or renamed
+                        // while its first upload was on its way, or just as
+                        // it finished, before it was made a placeholder; the
+                        // upload step makes it one (and sends it only if it
+                        // changed since).
                         Follow(move.NewLocalPath);
                         ForgetNotSent(move.OldLocalPath);
                     }
@@ -1574,11 +1593,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         {
                             await SendFileAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException && !File.Exists(upload.LocalPath))
+                        catch (Exception ex) when (ex is LocalFileGoneException || (ex is FileNotFoundException or DirectoryNotFoundException && !File.Exists(upload.LocalPath)))
                         {
-                            // Renamed or deleted here while it was sent: that
-                            // change was recorded, and the next run sends it.
-                            _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed or deleted here while it was sent; the next run sends that change.");
+                            // Renamed or deleted here while it was sent (or
+                            // saved over before rclone read it): that change
+                            // was recorded, and the next run sends it.
+                            _log?.Invoke($"'{RelativeOf(upload.LocalPath)}' was renamed, deleted or saved over here before it was sent; the next run sends that change.");
+                            if (File.Exists(upload.LocalPath))
+                            {
+                                _changes.Changed(upload.LocalPath);
+                                _itemStates.WaitingToUpload(upload.LocalPath);
+                            }
                         }
                     }, upload.LocalPath).ConfigureAwait(false);
                     await ShowWaitsForServerVersionAsync(upload.LocalPath).ConfigureAwait(false);
@@ -2147,13 +2172,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// A look at a folder a window shows (see <see cref="ShownFolders"/>). One
     /// Windows has not had listed yet, or is to list again when it is read, is
-    /// left to that. False, to be asked again after the next run, while
-    /// offline, or while the folder itself (or one above it) was renamed or
-    /// deleted here and that is not sent yet. What was renamed or deleted in
-    /// it is no reason to wait, which could be for as long as a large upload
-    /// takes: the listing leaves those items alone.
+    /// left to that: the window reads it.
     /// </summary>
-    private async Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken)
+    private Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken) =>
+        LookAtNowAsync(directory, leaveToWindows: true, cancellationToken);
+
+    /// <summary>
+    /// Lists a folder now, beside the runs, and applies what changed, as a
+    /// run does. With <paramref name="leaveToWindows"/>, one Windows has not
+    /// had listed yet, or is to list again when it is read, is left to that.
+    /// False, to be asked again after the next run, while offline, or while
+    /// the folder itself (or one above it) was renamed or deleted here and
+    /// that is not sent yet. What was renamed or deleted in it is no reason
+    /// to wait, which could be for as long as a large upload takes: the
+    /// listing leaves those items alone.
+    /// </summary>
+    private async Task<bool> LookAtNowAsync(string directory, bool leaveToWindows, CancellationToken cancellationToken)
     {
         if (_server is not { IsOnline: true } server)
         {
@@ -2175,9 +2209,50 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             // False where that finds the server gone: again once it is back.
-            return !IsListed(localDirectory) ||
+            return (leaveToWindows && !IsListed(localDirectory)) ||
                    await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// A download found the server has another version of a file than its
+    /// placeholder describes, and failed (see <see cref="ServerFileChangedException"/>):
+    /// the folder it is in is listed now, so its placeholder takes that
+    /// version and the file opens with it next time. Its turn could be far
+    /// off: a folder holding nothing local is listed only when it is next
+    /// opened, and a program that opens the file by its path does not open
+    /// the folder. So, unlike a look at a folder a window shows, one Windows
+    /// is to list when it is next read is listed too. One look per folder at
+    /// a time.
+    /// </summary>
+    private void LookAgainAtFolderOf(string remotePath)
+    {
+        var directory = FolderPollSchedule.ParentOf(remotePath);
+        if (_stopping.IsCancellationRequested || !_lookingAgain.TryAdd(directory, 0))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _log?.Invoke($"'{remotePath}' changed on the server since '{directory}' was listed; looking at it again.");
+                await LookAtNowAsync(directory, leaveToWindows: false, _stopping.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                // Stopping.
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Looking at '{directory}' again failed: {ex.Message}");
+            }
+            finally
+            {
+                _lookingAgain.TryRemove(directory, out _);
+            }
+        });
     }
 
     /// <summary>
@@ -2784,6 +2859,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly CancellationTokenSource _stopping = new();
     private int _newVersionsComing;
 
+    /// <summary>Folders looked at again because a download found a file in them changed (see <see cref="LookAgainAtFolderOf"/>).</summary>
+    private readonly ConcurrentDictionary<string, byte> _lookingAgain = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>For tests, which set the room on the disks.</summary>
     internal KeptVersions NewVersions => _keptVersions;
 
@@ -3194,13 +3272,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// Whether a local file holds the server's content: its hash, of the
     /// type the remote keeps, made by rclone, equals the server's. Null when
-    /// the remote keeps no hash or this version has none, and for a file not
-    /// all here, which reading would download.
+    /// the remote keeps no hash or this version has none, for a file not all
+    /// here, which reading would download, and for one that is not there.
     /// </summary>
     private async Task<bool?> HasServerContentAsync(string localPath, string? serverHash)
     {
         if (_capabilities.HashType is not { } hashType || serverHash is null ||
-            (!IsSimulated && (File.GetAttributes(localPath) & RecallOnDataAccessAttribute) != 0))
+            CloudPlaceholderService.AttributesOf(localPath) is not { } attributes ||
+            (!IsSimulated && (attributes & RecallOnDataAccessAttribute) != 0))
         {
             return null;
         }
@@ -3313,24 +3392,48 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// What is wrong with what the server has after an upload, or null: the
-    /// size or, where the server keeps one, the hash is not the file's. A file
-    /// written here since it was sent cannot be compared; that is a change of
-    /// its own, sent next.
+    /// size or, where the server keeps one, the hash is not the file's. The
+    /// hash of the version that was sent, where it is now: at its path, or
+    /// under the name it was renamed to meanwhile (<see cref="WhereIsSent"/>).
+    /// One deleted here since is compared by its size alone. One saved over or
+    /// written since cannot be compared, and is a change of its own, sent next
+    /// (rclone may have read either).
     /// </summary>
-    private async Task<string?> FindWhatArrivedWrongAsync(string localPath, (long Length, DateTime WriteUtc) sent, CloudItem? arrived)
+    /// <returns>What is wrong, and where the version sent is now.</returns>
+    private async Task<(string? Wrong, string? SentAt)> FindWhatArrivedWrongAsync(string localPath, LocalFileVersion sent, CloudItem? arrived)
     {
         if (arrived is null)
         {
-            return "The server took the file, but does not have it.";
+            return ("The server took the file, but does not have it.", null);
+        }
+
+        var at = WhereIsSent(localPath, sent);
+        if (at is null && File.Exists(localPath))
+        {
+            return (null, null);
         }
 
         // (A size below zero: the server has none to say, as for a Google document.)
-        var wrong = arrived.Size >= 0 && arrived.Size != sent.Length
-            ? $"What the server has is not what was sent: {arrived.Size} bytes instead of {sent.Length}."
-            : await HasServerContentAsync(localPath, arrived.Hash).ConfigureAwait(false) == false
-                ? "What the server has is not what was sent: as many bytes, but others."
-                : null;
-        return CloudPlaceholderService.LocalVersion(localPath) == sent ? wrong : null;
+        if (arrived.Size >= 0 && arrived.Size != sent.Length)
+        {
+            return ($"What the server has is not what was sent: {arrived.Size} bytes instead of {sent.Length}.", at);
+        }
+
+        return at is not null && await HasServerContentAsync(at, arrived.Hash).ConfigureAwait(false) == false && LocalFileVersion.At(at) == sent
+            ? ("What the server has is not what was sent: as many bytes, but others.", at)
+            : (null, at);
+    }
+
+    /// <summary>
+    /// Where the version that was sent is now: at its path, or under the name
+    /// it was renamed to in the drive (found by its file id, which a rename
+    /// keeps). Null when it is not there as that version: deleted, moved out,
+    /// saved over or written since.
+    /// </summary>
+    private string? WhereIsSent(string localPath, LocalFileVersion sent)
+    {
+        var at = File.Exists(localPath) ? localPath : LocalFileVersion.FindIn(_syncRootPath, sent.FileId);
+        return at is not null && LocalFileVersion.At(at) == sent ? at : null;
     }
 
     /// <summary>
@@ -3340,8 +3443,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// else is the beginning of the file. And nobody else writes a file under
     /// a conflict copy's name.
     /// </summary>
+    /// <param name="readFrom">Where the version sent is now, to compare with the server's: renamed meanwhile, it is not at its path.</param>
     private async Task<bool> IsOwnUploadAsync(
-        string localPath, string relative, (long Length, DateTime WriteUtc) sent, CloudItem arrived, CancellationToken cancellationToken)
+        string localPath, string readFrom, string relative, (long Length, DateTime WriteUtc) sent, CloudItem arrived, CancellationToken cancellationToken)
     {
         if (ConflictCopies.IsConflictCopy(Path.GetFileName(localPath)))
         {
@@ -3354,7 +3458,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         return arrived.Size >= 0 && arrived.Size < sent.Length &&
-               await IsBeginningOfAsync(localPath, relative, arrived.Size, cancellationToken).ConfigureAwait(false);
+               await IsBeginningOfAsync(readFrom, relative, arrived.Size, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -3451,11 +3555,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// checks the server itself before sending, and the server wins there
     /// too), or an upload or rename that landed around when the listing was
     /// taken. That is not a conflict, just a listing that may predate the change.
+    /// So is a version a restarted download took from the server around then
+    /// (<see cref="SyncRootConnection.VersionRecordedAt"/>): the listing can
+    /// have the one before, which would put that back.
     /// </summary>
     private bool IsOwnChangeInFlight(string localPath, string remotePath, DateTimeOffset listedAt) =>
         _changes.HasChangeFor(localPath) ||
         _beingSent.ContainsKey(localPath) ||
-        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2));
+        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2)) ||
+        (_connection?.VersionRecordedAt(remotePath) is { } recordedAt && recordedAt >= listedAt - TimeSpan.FromSeconds(2));
 
     /// <summary>
     /// True when the local file holds something the server does not have: a
@@ -4376,7 +4484,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// not been written since (the platform clears in-sync on every rename,
     /// which would otherwise make it look edited and get it downloaded and
     /// uploaded again). An item that had local changes keeps waiting for its
-    /// upload.
+    /// upload, unless those were sent while it was renamed: its upload ended
+    /// with the file under its new name (<see cref="_sentWhileRenamed"/>), and
+    /// it is still the version sent, under its old name, which the server has
+    /// just taken off.
     /// </summary>
     private void UpdateRenamedPlaceholder(string localPath, string identityPath, SyncRootConnection.RenameSource? source)
     {
@@ -4396,6 +4507,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (unchanged)
         {
             _placeholders.MarkInSync(localPath, identity);
+        }
+        else if (record is { IsDirectory: false, FileId: not 0 } &&
+                 _sentWhileRenamed.TryRemove(record.FileId, out var sent) &&
+                 _placeholders.MarkInSync(localPath, identity, sent.Length, sent))
+        {
+            _log?.Invoke($"'{identityPath}' was sent as it is while it was renamed: in sync under its new name.");
         }
         else
         {
@@ -4602,7 +4719,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var info = new FileInfo(localPath);
-        var sent = (Length: info.Length, WriteUtc: info.LastWriteTimeUtc);
+        var version = LocalFileVersion.At(localPath) ?? new LocalFileVersion(0, info.Length, info.LastWriteTimeUtc);
         var relative = Path.GetRelativePath(_syncRootPath, localPath).Replace('\\', '/');
         var record = _store.GetByLocalPath(localPath);
 
@@ -4648,15 +4765,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
         var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+
+        // The version this is about: the file as it is now, then as each try
+        // opens it. It can be renamed, deleted or saved over while it is sent,
+        // so what the server has is compared with this one, not with whatever
+        // is at the path by then.
+        var sent = version;
+        var opened = false;
         var upload = new ServerChange(
             $"'{relative}'",
             [
                 new Guard(
                     relative,
                     Before: Expect.Row(record is { IsDirectory: false } ? record : null).Or(Expect.Nothing),
-                    After: Expect.Where("this PC's version", (found, _) => HoldsLocalContentAsync(localPath, info, found, hadIt: record is not null))),
+                    After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, opened, record, found))),
             ],
-            ct => Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer)))
+            ct => Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer), v => (sent, opened) = (v, true)))
         {
             Resends = Resends,
             IsLost = ex => ex is UploadFailedException { Answered: false },
@@ -4674,9 +4798,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (result.Outcome == ServerChangeOutcome.Made)
             {
                 (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
-                if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
+                if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is ({ } wrong, var sentAt))
                 {
-                    if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))
+                    if (arrived is not null && await IsOwnUploadAsync(localPath, sentAt ?? localPath, relative, sent.SizeAndTime, arrived, cancellationToken).ConfigureAwait(false))
                     {
                         RememberOwnUpload(localPath, relative, record, state, arrived);
                     }
@@ -4693,25 +4817,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             throw;
         }
 
-        if (result.Outcome != ServerChangeOutcome.Made)
+        if (result.Outcome == ServerChangeOutcome.Conflict)
         {
             _transfers.Drop(transfer);
-            await KeepBothAsync(localPath, relative, record, state, sent, result, cancellationToken).ConfigureAwait(false);
+            await KeepBothAsync(localPath, relative, record, state, result, cancellationToken).ConfigureAwait(false);
             return false;
         }
 
-        _transfers.Done(transfer);
+        // On the server already, before anything was sent (the same edit made
+        // on another PC, or an upload whose answer never came): recorded as
+        // if it had been sent now.
+        var alreadyThere = result.Outcome == ServerChangeOutcome.AlreadyMade;
+        if (alreadyThere)
+        {
+            arrived = result.Seen.GetValueOrDefault(relative);
+            _transfers.Drop(transfer);
+        }
+        else
+        {
+            _transfers.Done(transfer);
+        }
 
         // Most remotes stamp their own modification time on upload, so the
         // local one would read as a server-side change. The file's own size
         // and time as sent are kept beside the server's: what an edit is told
-        // by from now on. Taken before the upload, so a write during it still
-        // counts as an edit.
+        // by from now on. Under the name it was sent as, even if it was
+        // renamed or deleted here meanwhile: that change is sent next, and
+        // the server has the file under this name until then (Nextcloud
+        // records it so too, with the inode its discovery saw).
         _store.UpsertFile(
             remotePath: relative,
             localPath: localPath,
             fileIdentity: relative,
-            fileId: state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
+            fileId: sent.FileId != 0 ? sent.FileId : state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
             isPlaceholder: true,
             isDirectory: false,
             size: arrived?.Size ?? sent.Length,
@@ -4721,38 +4859,76 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localWriteUtc: sent.WriteUtc,
             hash: arrived?.Hash);
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
-        RememberSyncedState(localPath);
+        RememberSyncedState(localPath, sent);
         ClearState(localPath);
 
-        _log?.Invoke($"Uploaded '{relative}' ({info.Length} bytes) to {fs}{remoteDirectory}.");
+        _log?.Invoke(alreadyThere
+            ? $"'{relative}' is on the server already, with the same content: nothing to send."
+            : $"Uploaded '{relative}' ({sent.Length} bytes) to {fs}{remoteDirectory}.");
 
         if (!IsSimulated)
         {
-            // Decided by the file, not the store: a plain file can take a
-            // known placeholder's place (an editor saving through a temp file).
-            var identity = CloudPlaceholderService.BuildFileIdentity(relative);
-            if (state.IsPlaceholder)
-            {
-                // With the file's size: the platform's own record of it is
-                // what Free up space later downloads back, and an edit in
-                // place does not change it (EditedPlaceholderContractTest).
-                // The size it has now, not as sent: a write since then is
-                // uploaded next, and must not be given a size it no longer has.
-                _placeholders.MarkInSync(localPath, identity, new FileInfo(localPath).Length);
-            }
-            else
-            {
-                _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true);
-            }
+            MarkSent(localPath, relative, state.IsPlaceholder, sent);
+        }
 
+        return !alreadyThere;
+    }
+
+    /// <summary>
+    /// Once the server has it: the file is marked in sync, or made a placeholder (as
+    /// Nextcloud does after each upload), if it is still the version that was
+    /// sent, checked through the handle that marks it. One renamed or deleted
+    /// meanwhile is left as it is: the rename or delete was reported, and its
+    /// own step goes next. One saved over or written since was not sent: it
+    /// is never marked, and is sent next (Nextcloud's "another sync needed").
+    /// </summary>
+    /// <param name="wasPlaceholder">
+    /// Decided by the file, not the store: a plain file can take a known
+    /// placeholder's place (an editor saving through a temp file).
+    /// </param>
+    private void MarkSent(string localPath, string relative, bool wasPlaceholder, LocalFileVersion sent)
+    {
+        var identity = CloudPlaceholderService.BuildFileIdentity(relative);
+
+        // With the file's size: the platform's own record of it is what Free
+        // up space later downloads back, and an edit in place does not change
+        // it (EditedPlaceholderContractTest).
+        var marked = wasPlaceholder
+            ? _placeholders.MarkInSync(localPath, identity, sent.Length, unchangedFrom: sent)
+            : _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true, unchangedFrom: sent);
+        if (marked)
+        {
             // Free up space was asked for while this was still to be sent.
-            if ((File.GetAttributes(localPath) & UnpinnedAttribute) != 0)
+            if (CloudPlaceholderService.AttributesOf(localPath) is { } attributes && (attributes & UnpinnedAttribute) != 0)
             {
                 ApplyPinState(localPath, keepLocal: false);
             }
         }
+        else if (LocalFileVersion.At(localPath) is not { } there)
+        {
+            // Renamed or deleted while it was sent. Renamed in the drive, it
+            // is in sync under its new name once the rename reaches the server.
+            if (sent.FileId != 0 && WhereIsSent(localPath, sent) is not null)
+            {
+                _sentWhileRenamed[sent.FileId] = sent;
+            }
 
-        return true;
+            // A file that was no placeholder has only the file watcher to
+            // report that, which leaves out a file the store has as one, as
+            // it has since the upload: a delete it reports only now would be
+            // lost. A rename it still reports, by the file, and this delete
+            // then finds nothing.
+            if (!wasPlaceholder && !_changes.IsPendingAt(localPath))
+            {
+                _changes.Deleted(localPath, relative, sent.FileId, isDirectory: false, sent.SizeAndTime);
+            }
+        }
+        else if (there != sent)
+        {
+            _log?.Invoke($"'{relative}' changed while it was sent; it is sent again.");
+            _changes.Changed(localPath);
+            _itemStates.WaitingToUpload(localPath);
+        }
     }
 
     /// <summary>
@@ -4760,29 +4936,45 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// modification time, to within the remote's precision. Never on a
     /// remote that keeps no file times: its times are its own upload times.
     /// </summary>
-    private bool SameAsServer(FileInfo local, CloudItem server) =>
+    private bool SameAsServer(LocalFileVersion local, CloudItem server) =>
         _capabilities.KeepsFileTimes &&
         local.Length == server.Size &&
         server.ModifiedTime is { } serverTime &&
-        (serverTime.UtcDateTime - local.LastWriteTimeUtc).Duration() < _capabilities.TimeTolerance;
+        (serverTime.UtcDateTime - local.WriteUtc).Duration() < _capabilities.TimeTolerance;
 
     /// <summary>
-    /// The server's item is this PC's file: the same content hash, where the
-    /// remote keeps one. Without one, the same size and time
-    /// (<see cref="SameAsServer"/>), and only for a file this client did not
-    /// have before (both sides added it): an edit made here and one made
-    /// elsewhere can well have the same size, and the same second.
+    /// The server's item is the version of a file this PC sends: the same
+    /// content hash, where the remote keeps one and that version is still here
+    /// (<see cref="WhereIsSent"/>). Else the same size and time, where that
+    /// surely tells: for a file this client did not have before (both sides
+    /// added it), or, once it was being sent (<paramref name="opened"/>), when
+    /// the server no longer has the version it had. Not for an edit before
+    /// that: one made elsewhere can well have the same size, and the same
+    /// second. Nor while the server's version is still the one last seen: an
+    /// edit that keeps the file's size and time looks like it.
     /// </summary>
-    private async ValueTask<bool> HoldsLocalContentAsync(string localPath, FileInfo local, CloudItem? found, bool hadIt) =>
-        found is { IsDirectory: false } &&
-        (await HasServerContentAsync(localPath, found.Hash).ConfigureAwait(false) ?? (!hadIt && SameAsServer(local, found)));
+    private async ValueTask<bool> HoldsVersionAsync(string localPath, LocalFileVersion version, bool opened, FileRecord? record, CloudItem? found)
+    {
+        if (found is not { IsDirectory: false })
+        {
+            return false;
+        }
+
+        if (WhereIsSent(localPath, version) is { } at &&
+            await HasServerContentAsync(at, found.Hash).ConfigureAwait(false) is { } same &&
+            LocalFileVersion.At(at) == version)
+        {
+            return same;
+        }
+
+        return SameAsServer(version, found) && (record is null || (opened && ServerMovedOn(record, found)));
+    }
 
     /// <summary>
-    /// An upload found something other than the version it was to replace.
-    /// This PC's content already: recorded as in sync, nothing sent. Anything
-    /// else is another device's, and both are kept: a folder keeps the name
-    /// and the file is kept under its conflict name; a file takes the name,
-    /// and this PC's version is kept as a conflict copy (see
+    /// An upload found something other than the version it was to replace, and
+    /// not this PC's either: another device's. Both are kept: a folder keeps
+    /// the name and the file is kept under its conflict name; a file takes the
+    /// name, and this PC's version is kept as a conflict copy (see
     /// <see cref="ApplyServerVersionAsync"/>), each sent as a file of its own.
     /// A file this client never saw gets its row only once its version is in
     /// place: a row left with a version the client did not keep would let the
@@ -4793,19 +4985,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string relative,
         FileRecord? record,
         PlaceholderState state,
-        (long Length, DateTime WriteUtc) sent,
         ServerChangeResult result,
         CancellationToken cancellationToken)
     {
-        if (result.Seen.GetValueOrDefault(relative) is not { } found)
+        // Renamed or deleted here meanwhile: that change was recorded, and
+        // goes next, with what the server has then looked at first.
+        if (result.Seen.GetValueOrDefault(relative) is not { } found || !File.Exists(localPath))
         {
-            return;
-        }
-
-        if (result.Outcome == ServerChangeOutcome.AlreadyMade)
-        {
-            TakeAsInSync(localPath, relative, found.Size, found.ModifiedTime, found.Hash, sent);
-            ClearState(localPath);
             return;
         }
 

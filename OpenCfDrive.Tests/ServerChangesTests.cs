@@ -275,6 +275,35 @@ public sealed class ServerChangesTests
         Assert.Contains(_log, line => line.Contains("was lost on its way and is sent again"));
     }
 
+    /// <summary>
+    /// Lost on its way, but the server has it: it was made now, and only its
+    /// answer was lost. It is not sent again, and not taken for one made
+    /// before (the caller records what it sent).
+    /// </summary>
+    [Fact]
+    public async Task AChangeLostOnItsWayThatTheServerHas_IsMade()
+    {
+        var old = ServerFile("a.txt", 3, "old");
+        _server["a.txt"] = old;
+        var sent = ServerFile("a.txt", 5, "new");
+        var tries = 0;
+        var upload = Upload(Version(old), sent, () =>
+        {
+            tries++;
+            _server["a.txt"] = sent;
+            throw new UploadFailedException("connection broke", answered: false);
+        }) with
+        {
+            Resends = 2,
+            IsLost = ex => ex is UploadFailedException { Answered: false },
+        };
+
+        var result = await New().MakeAsync(upload);
+
+        Assert.Equal(ServerChangeOutcome.Made, result.Outcome);
+        Assert.Equal(1, tries);
+    }
+
     [Fact]
     public async Task AnUnreachableServer_IsNotLookedAtAgain()
     {
