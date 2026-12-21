@@ -3381,11 +3381,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// checks the server itself before sending, and the server wins there
     /// too), or an upload or rename that landed around when the listing was
     /// taken. That is not a conflict, just a listing that may predate the change.
+    /// So is a version a restarted download took from the server around then
+    /// (<see cref="SyncRootConnection.VersionRecordedAt"/>): the listing can
+    /// have the one before, which would put that back.
     /// </summary>
     private bool IsOwnChangeInFlight(string localPath, string remotePath, DateTimeOffset listedAt) =>
         _changes.HasChangeFor(localPath) ||
         _beingSent.ContainsKey(localPath) ||
-        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2));
+        (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2)) ||
+        (_connection?.VersionRecordedAt(remotePath) is { } recordedAt && recordedAt >= listedAt - TimeSpan.FromSeconds(2));
 
     /// <summary>
     /// True when the local file holds something the server does not have: a

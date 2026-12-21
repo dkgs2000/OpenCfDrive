@@ -92,6 +92,13 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ConcurrentDictionary<string, int> _restarts =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // Server path -> when a restarted download last recorded the server's
+    // version of it (Restart; see VersionRecordedAt).
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _versionRecordedAt =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly object _restartGate = new();
+
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
     private string _syncRootPath = string.Empty;
@@ -237,6 +244,15 @@ public sealed class SyncRootConnection : IDisposable
     public int ActiveDownloads => _hydratingPaths.Count;
 
     /// <summary>
+    /// When a download restarted as the server's newer version last recorded
+    /// that version for the file (<see cref="Restart"/>); null when none did.
+    /// A listing asked for before then can have the version before, and must
+    /// not take it for a server change.
+    /// </summary>
+    public DateTimeOffset? VersionRecordedAt(string remotePath) =>
+        _versionRecordedAt.TryGetValue(remotePath, out var at) ? at : null;
+
+    /// <summary>
     /// Raised on the callback thread after a directory was listed from the
     /// remote and the platform received its new entries. Handlers must not
     /// block: the shell is still waiting for the enumeration to finish.
@@ -358,7 +374,6 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             var normalizedPath = Marshal.PtrToStringUni(info.NormalizedPath) ?? string.Empty;
-            var storePath = remotePath;
 
             // Renamed or moved here, or inside a folder that was: where the
             // server has it depends on whether that move has reached it.
@@ -371,6 +386,8 @@ public sealed class SyncRootConnection : IDisposable
                     return;
                 }
 
+                // Also the file's row: another path than the placeholder's
+                // only once the move re-keyed the row there.
                 remotePath = download.RemotePath;
             }
 
@@ -395,11 +412,11 @@ public sealed class SyncRootConnection : IDisposable
                     _log?.Invoke($"  optional range {fetch.OptionalFileOffset}+{fetch.OptionalLength} deferred.");
                 }
 
-                TransferRange(info, remotePath, storePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+                TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
             }
             catch (ServerFileChangedException changed)
             {
-                restarted = Restart(info, storePath, guardKey, changed);
+                restarted = Restart(info, remotePath, guardKey, changed);
                 if (!restarted)
                 {
                     DownloadFailed?.Invoke(guardKey, changed);
@@ -496,10 +513,9 @@ public sealed class SyncRootConnection : IDisposable
     /// fails with <see cref="ServerFileChangedException"/>, and the download
     /// is restarted as it (<see cref="Restart"/>).
     /// </summary>
-    /// <param name="storePath">The file's path in the store (<paramref name="remotePath"/> is where the server has it now).</param>
     private void TransferRange(
         CF_CALLBACK_INFO info,
-        string remotePath, string storePath, string localPath,
+        string remotePath, string localPath,
         long offset,
         long length,
         ref long delivered,
@@ -516,7 +532,7 @@ public sealed class SyncRootConnection : IDisposable
                 remotePath,
                 offset,
                 length,
-                check: served => CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(storePath), served))
+                check: served => CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(remotePath), served))
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();
@@ -572,7 +588,7 @@ public sealed class SyncRootConnection : IDisposable
     /// when a listing finds the change just before such a write.
     /// </summary>
     /// <returns>False when it could not be restarted (Windows refused, or the server had yet another version each time): the request then fails, and its folder is listed again.</returns>
-    private bool Restart(CF_CALLBACK_INFO info, string storePath, string localPath, ServerFileChangedException changed)
+    private bool Restart(CF_CALLBACK_INFO info, string remotePath, string localPath, ServerFileChangedException changed)
     {
         if (_restarts.AddOrUpdate(localPath, 1, (_, count) => count + 1) > MaxRestarts)
         {
@@ -583,11 +599,26 @@ public sealed class SyncRootConnection : IDisposable
         var size = changed.Served.Size ?? changed.ExpectedSize;
         var modified = changed.Served.Modified;
 
+        // One at a time: a restart that fails puts back what it found, which
+        // must not be from before another one's (requests for one file at once).
+        lock (_restartGate)
+        {
+            return RestartInTurn(info, remotePath, localPath, changed, size, modified);
+        }
+    }
+
+    private bool RestartInTurn(
+        CF_CALLBACK_INFO info, string remotePath, string localPath, ServerFileChangedException changed, long size, DateTimeOffset? modified)
+    {
         // Recorded first: Windows asks again as soon as the restart is made,
         // and that request is checked against it (CheckVersion). No hash:
         // rclone's answer has none; the next listing that has one sets it.
-        var before = _store.GetByRemotePath(storePath);
-        _store.UpdateRemoteMetadata(storePath, size, modified, dehydrated: false);
+        // And when: a listing asked for before it has the version before
+        // (VersionRecordedAt).
+        var before = _store.GetByRemotePath(remotePath);
+        var recordedBefore = _versionRecordedAt.TryGetValue(remotePath, out var earlier) ? earlier : (DateTimeOffset?)null;
+        _versionRecordedAt[remotePath] = DateTimeOffset.UtcNow;
+        _store.UpdateRemoteMetadata(remotePath, size, modified, dehydrated: false);
 
         var metadata = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
         try
@@ -625,6 +656,15 @@ public sealed class SyncRootConnection : IDisposable
                     _store.RestoreVersions(before);
                 }
 
+                if (recordedBefore is { } then)
+                {
+                    _versionRecordedAt[remotePath] = then;
+                }
+                else
+                {
+                    _versionRecordedAt.TryRemove(remotePath, out _);
+                }
+
                 return false;
             }
         }
@@ -642,7 +682,7 @@ public sealed class SyncRootConnection : IDisposable
         {
             try
             {
-                _store.RecordLocalVersion(storePath, size, File.GetLastWriteTimeUtc(localPath));
+                _store.RecordLocalVersion(remotePath, size, File.GetLastWriteTimeUtc(localPath));
             }
             catch (Exception ex)
             {

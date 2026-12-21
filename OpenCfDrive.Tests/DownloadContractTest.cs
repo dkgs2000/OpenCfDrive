@@ -180,6 +180,7 @@ public class DownloadContractTest(ITestOutputHelper output)
 
         using var server = new OneByteServer(() => Task.CompletedTask, body: Encoding.UTF8.GetBytes(now), lastModified: ChangedAt);
         using var drive = new Drive(output, server, prepareDownload: null, size: listed.Length, recorded: Listed);
+        var asked = DateTimeOffset.UtcNow;
 
         var read = drive.Read("a.txt");
 
@@ -201,6 +202,41 @@ public class DownloadContractTest(ITestOutputHelper output)
         Assert.Equal(((long)now.Length, ChangedAt), (row.Size, DateTimeOffset.Parse(row.ModifiedUtc!, CultureInfo.InvariantCulture)));
         Assert.Null(row.Hash);
         Assert.Null(row.LocalSize);
+
+        // A listing asked for before this is not to take the version it had for a change.
+        Assert.True(drive.Connection.VersionRecordedAt("old.txt") >= asked, "The time the version was recorded is not kept.");
+    }
+
+    /// <summary>
+    /// A file whose folder was moved here, once the move reached the server
+    /// and re-keyed its row, is read from where the move put it: its version
+    /// is checked against, and recorded in, that row, not the path its
+    /// placeholder still names (where no row is left).
+    /// </summary>
+    [SkippableFact]
+    public void AFileWhoseRowMovedWithItsFolder_IsCheckedAgainstThatRow()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        using var server = new OneByteServer(() => Task.CompletedTask, body: "y"u8.ToArray(), lastModified: ChangedAt);
+        using var drive = new Drive(
+            output,
+            server,
+            prepareDownload: _ => new SyncRootConnection.DownloadSource("moved/old.txt", null));
+        drive.Store.UpsertFile("moved/old.txt", drive.PathOf("a.txt"), "moved/old.txt", 0, isPlaceholder: true, isDirectory: false, 1, Listed);
+
+        // Rewritten at the same size: only the row's time tells.
+        Assert.Equal("y", drive.Read("a.txt"));
+
+        drive.AssertNoFailures();
+        Assert.Equal(2, server.Requests.Count);
+        Assert.All(server.Requests, request => Assert.Contains("moved/old.txt", request));
+        var row = drive.Store.GetByRemotePath("moved/old.txt")!;
+        Assert.Equal((1L, ChangedAt), (row.Size, DateTimeOffset.Parse(row.ModifiedUtc!, CultureInfo.InvariantCulture)));
+        Assert.Null(drive.Store.GetByRemotePath("old.txt"));
+        Assert.NotNull(drive.Connection.VersionRecordedAt("moved/old.txt"));
     }
 
     /// <summary>The version the placeholder describes (its time as rclone gives it) is downloaded at once, with nothing restarted or recorded.</summary>
@@ -220,6 +256,7 @@ public class DownloadContractTest(ITestOutputHelper output)
         Assert.Single(server.Requests);
         Assert.Equal(Listed.UtcDateTime, File.GetLastWriteTimeUtc(drive.PathOf("a.txt")));
         Assert.Null(drive.Store.GetByRemotePath("old.txt")!.LocalSize);
+        Assert.Null(drive.Connection.VersionRecordedAt("old.txt"));
     }
 
     /// <summary>
