@@ -149,6 +149,45 @@ public class DownloadContractTest(ITestOutputHelper output)
             $"Only {drive.Connection.ProgressReports} progress report(s) were made; expected at least {expected} as bytes arrived.");
     }
 
+    /// <summary>
+    /// A file that grew on the server since its folder was listed is not
+    /// handed to the reading program cut to the size its placeholder has:
+    /// the download fails, nothing of it is kept, and once the request is
+    /// answered the connection says the file changed there, by the server
+    /// path it read (the engine then looks at its folder again).
+    /// </summary>
+    [SkippableFact]
+    public void AFileThatGrewOnTheServer_IsNotHandedOverCut()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var changed = new ConcurrentQueue<string>();
+        var failures = new ConcurrentQueue<Exception>();
+        using var raised = new SemaphoreSlim(0);
+        using var server = new OneByteServer(() => Task.CompletedTask, body: "zz"u8.ToArray());
+        using var drive = new Drive(output, server, prepareDownload: null);
+        drive.Connection.DownloadFailed += (_, ex) => failures.Enqueue(ex);
+        drive.Connection.ServerFileChanged += remotePath =>
+        {
+            changed.Enqueue(remotePath);
+            raised.Release();
+        };
+
+        var read = drive.Read("a.txt");
+
+        // cmd's type reports the failure but exits 0.
+        Assert.Equal("", read.Trim());
+        Assert.NotEmpty(server.Requests);
+        Assert.True(raised.Wait(TimeSpan.FromSeconds(30)), "The changed file was never announced.");
+        Assert.Equal("old.txt", Assert.Single(changed.Distinct()));
+        Assert.NotEmpty(failures);
+        Assert.All(failures, ex => Assert.IsType<ServerFileChangedException>(ex));
+        Assert.True(File.Exists(drive.PathOf("a.txt")));
+        Assert.False(CloudPlaceholderService.HasLocalData(drive.PathOf("a.txt")), "Bytes of the other version were kept.");
+    }
+
     /// <summary>A sync root with one online-only file, a.txt, whose placeholder names "old.txt".</summary>
     private sealed class Drive : IDisposable
     {

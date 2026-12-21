@@ -12,9 +12,10 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// optionally a <paramref name="chunkSize"/> at a time with a
 /// <paramref name="pause"/> between pieces, for slow large downloads. A range
 /// request gets just that range (206), as rclone's server answers: Windows can
-/// ask for a large file in several ranges. Each connection is answered on its
-/// own, and one the client closes early (it has the range it wanted) does not
-/// stop the next.
+/// ask for a large file in several ranges (<c>ignoreRange</c>: the whole body,
+/// 200, as a server that does not do ranges answers). Each connection is
+/// answered on its own, and one the client closes early (it has the range it
+/// wanted) does not stop the next.
 /// </summary>
 internal sealed class OneByteServer : IDisposable
 {
@@ -27,14 +28,17 @@ internal sealed class OneByteServer : IDisposable
     private readonly byte[] _body;
     private readonly int _chunkSize;
     private readonly TimeSpan? _pause;
+    private readonly bool _ignoreRange;
 
     public OneByteServer(
         Func<Task> beforeAnswer,
         bool fail = false,
         byte[]? body = null,
         int chunkSize = 0,
-        TimeSpan? pause = null)
+        TimeSpan? pause = null,
+        bool ignoreRange = false)
     {
+        _ignoreRange = ignoreRange;
         _beforeAnswer = beforeAnswer;
         _fail = fail;
         _body = body ?? "z"u8.ToArray();
@@ -99,7 +103,7 @@ internal sealed class OneByteServer : IDisposable
                 // The range asked for, else the whole body.
                 var (start, end, status) = (0L, _body.Length - 1L, "200 OK");
                 var range = RangeHeader.Match(text);
-                if (range.Success && _body.Length > 0)
+                if (range.Success && _body.Length > 0 && !_ignoreRange)
                 {
                     start = Math.Min(long.Parse(range.Groups[1].Value), _body.Length - 1L);
                     end = range.Groups[2].Value.Length > 0 ? Math.Min(long.Parse(range.Groups[2].Value), _body.Length - 1L) : _body.Length - 1L;

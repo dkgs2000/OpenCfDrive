@@ -213,6 +213,14 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>A download failed; <see cref="DownloadEnded"/> follows.</summary>
     public event Action<string, Exception>? DownloadFailed;
 
+    /// <summary>
+    /// A download failed because the server has another version of the file
+    /// than its placeholder describes (<see cref="ServerFileChangedException"/>),
+    /// with the server path it was read from. Raised on the callback thread
+    /// once the request was answered: handlers must not block.
+    /// </summary>
+    public event Action<string>? ServerFileChanged;
+
     /// <summary>The files being downloaded now.</summary>
     public int ActiveDownloads => _hydratingPaths.Count;
 
@@ -416,6 +424,20 @@ public sealed class SyncRootConnection : IDisposable
             {
                 // ignored: never throw across the native boundary
             }
+
+            // Once the request is answered, so what this sets off does not
+            // meet the download still running.
+            if (ex is ServerFileChangedException changed)
+            {
+                try
+                {
+                    ServerFileChanged?.Invoke(changed.RemotePath);
+                }
+                catch
+                {
+                    // ignored: never throw across the native boundary
+                }
+            }
         }
         finally
         {
@@ -435,6 +457,12 @@ public sealed class SyncRootConnection : IDisposable
     ///     is rejected with ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017C).
     /// <paramref name="delivered"/> counts the bytes the platform accepted.
     /// <paramref name="hold"/> is let go once the server is sending.
+    /// Only bytes of the version the placeholder describes are sent: a file
+    /// that has another size on the server now (changed there since its
+    /// folder was last listed) fails with <see cref="ServerFileChangedException"/>
+    /// before any are. Its bytes would otherwise be taken for the whole file,
+    /// cut to the old size when it grew, and the file marked downloaded and
+    /// in sync with them.
     /// </summary>
     private void TransferRange(
         CF_CALLBACK_INFO info,
@@ -450,7 +478,7 @@ public sealed class SyncRootConnection : IDisposable
         }
 
         using var source = _serve
-            .OpenRangeAsync(remotePath, offset, length)
+            .OpenRangeAsync(remotePath, offset, length, expectedSize: info.FileSize)
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();

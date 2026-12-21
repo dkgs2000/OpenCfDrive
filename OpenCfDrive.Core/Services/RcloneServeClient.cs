@@ -51,11 +51,20 @@ public sealed class RcloneServeClient : IDisposable
     /// When the server ignores Range and returns 200 the stream is advanced
     /// manually so callers always observe the requested window.
     /// </summary>
+    /// <param name="expectedSize">
+    /// The size of the version the caller is reading, when it must be that
+    /// one: a file of another size there is another version, and
+    /// <see cref="ServerFileChangedException"/> is thrown before any of its
+    /// bytes are read. rclone gives the size the file has now with every
+    /// answer (the total of Content-Range, or Content-Length without a
+    /// range); an answer without one is not checked.
+    /// </param>
     public async Task<Stream> OpenRangeAsync(
         string remoteRelativePath,
         long offset,
         long length,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long? expectedSize = null)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, BuildUri(remoteRelativePath));
         if (offset > 0 || length >= 0)
@@ -72,9 +81,18 @@ public sealed class RcloneServeClient : IDisposable
 
         response.EnsureSuccessStatusCode();
 
+        var partial = response.StatusCode == HttpStatusCode.PartialContent;
+        if (expectedSize is { } expected &&
+            (partial ? response.Content.Headers.ContentRange?.Length : response.Content.Headers.ContentLength) is { } size &&
+            size != expected)
+        {
+            response.Dispose();
+            throw new ServerFileChangedException(remoteRelativePath, expected, size);
+        }
+
         var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
 
-        if (response.StatusCode == HttpStatusCode.PartialContent)
+        if (partial)
         {
             return new LengthLimitedStream(stream, length, CountBytes);
         }

@@ -107,6 +107,36 @@ public class RcloneContractTests
     }
 
     /// <summary>
+    /// rclone tells the size a file has now with every range it serves (the
+    /// total of Content-Range), and serves the first bytes of whatever version
+    /// is there: a read held to the version a placeholder describes fails on
+    /// a file that grew since, instead of getting the new one cut short.
+    /// </summary>
+    [SkippableFact]
+    public void RcServe_TellsTheSizeTheFileHasNow_WithEveryRange()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]>
+        {
+            ["alpha.txt"] = "v1"u8.ToArray(),
+        });
+
+        using var serve = new RcloneServeClient(env.RcUrl, env.RemoteSpec);
+        using (var first = serve.OpenRangeAsync("alpha.txt", 0, 2, expectedSize: 2).GetAwaiter().GetResult())
+        using (var reader = new StreamReader(first))
+        {
+            Assert.Equal("v1", reader.ReadToEnd());
+        }
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "alpha.txt", "version-two"u8.ToArray());
+
+        var changed = Assert.Throws<ServerFileChangedException>(
+            () => serve.OpenRangeAsync("alpha.txt", 0, 2, expectedSize: 2).GetAwaiter().GetResult());
+        Assert.Equal(11, changed.ServerSize);
+    }
+
+    /// <summary>
     /// A drive whose remote has a path ("remote:folder") downloads through the
     /// remote's root, the path in the URL: rclone never opens the folder
     /// itself as a root, which some servers answer with a redirect it refuses.

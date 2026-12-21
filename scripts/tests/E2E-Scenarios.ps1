@@ -1164,6 +1164,32 @@ function Get-E2EScenarios {
             }
         }
 
+        # A file that grew on the server since its folder was listed: a read of
+        # it fails instead of giving the new version cut to the old size, and
+        # the drive lists its folder at once, so the next read gets all of it.
+        # The folder holds nothing local, so the sync run before marks it to
+        # be listed only when it is next opened, and nothing here opens it:
+        # only the drive's own listing can bring the new size. The failed
+        # read can be two (Defender reads a file as it is opened).
+        New-E2EScenario "S43" "a file that grew on the server is never read cut to its old size" -Budget @{ DownloadBytes = 27; Errors = 2 } -CloudOnly {
+            Set-RemoteFile "s43-dir/grows.txt" "s43-v1"
+            Wait-Local "" { Test-Local "s43-dir" } "s43-dir did not appear locally."
+            Wait-Local "s43-dir" { Test-Local "s43-dir/grows.txt" } "s43-dir\grows.txt did not appear locally."
+            Sync-Remote
+            if ((Get-LocalLength "s43-dir/grows.txt") -ne 6) { throw "s43-dir\grows.txt is not 6 bytes before the server changes it." }
+
+            Set-RemoteFile "s43-dir/grows.txt" "s43-version-two"
+            $first = try { Read-Local "s43-dir/grows.txt" } catch { $null }
+            if ($null -ne $first -and $first -ne "s43-version-two") {
+                throw "Reading s43-dir\grows.txt gave '$first': the server's new version, cut to the old size."
+            }
+
+            if (-not (Wait-ForCondition { try { (Get-LocalLength "s43-dir/grows.txt") -eq 15 } catch { $false } } -TimeoutSeconds 20)) {
+                throw "The drive did not list s43-dir again after the failed read: s43-dir\grows.txt is still $(Get-LocalLength 's43-dir/grows.txt') bytes."
+            }
+            Assert-Local "s43-dir/grows.txt" "s43-version-two"
+        }
+
         # ---------------- client side -> server ----------------
         New-E2EScenario "C01" "client adds a file" -Budget @{ Uploads = 1; Lookups = 2 } {
             Write-Local "c01.txt" "c01"
