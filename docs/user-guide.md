@@ -318,6 +318,11 @@ copy changed in the meantime. In that case:
 To resolve a conflict, delete whichever version you don't want. The copy is on
 the server too, so other devices see it.
 
+When the server doesn't allow a rename, a move or a delete (a folder you can
+only read there, say), the app tells you, and the item goes back to where it
+was: a renamed or moved one at once, a deleted one with the next look at the
+folder.
+
 Where the remote keeps content hashes (S3, Google Drive, OneDrive, Dropbox, B2
 and others), OpenCfDrive uses them to tell whether a file really changed. On
 remotes without them (plain WebDAV, FTP, SMB, SFTP and others) it goes by size
