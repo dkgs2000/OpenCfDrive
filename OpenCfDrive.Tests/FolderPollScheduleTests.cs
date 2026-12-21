@@ -19,6 +19,62 @@ public sealed class FolderPollScheduleTests
 
     private FolderPollSchedule NewSchedule() => new(Interval, Max, _clock, () => _random);
 
+    /// <summary>The folder is listed once its wait is over, as by a run.</summary>
+    private void ListedWhenDue(FolderPollSchedule schedule, string folder, string fingerprint)
+    {
+        if (schedule.WaitOf(folder) is { } wait)
+        {
+            _clock.Advance(wait * (1 + FolderPollSchedule.Jitter));
+        }
+
+        schedule.Listed(folder, fingerprint);
+    }
+
+    /// <summary>
+    /// A window open on a folder has it listed all the time. Once it is closed,
+    /// the folder is not looked at less than before it was opened.
+    /// </summary>
+    [Fact]
+    public void AFolderListedBeforeItsWaitIsOver_KeepsItsWait_CountedFromThen()
+    {
+        var schedule = NewSchedule();
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x"); // waits 2 min
+
+        for (var i = 0; i < 5; i++)
+        {
+            _clock.Advance(Interval);
+            schedule.Listed("a", "x");
+            Assert.Equal(TimeSpan.FromMinutes(2), schedule.WaitOf("a"));
+        }
+
+        var listedAt = _clock.Now;
+        Assert.Equal(TimeSpan.FromMinutes(2) - Interval / 2, FirstDue(schedule, "a") - listedAt);
+
+        schedule.Listed("a", "y");
+        Assert.Equal(Interval, schedule.WaitOf("a"));
+    }
+
+    [Fact]
+    public async Task FoldersAskedFor_AreListedThoughNotDue_AndTheOnesAboveOneThatIsGone()
+    {
+        var schedule = NewSchedule();
+        foreach (var folder in new[] { "", "a", "a/b" })
+        {
+            schedule.Listed(folder, "x");
+        }
+
+        var listed = new List<string>();
+        Assert.True(await schedule.CheckAsync(["a/b"], (folder, _) =>
+        {
+            listed.Add(folder);
+            return Task.FromResult(folder == "a/b" ? FolderCheck.NotFound : FolderCheck.Listed);
+        }));
+
+        Assert.Equal(["a/b", "a"], listed);
+    }
+
     [Fact]
     public void AFolderNeverListed_IsDue()
     {
@@ -29,7 +85,7 @@ public sealed class FolderPollScheduleTests
     public void AFirstListing_WaitsOneInterval()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         Assert.Equal(Interval, schedule.WaitOf("a"));
         Assert.False(schedule.IsDue("a"));
@@ -41,12 +97,12 @@ public sealed class FolderPollScheduleTests
     public void AListingThatComesBackTheSame_DoublesTheWait_UpToTheCap()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         var waits = new List<TimeSpan>();
         for (var i = 0; i < 8; i++)
         {
-            schedule.Listed("a", "x");
+            ListedWhenDue(schedule, "a", "x");
             waits.Add(schedule.WaitOf("a")!.Value);
         }
 
@@ -59,12 +115,12 @@ public sealed class FolderPollScheduleTests
     public void AListingThatChanged_GoesBackToTheInterval()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
         Assert.Equal(TimeSpan.FromMinutes(2), schedule.WaitOf("a"));
 
-        schedule.Listed("a", "y");
+        ListedWhenDue(schedule, "a", "y");
 
         Assert.Equal(Interval, schedule.WaitOf("a"));
     }
@@ -73,8 +129,8 @@ public sealed class FolderPollScheduleTests
     public void AListingThatFoundSomethingToDo_CountsAsChanged_EvenIfItLooksTheSame()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         schedule.Listed("a", "x", changed: true);
 
@@ -86,7 +142,7 @@ public sealed class FolderPollScheduleTests
     {
         var schedule = NewSchedule();
         _random = 0.99; // the longest spread: 33 s
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         _clock.Advance(Interval - TimeSpan.FromSeconds(1));
         Assert.True(schedule.IsDue("a"));
@@ -96,8 +152,8 @@ public sealed class FolderPollScheduleTests
     public void AFolderIsNotDue_AtTheRunBeforeTheNearestOne()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x"); // waits 1 min
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x"); // waits 1 min
 
         _clock.Advance(Interval);
         Assert.False(schedule.IsDue("a"));
@@ -113,11 +169,11 @@ public sealed class FolderPollScheduleTests
     {
         _random = random;
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x"); // waits 8 min, spread
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x"); // waits 8 min, spread
 
         var listedAt = _clock.Now;
         var due = FirstDue(schedule, "a");
@@ -133,7 +189,7 @@ public sealed class FolderPollScheduleTests
         var schedule = NewSchedule();
         for (var i = 0; i < 6; i++)
         {
-            schedule.Listed("a", "x");
+            ListedWhenDue(schedule, "a", "x");
         }
 
         Assert.Equal(TimeSpan.FromMinutes(16), schedule.WaitOf("a"));
@@ -150,9 +206,9 @@ public sealed class FolderPollScheduleTests
     public void AFolderUsedRightAfterItWasListed_IsDueOneIntervalLater()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         schedule.Touch("a");
 
@@ -177,10 +233,10 @@ public sealed class FolderPollScheduleTests
         var schedule = NewSchedule();
         for (var i = 0; i < 6; i++)
         {
-            schedule.Listed("a", "x");
+            ListedWhenDue(schedule, "a", "x");
         }
 
-        schedule.Listed("b", "x");
+        ListedWhenDue(schedule, "b", "x");
 
         schedule.MakeAllDue();
 
@@ -196,7 +252,7 @@ public sealed class FolderPollScheduleTests
     public void FolderNamesDifferingOnlyInCase_AreOneFolder()
     {
         var schedule = NewSchedule();
-        schedule.Listed("Photos/2024", "x");
+        ListedWhenDue(schedule, "Photos/2024", "x");
 
         Assert.False(schedule.IsDue("photos/2024"));
     }
@@ -205,8 +261,8 @@ public sealed class FolderPollScheduleTests
     public void Retain_ForgetsTheOthers()
     {
         var schedule = NewSchedule();
-        schedule.Listed("a", "x");
-        schedule.Listed("b", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "b", "x");
 
         schedule.Retain(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "a" });
 
@@ -219,9 +275,9 @@ public sealed class FolderPollScheduleTests
     public void CountDueWithin_CountsFoldersNeverListed_AndThoseWhoseWaitEndsInTime()
     {
         var schedule = NewSchedule();
-        schedule.Listed("soon", "x"); // 30 s
-        schedule.Listed("later", "x");
-        schedule.Listed("later", "x"); // 1 min
+        ListedWhenDue(schedule, "soon", "x"); // 30 s
+        ListedWhenDue(schedule, "later", "x");
+        ListedWhenDue(schedule, "later", "x"); // 1 min
 
         var count = schedule.CountDueWithin(["soon", "later", "never"], TimeSpan.FromSeconds(45));
 
@@ -234,8 +290,8 @@ public sealed class FolderPollScheduleTests
         var schedule = NewSchedule();
         for (var i = 0; i < 6; i++)
         {
-            schedule.Listed("", "x"); // its wait grows like any folder's: 16 min by now
-            schedule.Listed("quiet", "x");
+            ListedWhenDue(schedule, "", "x"); // its wait grows like any folder's: 16 min by now
+            ListedWhenDue(schedule, "quiet", "x");
         }
 
         Assert.Equal(TimeSpan.FromMinutes(16), schedule.WaitOf(""));
@@ -246,8 +302,8 @@ public sealed class FolderPollScheduleTests
     public void ACapBelowTheInterval_IsTheInterval()
     {
         var schedule = new FolderPollSchedule(Interval, TimeSpan.FromSeconds(5), _clock, () => 0.5);
-        schedule.Listed("a", "x");
-        schedule.Listed("a", "x");
+        ListedWhenDue(schedule, "a", "x");
+        ListedWhenDue(schedule, "a", "x");
 
         Assert.Equal(Interval, schedule.WaitOf("a"));
     }
@@ -290,7 +346,7 @@ public sealed class FolderPollScheduleTests
             var schedule = new FolderPollSchedule(Interval, cap, _clock, () => 0.999);
             for (var i = 0; i < 40; i++)
             {
-                schedule.Listed("a", "x");
+                ListedWhenDue(schedule, "a", "x");
             }
 
             Assert.Equal(cap, schedule.WaitOf("a"));
