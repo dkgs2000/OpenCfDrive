@@ -51,20 +51,18 @@ public sealed class RcloneServeClient : IDisposable
     /// When the server ignores Range and returns 200 the stream is advanced
     /// manually so callers always observe the requested window.
     /// </summary>
-    /// <param name="expectedSize">
-    /// The size of the version the caller is reading, when it must be that
-    /// one: a file of another size there is another version, and
-    /// <see cref="ServerFileChangedException"/> is thrown before any of its
-    /// bytes are read. rclone gives the size the file has now with every
-    /// answer (the total of Content-Range, or Content-Length without a
-    /// range); an answer without one is not checked.
+    /// <param name="check">
+    /// For a caller that must read one version: called with what rclone says
+    /// of the file it serves (<see cref="ServedVersion"/>) before any of its
+    /// bytes are read, and throws to refuse them. rclone does not do it
+    /// itself: it ignores If-Range, If-Match and If-Unmodified-Since.
     /// </param>
     public async Task<Stream> OpenRangeAsync(
         string remoteRelativePath,
         long offset,
         long length,
         CancellationToken cancellationToken = default,
-        long? expectedSize = null)
+        Action<ServedVersion>? check = null)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, BuildUri(remoteRelativePath));
         if (offset > 0 || length >= 0)
@@ -82,12 +80,19 @@ public sealed class RcloneServeClient : IDisposable
         response.EnsureSuccessStatusCode();
 
         var partial = response.StatusCode == HttpStatusCode.PartialContent;
-        if (expectedSize is { } expected &&
-            (partial ? response.Content.Headers.ContentRange?.Length : response.Content.Headers.ContentLength) is { } size &&
-            size != expected)
+        if (check is not null)
         {
-            response.Dispose();
-            throw new ServerFileChangedException(remoteRelativePath, expected, size);
+            try
+            {
+                check(new ServedVersion(
+                    partial ? response.Content.Headers.ContentRange?.Length : response.Content.Headers.ContentLength,
+                    response.Content.Headers.LastModified));
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
         }
 
         var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -185,3 +190,11 @@ public sealed class RcloneServeClient : IDisposable
         }
     }
 }
+
+/// <summary>
+/// What rclone says of a file as it serves it: the size it has now (the
+/// total of Content-Range, or Content-Length without a range) and its time,
+/// to the second (Last-Modified). Each is null when the answer does not
+/// give it. rclone 1.76 sends both, and no ETag or hash.
+/// </summary>
+public readonly record struct ServedVersion(long? Size, DateTimeOffset? Modified);

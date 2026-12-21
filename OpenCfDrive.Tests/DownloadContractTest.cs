@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using OpenCfDrive.Core.CloudFiles;
@@ -188,6 +189,42 @@ public class DownloadContractTest(ITestOutputHelper output)
         Assert.False(CloudPlaceholderService.HasLocalData(drive.PathOf("a.txt")), "Bytes of the other version were kept.");
     }
 
+    /// <summary>
+    /// A file rewritten on the server at the same size, told by its time
+    /// (rclone's, to the second, other than the one recorded), is handed over
+    /// when the whole file is asked for, as a program that opens it asks:
+    /// the size it was told is right. The new version is then recorded as
+    /// the one the file has, with the file as it is here (its time stays), so
+    /// it neither looks edited nor is taken for a server change. The recorded
+    /// time itself, as rclone gives it, is that version: nothing to record.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFileRewrittenAtTheSameSize_IsHandedOver_AndRecorded(bool rewritten)
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var recorded = new DateTimeOffset(2026, 12, 1, 10, 20, 30, 456, TimeSpan.Zero);
+        var there = rewritten ? new DateTimeOffset(2026, 12, 1, 10, 25, 30, TimeSpan.Zero) : recorded;
+        var changed = new ConcurrentQueue<string>();
+        using var server = new OneByteServer(() => Task.CompletedTask, lastModified: there);
+        using var drive = new Drive(output, server, prepareDownload: null, recorded: recorded);
+        drive.Connection.ServerFileChanged += changed.Enqueue;
+
+        var read = drive.Read("a.txt");
+
+        Assert.Equal("z", read.Trim());
+        Assert.Empty(changed);
+        Assert.True(CloudPlaceholderService.HasLocalData(drive.PathOf("a.txt")));
+        var row = drive.Store.GetByRemotePath("old.txt")!;
+        Assert.Equal(rewritten ? there : recorded, DateTimeOffset.Parse(row.ModifiedUtc!, CultureInfo.InvariantCulture));
+        Assert.Equal((1L, recorded.UtcDateTime), row.SyncedLocalState);
+        Assert.Equal(recorded.UtcDateTime, File.GetLastWriteTimeUtc(drive.PathOf("a.txt")));
+    }
+
     /// <summary>A sync root with one online-only file, a.txt, whose placeholder names "old.txt".</summary>
     private sealed class Drive : IDisposable
     {
@@ -197,8 +234,9 @@ public class DownloadContractTest(ITestOutputHelper output)
         private readonly RcloneServeClient _serve;
         private readonly ConcurrentQueue<string> _log = new();
 
+        /// <param name="recorded">The server's time the store records for the file's version; none when null.</param>
         public Drive(ITestOutputHelper output, OneByteServer server, SyncRootConnection.PrepareDownload? prepareDownload,
-            string name = "a.txt", string identity = "old.txt", long size = 1)
+            string name = "a.txt", string identity = "old.txt", long size = 1, DateTimeOffset? recorded = null)
         {
             _output = output;
             _root = Path.Combine(Path.GetTempPath(), "opencfdrive-download", Guid.NewGuid().ToString("N"));
@@ -210,6 +248,11 @@ public class DownloadContractTest(ITestOutputHelper output)
             var now = DateTimeOffset.UtcNow;
             var store = new SqliteMetadataStore(Path.Combine(_root, "state.db"));
             store.Initialize();
+            Store = store;
+            if (recorded is { } time)
+            {
+                store.UpsertFile(identity, PathOf(name), identity, 0, isPlaceholder: true, isDirectory: false, size, time);
+            }
             _serve = new RcloneServeClient(server.Url, "e2e:");
             Assert.True(_registrar.Register(SyncRoot, Guid.NewGuid(), Guid.NewGuid()).Success);
             Connection = new SyncRootConnection(
@@ -218,7 +261,7 @@ public class DownloadContractTest(ITestOutputHelper output)
                 _log.Enqueue,
                 listDirectory: (directory, _, _) => Task.FromResult<SyncRootConnection.DirectoryListing?>(
                     new SyncRootConnection.DirectoryListing(
-                        directory.Length == 0 ? [new PlaceholderEntry(name, false, size, now, identity)] : [],
+                        directory.Length == 0 ? [new PlaceholderEntry(name, false, size, recorded ?? now, identity)] : [],
                         Listed: true)),
                 prepareDownload: prepareDownload);
             try
@@ -238,6 +281,8 @@ public class DownloadContractTest(ITestOutputHelper output)
         public string SyncRoot { get; }
 
         public SyncRootConnection Connection { get; }
+
+        public SqliteMetadataStore Store { get; }
 
         public string PathOf(string name) => Path.Combine(SyncRoot, name);
 

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Services;
@@ -214,8 +215,8 @@ public sealed class SyncRootConnection : IDisposable
     public event Action<string, Exception>? DownloadFailed;
 
     /// <summary>
-    /// A download failed because the server has another version of the file
-    /// than its placeholder describes (<see cref="ServerFileChangedException"/>),
+    /// A download failed because the server has a version of the file that
+    /// could not be handed over (<see cref="ServerFileChangedException"/>),
     /// with the server path it was read from. Raised on the callback thread
     /// once the request was answered: handlers must not block.
     /// </summary>
@@ -310,6 +311,7 @@ public sealed class SyncRootConnection : IDisposable
         CF_CALLBACK_INFO info = default;
         CF_CALLBACK_FETCH_DATA_PARAMETERS fetch = default;
         var delivered = 0L;
+        DateTimeOffset? newer = null;
         DownloadSource? download = null;
         var askedForHere = false;
         try
@@ -381,7 +383,7 @@ public sealed class SyncRootConnection : IDisposable
                     _log?.Invoke($"  optional range {fetch.OptionalFileOffset}+{fetch.OptionalLength} deferred.");
                 }
 
-                TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+                newer = TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
             }
             catch (Exception ex)
             {
@@ -395,6 +397,10 @@ public sealed class SyncRootConnection : IDisposable
 
             _server?.Succeeded();
             _store.MarkHydrated(remotePath);
+            if (newer is { } modified)
+            {
+                RecordNewerVersion(remotePath, modified);
+            }
         }
         catch (Exception ex)
         {
@@ -457,14 +463,12 @@ public sealed class SyncRootConnection : IDisposable
     ///     is rejected with ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017C).
     /// <paramref name="delivered"/> counts the bytes the platform accepted.
     /// <paramref name="hold"/> is let go once the server is sending.
-    /// Only bytes of the version the placeholder describes are sent: a file
-    /// that has another size on the server now (changed there since its
-    /// folder was last listed) fails with <see cref="ServerFileChangedException"/>
-    /// before any are. Its bytes would otherwise be taken for the whole file,
-    /// cut to the old size when it grew, and the file marked downloaded and
-    /// in sync with them.
+    /// What the server has is checked before any byte is sent
+    /// (<see cref="CheckVersion"/>): a version that cannot be handed over
+    /// fails with <see cref="ServerFileChangedException"/>.
     /// </summary>
-    private void TransferRange(
+    /// <returns>The time of a newer version than the recorded one that was handed over, to be recorded; null when it was the recorded one.</returns>
+    private DateTimeOffset? TransferRange(
         CF_CALLBACK_INFO info,
         string remotePath, string localPath,
         long offset,
@@ -474,15 +478,95 @@ public sealed class SyncRootConnection : IDisposable
     {
         if (length <= 0)
         {
-            return;
+            return null;
         }
 
+        var placeholderSize = info.FileSize;
+        var wholeFile = offset == 0 && length >= placeholderSize;
+        DateTimeOffset? newer = null;
         using var source = _serve
-            .OpenRangeAsync(remotePath, offset, length, expectedSize: info.FileSize)
+            .OpenRangeAsync(
+                remotePath,
+                offset,
+                length,
+                check: served => newer = CheckVersion(remotePath, placeholderSize, _store.GetByRemotePath(remotePath), served, wholeFile))
             .GetAwaiter()
             .GetResult();
         hold?.Dispose();
         TransferRange(info, source, remotePath, localPath, offset, length, ref delivered);
+        return newer;
+    }
+
+    /// <summary>
+    /// Whether what the server has now may be handed over for a request, a
+    /// version told from the recorded one by the rule the engine tells a
+    /// server change by (<see cref="FileVersions.Differs"/>): the size, then
+    /// the server's time the store recorded, to within a second (rclone gives
+    /// it to the second; its answer carries no hash, and a time the store
+    /// does not know is not compared).
+    /// <list type="bullet">
+    /// <item>Another size is refused. Windows has the placeholder's size for
+    /// the file, and so has a program that asked for it before reading: the
+    /// new version would be cut to it, or what is missing made up.</item>
+    /// <item>The same size with another time is taken when the whole file is
+    /// asked for: one answer is one version, and the size the program was
+    /// told is right. Its time is returned, to be recorded. For a part of the
+    /// file it is refused: the other parts are, or will be, the recorded
+    /// version, and the file would be made of two.</item>
+    /// </list>
+    /// A refused one fails with <see cref="ServerFileChangedException"/>, and
+    /// its folder is listed again, so the next request is for the new version.
+    /// </summary>
+    /// <param name="recorded">The file's row, null when the store has none (only the size is compared then).</param>
+    /// <param name="wholeFile">Whether the request is for all of the file.</param>
+    /// <returns>The newer version's time when one is taken; null when it is the recorded version.</returns>
+    /// <exception cref="ServerFileChangedException">The server has a version that cannot be handed over for this request.</exception>
+    internal static DateTimeOffset? CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served, bool wholeFile)
+    {
+        var size = served.Size ?? placeholderSize;
+        if (!FileVersions.Differs(placeholderSize, recorded?.ModifiedUtc, null, size, served.Modified, null))
+        {
+            return null;
+        }
+
+        // Of the same size, only the time can tell it apart.
+        if (size == placeholderSize && wholeFile)
+        {
+            return served.Modified;
+        }
+
+        var recordedTime = DateTimeOffset.TryParse(
+            recorded?.ModifiedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time)
+            ? time
+            : (DateTimeOffset?)null;
+        throw new ServerFileChangedException(remotePath, placeholderSize, recordedTime, served);
+    }
+
+    /// <summary>
+    /// A newer version of the file than the recorded one was handed over
+    /// whole: recorded as the server's version the file now has. The file
+    /// keeps the time it had (it may be open), so it is recorded as it is
+    /// here too, or it would look edited; the server's version is not taken
+    /// for a change then, by a listing or before an upload.
+    /// </summary>
+    private void RecordNewerVersion(string remotePath, DateTimeOffset modified)
+    {
+        try
+        {
+            if (_store.GetByRemotePath(remotePath) is not { SyncedLocalState: { } here })
+            {
+                return;
+            }
+
+            _store.RecordServerVersion(remotePath, modified, here.Size, here.WriteUtc);
+            _log?.Invoke(
+                $"'{remotePath}' changed on the server since its folder was listed, at the same size: " +
+                $"its new version (last changed {modified.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC) was downloaded whole, and is recorded.");
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Could not record the new version of '{remotePath}': {ex.Message}");
+        }
     }
 
     /// <summary>One required range from a file on this PC, sent as a download's is.</summary>

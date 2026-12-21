@@ -390,6 +390,33 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
+    /// <summary>
+    /// The local copy is a newer version of the server's than the one
+    /// recorded, with its own time there: as after an upload the server
+    /// stamped with its own time, the file is recorded as it is here
+    /// (<paramref name="localSize"/>, <paramref name="localWriteUtc"/>, so it
+    /// does not look edited) and the server's version by
+    /// <paramref name="modifiedUtc"/>. The recorded hash was the old
+    /// version's: the next listing records the new one.
+    /// </summary>
+    public void RecordServerVersion(string remotePath, DateTimeOffset modifiedUtc, long localSize, DateTime localWriteUtc)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = @"
+            UPDATE Files
+               SET ModifiedUtc = @modifiedUtc,
+                   Hash = NULL,
+                   LocalSize = @localSize,
+                   LocalWriteUtc = @localWriteUtc
+             WHERE RemotePath = @remotePath;";
+        command.Parameters.AddWithValue("@remotePath", remotePath);
+        command.Parameters.AddWithValue("@modifiedUtc", modifiedUtc.UtcDateTime.ToString("O"));
+        command.Parameters.AddWithValue("@localSize", localSize);
+        command.Parameters.AddWithValue("@localWriteUtc", localWriteUtc.ToUniversalTime().Ticks);
+        command.ExecuteNonQuery();
+    }
+
     /// <summary>Records the server's hash of a file this client knew without one.</summary>
     public void SetHash(string remotePath, string hash)
     {

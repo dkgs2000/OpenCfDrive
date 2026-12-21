@@ -107,13 +107,16 @@ public class RcloneContractTests
     }
 
     /// <summary>
-    /// rclone tells the size a file has now with every range it serves (the
-    /// total of Content-Range), and serves the first bytes of whatever version
-    /// is there: a read held to the version a placeholder describes fails on
-    /// a file that grew since, instead of getting the new one cut short.
+    /// rclone tells what it serves with every range: the size the file has
+    /// now (the total of Content-Range) and its time (Last-Modified), which
+    /// is the time its listing gives, cut to the second. It serves the first
+    /// bytes of whatever version is there, so a download checks these against
+    /// the version its placeholder describes, whose time the store took from
+    /// a listing: a file that grew, or was rewritten at another time, is told
+    /// from it, and the same version within a second is not.
     /// </summary>
     [SkippableFact]
-    public void RcServe_TellsTheSizeTheFileHasNow_WithEveryRange()
+    public void RcServe_TellsTheSizeAndTimeTheFileHasNow_WithEveryRange()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
 
@@ -122,18 +125,21 @@ public class RcloneContractTests
             ["alpha.txt"] = "v1"u8.ToArray(),
         });
 
+        var rc = new RcloneRcClient(env.RcUrl);
         using var serve = new RcloneServeClient(env.RcUrl, env.RemoteSpec);
-        using (var first = serve.OpenRangeAsync("alpha.txt", 0, 2, expectedSize: 2).GetAwaiter().GetResult())
-        using (var reader = new StreamReader(first))
+        void AssertServedAsListed(long size)
         {
-            Assert.Equal("v1", reader.ReadToEnd());
+            var listed = Assert.Single(rc.ListFilesAsync(env.RemoteSpec).GetAwaiter().GetResult(), item => item.Path == "alpha.txt");
+            var time = listed.ModifiedTime!.Value;
+            ServedVersion? told = null;
+            using var stream = serve.OpenRangeAsync("alpha.txt", 0, 2, check: served => told = served).GetAwaiter().GetResult();
+            Assert.Equal(new ServedVersion(size, time.AddTicks(-(time.UtcTicks % TimeSpan.TicksPerSecond))), told);
         }
 
-        RcloneTestEnvironment.PutFile(env.WebDavUrl, "alpha.txt", "version-two"u8.ToArray());
+        AssertServedAsListed(2);
 
-        var changed = Assert.Throws<ServerFileChangedException>(
-            () => serve.OpenRangeAsync("alpha.txt", 0, 2, expectedSize: 2).GetAwaiter().GetResult());
-        Assert.Equal(11, changed.ServerSize);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "alpha.txt", "version-two"u8.ToArray());
+        AssertServedAsListed(11);
     }
 
     /// <summary>

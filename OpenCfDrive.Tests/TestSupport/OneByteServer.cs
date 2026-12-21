@@ -15,7 +15,8 @@ namespace OpenCfDrive.Tests.TestSupport;
 /// ask for a large file in several ranges (<c>ignoreRange</c>: the whole body,
 /// 200, as a server that does not do ranges answers). Each connection is
 /// answered on its own, and one the client closes early (it has the range it
-/// wanted) does not stop the next.
+/// wanted) does not stop the next. <c>lastModified</c> is sent as rclone sends
+/// a file's time (Last-Modified, to the second).
 /// </summary>
 internal sealed class OneByteServer : IDisposable
 {
@@ -29,6 +30,7 @@ internal sealed class OneByteServer : IDisposable
     private readonly int _chunkSize;
     private readonly TimeSpan? _pause;
     private readonly bool _ignoreRange;
+    private readonly DateTimeOffset? _lastModified;
 
     public OneByteServer(
         Func<Task> beforeAnswer,
@@ -36,9 +38,11 @@ internal sealed class OneByteServer : IDisposable
         byte[]? body = null,
         int chunkSize = 0,
         TimeSpan? pause = null,
-        bool ignoreRange = false)
+        bool ignoreRange = false,
+        DateTimeOffset? lastModified = null)
     {
         _ignoreRange = ignoreRange;
+        _lastModified = lastModified;
         _beforeAnswer = beforeAnswer;
         _fail = fail;
         _body = body ?? "z"u8.ToArray();
@@ -113,6 +117,7 @@ internal sealed class OneByteServer : IDisposable
                 var length = (int)(end - start + 1);
                 var header = $"HTTP/1.1 {status}\r\nContent-Length: {length}\r\n" +
                              (status.StartsWith("206", StringComparison.Ordinal) ? $"Content-Range: bytes {start}-{end}/{_body.Length}\r\n" : "") +
+                             (_lastModified is { } modified ? $"Last-Modified: {modified.ToUniversalTime().ToString("r", System.Globalization.CultureInfo.InvariantCulture)}\r\n" : "") +
                              "Connection: close\r\n\r\n";
                 await stream.WriteAsync(Encoding.ASCII.GetBytes(header), _stop.Token);
 

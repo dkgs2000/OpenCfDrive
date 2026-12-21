@@ -239,7 +239,9 @@ Explorer does, and expects the local side to match:
 - a file grows on the server after its folder was listed: reading it by its path
   fails rather than giving the new version cut to the old size, and the drive
   lists the folder by itself, though Windows was to list it only when it is next
-  opened; the next read gets the whole new version (S43)
+  opened; the next read gets the whole new version. A file rewritten there at
+  the same size is read whole as the new version, and recorded as the version
+  the file has: a sync run after that neither drops it nor uploads it (S43)
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the
