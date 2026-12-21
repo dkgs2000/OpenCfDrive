@@ -391,12 +391,9 @@ public sealed class SqliteMetadataStore
     }
 
     /// <summary>
-    /// The file here was given another size and time than the server's
-    /// version recorded (a download restarted with the version the server has
-    /// now): it is recorded as it is here, so it does not look edited. The
-    /// server's version stays as recorded, so the next listing takes the new
-    /// one for a server change, and an edit made before that is kept beside
-    /// it, as Nextcloud keeps the version it last synced until it syncs again.
+    /// Records the file's own size and write time when it was last in sync,
+    /// when they are not the server's (a download restarted as a version the
+    /// server gave no time for keeps the file's own time).
     /// </summary>
     /// <param name="localSize">Null, with <paramref name="localWriteUtc"/>, for the server's (as a placeholder made from a listing has).</param>
     public void RecordLocalVersion(string remotePath, long? localSize, DateTime? localWriteUtc)
@@ -411,6 +408,33 @@ public sealed class SqliteMetadataStore
         command.Parameters.AddWithValue("@remotePath", remotePath);
         command.Parameters.AddWithValue("@localSize", localSize ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@localWriteUtc", localWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value);
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// Puts back the versions a row had (the server's and the file's own),
+    /// as read before they were changed for something that then failed.
+    /// </summary>
+    public void RestoreVersions(FileRecord before)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = @"
+            UPDATE Files
+               SET Size = @size,
+                   ModifiedUtc = @modifiedUtc,
+                   Hash = @hash,
+                   LocalSize = @localSize,
+                   LocalWriteUtc = @localWriteUtc,
+                   InSync = @inSync
+             WHERE RemotePath = @remotePath;";
+        command.Parameters.AddWithValue("@remotePath", before.RemotePath);
+        command.Parameters.AddWithValue("@size", before.Size);
+        command.Parameters.AddWithValue("@modifiedUtc", before.ModifiedUtc ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@hash", before.Hash ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@localSize", before.LocalSize ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@localWriteUtc", before.LocalWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@inSync", before.InSync ? 1 : 0);
         command.ExecuteNonQuery();
     }
 

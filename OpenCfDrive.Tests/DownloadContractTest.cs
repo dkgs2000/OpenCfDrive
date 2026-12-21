@@ -162,10 +162,10 @@ public class DownloadContractTest(ITestOutputHelper output)
     /// downloaded as the server's version, whole, at its own size: the
     /// download is restarted as that version, so Windows asks for it again
     /// at that size. The reading program gets all of it, with no error. The
-    /// file has the new size and time, all on disk and in sync, and is
-    /// recorded as it is here, so it does not look edited, while the server's
-    /// version recorded stays the one last synced (the next listing brings
-    /// the new one).
+    /// file has the new size and time, all on disk and in sync, and that
+    /// version is recorded as the server's (with no hash: the next listing
+    /// that has one sets it), so the file does not look edited, and the next
+    /// listing finds nothing changed.
     /// </summary>
     [SkippableTheory]
     [InlineData("z", "zz")]
@@ -198,7 +198,9 @@ public class DownloadContractTest(ITestOutputHelper output)
         Assert.Equal(now.Length == 0, state.Partial);
         var row = drive.Store.GetByRemotePath("old.txt")!;
         Assert.Equal(((long)now.Length, ChangedAt.UtcDateTime), row.SyncedLocalState);
-        Assert.Equal((listed.Length, Listed), (row.Size, DateTimeOffset.Parse(row.ModifiedUtc!, CultureInfo.InvariantCulture)));
+        Assert.Equal(((long)now.Length, ChangedAt), (row.Size, DateTimeOffset.Parse(row.ModifiedUtc!, CultureInfo.InvariantCulture)));
+        Assert.Null(row.Hash);
+        Assert.Null(row.LocalSize);
     }
 
     /// <summary>The version the placeholder describes (its time as rclone gives it) is downloaded at once, with nothing restarted or recorded.</summary>
@@ -272,9 +274,11 @@ public class DownloadContractTest(ITestOutputHelper output)
 
     /// <summary>
     /// A download that broke off part way leaves its first part on disk, and
-    /// Windows asks for the rest. When the server's file changed before that,
-    /// the download is restarted as the new version: the file is all of the
-    /// new version, none of the old, at the new size, and the read gets it.
+    /// Windows asks for the rest: in the same read on some Windows, while
+    /// others fail that read and ask at the next one. When the server's file
+    /// changed before that, the download is restarted as the new version:
+    /// the file is all of the new version, none of the old, at the new size,
+    /// and the read gets it.
     /// </summary>
     [SkippableTheory]
     [InlineData(20)]
@@ -311,6 +315,10 @@ public class DownloadContractTest(ITestOutputHelper output)
             var path = drive.PathOf("big.bin");
 
             var read = drive.Read("big.bin");
+            if (read.Length != length + grows)
+            {
+                read = drive.Read("big.bin");
+            }
 
             Assert.Equal(length + grows, read.Length);
             Assert.True(read.All(c => c == 'b'), $"The file holds {read.Count(c => c == 'a')} bytes of the old version.");

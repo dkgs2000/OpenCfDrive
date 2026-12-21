@@ -529,20 +529,15 @@ public sealed class SyncRootConnection : IDisposable
     /// about. Told by the rule the engine tells a server change by
     /// (<see cref="FileVersions.Differs"/>): the size the placeholder has,
     /// then the server's time recorded for it, to within a second (rclone
-    /// gives it to the second; its answer carries no hash). That time is the
-    /// store's for the server's version, or the file's own after a restarted
-    /// download gave it the version the server had then (<see cref="Restart"/>).
-    /// A time not known on either side is not compared: the size alone tells.
+    /// gives it to the second; its answer carries no hash). A time not known
+    /// on either side is not compared: the size alone tells.
     /// </summary>
     /// <param name="recorded">The file's row, null when the store has none (only the size is compared then).</param>
     /// <exception cref="ServerFileChangedException">The server has another version.</exception>
     internal static void CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served)
     {
         var size = served.Size ?? placeholderSize;
-        if (size == placeholderSize &&
-            (!FileVersions.Differs(size, recorded?.ModifiedUtc, null, size, served.Modified, null) ||
-             (recorded is { LocalSize: { } localSize, LocalWriteUtc: { } written } && localSize == size &&
-              served.Modified is { } modified && Math.Abs((modified.UtcDateTime - written).TotalSeconds) < 1)))
+        if (size == placeholderSize && !FileVersions.Differs(size, recorded?.ModifiedUtc, null, size, served.Modified, null))
         {
             return;
         }
@@ -566,10 +561,15 @@ public sealed class SyncRootConnection : IDisposable
     /// size, or made of two versions, and no read or write fails for it. A
     /// program that took the size before it read can still read only that
     /// much, as of any file that changes between the two.
-    /// The file is recorded as it is now (its size and time), so it does not
-    /// look edited. The server's version recorded stays the one last synced,
-    /// as Nextcloud keeps it until it syncs: the next listing brings the new
-    /// one, and an edit made before that is kept beside it (a conflict copy).
+    /// That version is recorded as the server's, and as the file's own: the
+    /// file is then in sync with the server, as after a listing that found
+    /// the change. So an edit made after it is uploaded as an edit of the new
+    /// version (no conflict copy), and the next listing finds nothing changed
+    /// (no second download).
+    /// A write that was on its way when the download started (the one that
+    /// made Windows download the file) is taken as an edit of the new version
+    /// too, though it was decided before that version was seen: the same as
+    /// when a listing finds the change just before such a write.
     /// </summary>
     /// <returns>False when it could not be restarted (Windows refused, or the server had yet another version each time): the request then fails, and its folder is listed again.</returns>
     private bool Restart(CF_CALLBACK_INFO info, string storePath, string localPath, ServerFileChangedException changed)
@@ -584,12 +584,10 @@ public sealed class SyncRootConnection : IDisposable
         var modified = changed.Served.Modified;
 
         // Recorded first: Windows asks again as soon as the restart is made,
-        // and that request is told the version by it (CheckVersion).
+        // and that request is checked against it (CheckVersion). No hash:
+        // rclone's answer has none; the next listing that has one sets it.
         var before = _store.GetByRemotePath(storePath);
-        if (modified is { } restartedAt)
-        {
-            _store.RecordLocalVersion(storePath, size, restartedAt.UtcDateTime);
-        }
+        _store.UpdateRemoteMetadata(storePath, size, modified, dehydrated: false);
 
         var metadata = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
         try
@@ -622,9 +620,9 @@ public sealed class SyncRootConnection : IDisposable
             if (!CfApi.Succeeded(hr))
             {
                 _log?.Invoke($"Restarting the download of '{changed.RemotePath}' as the server's version failed with {HResult.Describe(hr)}.");
-                if (modified is not null && before is not null)
+                if (before is not null)
                 {
-                    _store.RecordLocalVersion(storePath, before.LocalSize, before.LocalWriteUtc);
+                    _store.RestoreVersions(before);
                 }
 
                 return false;
@@ -638,7 +636,8 @@ public sealed class SyncRootConnection : IDisposable
         _log?.Invoke(
             $"[{DateTimeOffset.Now:HH:mm:ss.fff}] '{changed.RemotePath}' changed on the server since its placeholder was made " +
             $"({changed.Difference()}): downloading it again as the server's version.");
-        // No time given: the file keeps its own, with the new size.
+        // No time given: the file keeps its own, with the new size; the
+        // server's stays unknown.
         if (modified is null && Path.IsPathFullyQualified(localPath))
         {
             try

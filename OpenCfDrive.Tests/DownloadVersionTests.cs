@@ -8,11 +8,11 @@ namespace OpenCfDrive.Tests;
 /// Which version of a file a download hands over as the one its placeholder
 /// describes, told by the rule the engine tells a server change by: the size
 /// the placeholder has, then the server's time recorded for it, to within a
-/// second (rclone gives the time to the second). That time is the store's
-/// for the server's version, or the file's own once a restarted download gave
-/// it the version the server had then. Where no time is recorded (a remote
-/// listed without times), or rclone gives none, the size alone tells. Any
-/// other version is refused, and the download is restarted as it
+/// second (rclone gives the time to the second). A restarted download records
+/// the version it was restarted as for the server's, so Windows' next request
+/// for it is told by the same rule. Where no time is recorded (a remote listed
+/// without times), or rclone gives none, the size alone tells. Any other
+/// version is refused, and the download is restarted as it
 /// (<c>DownloadContractTest</c>).
 /// </summary>
 public sealed class DownloadVersionTests
@@ -62,20 +62,17 @@ public sealed class DownloadVersionTests
     }
 
     /// <summary>
-    /// A restarted download gave the file the server's newer version and
-    /// recorded it as the file's own: Windows then asks for that version,
-    /// which is taken though the server's recorded version is the old one.
+    /// A file uploaded from this PC keeps its own write time, which is not the
+    /// server's: the server's recorded time tells the version, not the file's.
     /// </summary>
     [Fact]
-    public void TheVersionADownloadWasRestartedAs_IsTaken()
+    public void TheFilesOwnTime_DoesNotTellTheServersVersion()
     {
-        var restarted = Row(Recorded, localSize: 9, localWriteUtc: Later.UtcDateTime);
+        var uploaded = Row(Recorded, localSize: 6, localWriteUtc: Later.UtcDateTime);
 
-        SyncRootConnection.CheckVersion(Path, 9, restarted, new ServedVersion(9, Later));
+        SyncRootConnection.CheckVersion(Path, 6, uploaded, new ServedVersion(6, Recorded));
         Assert.Throws<ServerFileChangedException>(
-            () => SyncRootConnection.CheckVersion(Path, 9, restarted, new ServedVersion(9, Later.AddMinutes(1))));
-        Assert.Throws<ServerFileChangedException>(
-            () => SyncRootConnection.CheckVersion(Path, 9, restarted, new ServedVersion(8, Later)));
+            () => SyncRootConnection.CheckVersion(Path, 6, uploaded, new ServedVersion(6, Later)));
     }
 
     [Fact]

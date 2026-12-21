@@ -239,8 +239,8 @@ Explorer does, and expects the local side to match:
 - a file changes on the server after its folder was listed, and nothing lists
   the folder again: reading it by its path gives the whole new version at its
   new size, with no error, for a file that grew and for one rewritten at the
-  same size; a sync run afterwards uploads nothing and keeps no conflict copy
-  (S43)
+  same size; an edit of it then is uploaded with no conflict copy, and a sync
+  run afterwards finds nothing changed (S43)
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the
