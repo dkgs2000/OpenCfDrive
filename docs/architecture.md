@@ -405,9 +405,15 @@ The invariants below spell out how.
   - Only the version sent is marked in sync, made a placeholder, or freed up.
     The same handle that does it reads the file's id, size and write time
     first (`unchangedFrom`), and leaves anything else as it is, making sure
-    its change is queued. A file that was renamed while it was sent is marked
-    in sync under its new name once the rename reaches the server, if the
-    store says that very file (the same id, size and time) is the one sent.
+    its change is queued. A file whose upload ended while it was renamed (in
+    the drive, found by its file id) is marked in sync under its new name
+    once the rename reaches the server, if it is still the version sent.
+    Nothing else is marked in sync by a rename alone: a file renamed with an
+    edit not yet sent keeps that edit to send, though its id, size and time
+    may be the store's.
+  - What arrived is compared with the version sent where that version is
+    now: renamed meanwhile, it is hashed under its new name. Deleted, only its
+    size is compared.
   - `copyfile` opens the file again, by its path, after the engine has. If
     the file was renamed or deleted in between, the copy fails; when the path
     no longer holds the file the engine opened, that is the rename or the
