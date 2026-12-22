@@ -1011,6 +1011,78 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A conflict stays one while its folder is renamed: where the server
+    /// refuses the rename for now, and where the copy itself is not on the
+    /// server (too large for it). It is listed where it is, at every moment,
+    /// also by a service that starts then, until the copy is renamed.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AConflict_InAFolderRenamed_StaysAProblem(bool copySent)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var first = drive.Next("Uploaded 'docs/note.txt'");
+        Directory.CreateDirectory(drive.PathOf("docs"));
+        File.WriteAllText(drive.PathOf(@"docs\note.txt"), "first");
+        await first.WaitAsync(Timeout);
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/note.txt", "another PC's"u8.ToArray());
+        var copyDone = drive.Next(copySent ? "Uploaded 'docs/note (conflicted copy" : "Upload failed for");
+        if (!copySent)
+        {
+            server.RefuseUploads(100);
+        }
+
+        Edit(drive.PathOf(@"docs\note.txt"), "this PC's edit");
+        await copyDone.WaitAsync(Timeout);
+        var copy = Assert.Single(Directory.GetFiles(drive.PathOf("docs")).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.Equal([new ConflictItem("docs/" + copy)], drive.Engine.Conflicts());
+
+        if (copySent)
+        {
+            server.RefusalStatus = 409;
+            server.Refuses = "MOVE";
+        }
+
+        var counts = new ConcurrentQueue<int>();
+        drive.Engine.ActivityChanged += () => counts.Enqueue(drive.Engine.Activity.Conflicts);
+        var renamed = drive.Next(copySent ? "Rename propagation failed for" : "Renamed remote folder");
+        Run($"/c ren \"{drive.PathOf("docs")}\" papers");
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        Assert.NotEmpty(counts);
+        Assert.All(counts, count => Assert.Equal(1, count));
+
+        await drive.StopAsync();
+        await drive.StartAsync();
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+
+        // The server takes it: the same one, until it is settled.
+        var taken = drive.Next(copySent ? "Renamed remote folder" : "Uploaded 'papers/note (conflicted copy");
+        server.Refuses = null;
+        server.RefuseUploads(0);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await taken.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "papers/" + copy));
+
+        Run($"/c ren \"{drive.PathOf(Path.Combine("papers", copy))}\" mine.txt");
+        Assert.Empty(drive.Engine.Conflicts());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(0, drive.Engine.Activity.Conflicts);
+    }
+
+    /// <summary>
     /// A conflict in a file another program keeps to itself: no copy can be
     /// made of it, so it is listed as not synced, and why, until it can be;
     /// then both are kept, as in any conflict.

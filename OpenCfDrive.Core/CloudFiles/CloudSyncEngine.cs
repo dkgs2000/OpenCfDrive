@@ -444,14 +444,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// The conflict copies among what is tracked: those from before a
-    /// restart, and those another PC made, which came with a listing.
+    /// restart, and those another PC made, which came with a listing. The
+    /// store has them where the server does: one renamed here since, or in a
+    /// folder that was, is where the renames not sent yet put it. Those are
+    /// read first: one sent meanwhile has the store right by then.
     /// </summary>
     private void LookForConflicts()
     {
-        foreach (var copy in _store.GetConflictCopies())
-        {
-            _conflicts.Found(copy);
-        }
+        var renames = _store.GetPendingChanges()
+            .Where(change => change is { Kind: PendingChangeKind.Rename, NewLocalPath: not null })
+            .Select(change => (change.LocalPath, change.NewLocalPath!))
+            .ToList();
+        _conflicts.Found(_store.GetConflictCopies(), renames);
 
         var count = _conflicts.Count;
         if (Interlocked.Exchange(ref _conflictsSeen, count) != count)
@@ -1951,6 +1955,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _changes.Deleted(replaced, RelativeOf(replaced), _placeholders.QueryState(replaced).FileId, isDirectory: false);
         }
 
+        _conflicts.Renamed(oldLocalPath, newLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
     }
 
@@ -4087,6 +4092,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // many events are the client's own writes, which carry no state.
         if (!_populating && !IsStateFile(localPath))
         {
+            _conflicts.Found(localPath); // one not sent yet, moved to another folder, is only told as made there
             _changes.Changed(localPath);
         }
     }
@@ -4136,6 +4142,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        // Done already: the copy may have been missed at its old path by now.
+        _conflicts.Renamed(oldLocalPath, newLocalPath);
+        _conflicts.Found(newLocalPath);
         var record = _store.GetByLocalPath(oldLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, record?.RemotePath ?? RelativeOf(oldLocalPath), null);
     }
@@ -4898,6 +4907,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {
         _notCopiedAside.TryRemove(localPath, out _);
+        _conflicts.Found(localPath); // sent or not, it is one: also in a folder not sent yet that was moved
         if (!File.Exists(localPath))
         {
             ClearState(localPath);

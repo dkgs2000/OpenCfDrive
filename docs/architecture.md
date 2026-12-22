@@ -659,7 +659,9 @@ one until then. As in Nextcloud's client
 whichever device made it, and it counts until it's renamed or deleted:
 
 - `UnsettledConflicts` keeps the copies found and drops those no longer on
-  disk whenever it's asked.
+  disk whenever it's asked. It's told of each rename and move here, so a copy
+  that keeps its conflict name is followed, alone or with its folder, also
+  while the server hasn't got the rename yet.
 - It's told of each copy as it's made. At the start and after each sync run,
   those among the tracked items are added (`GetConflictCopies`, which an index
   of only those rows serves). That finds the ones from before a restart, and
