@@ -67,6 +67,54 @@ public class LocalChangePlannerTests
             ? [items]
             : items.SelectMany((item, index) => Orders(items.Where((_, i) => i != index).ToArray()).Select(rest => rest.Prepend(item).ToArray()));
 
+    /// <summary>
+    /// Explorer deletes the files of a folder, then tries the folders, the
+    /// outer one first: those that still had a folder in them stay, empty.
+    /// </summary>
+    [Fact]
+    public void FoldersExplorerTriedBeforeTheFoldersInThem_AreLeftBehind_InnermostFirst()
+    {
+        var changes = InOrder(
+            Deleted("repo/a.txt", 11), Deleted("repo/sub/deep/b.txt", 12),
+            Deleted("repo/", 1), Deleted("repo/other/", 2), Deleted("repo/sub/", 3), Deleted("repo/sub/deep/", 4));
+        Assert.Equal(["repo/sub/", "repo/"], LeftBehind(changes).Select(c => c.RemotePath));
+
+        // Deleted from the inside out, as others do, none is.
+        Assert.Empty(LeftBehind(InOrder(
+            Deleted("repo/sub/b.txt", 12), Deleted("repo/sub/", 3), Deleted("repo/a.txt", 11), Deleted("repo/", 1))));
+    }
+
+    /// <summary>
+    /// What was deleted in a folder may be sent before the folder is empty: it
+    /// is known from then on. Until a file goes from it, which says it had some.
+    /// </summary>
+    [Fact]
+    public void AFolderKnownToBeLeftBehind_StaysSo_UntilAFileGoesFromIt()
+    {
+        var folder = Deleted("docs/", 1);
+        Assert.Empty(LeftBehind(InOrder(folder)));
+        Assert.Single(LeftBehind(InOrder(folder), 1));
+        Assert.Empty(LeftBehind(InOrder(folder, Deleted("docs/a.txt", 11)), 1));
+        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt")), 1));
+        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt"), Deleted("docs/sub/", 2))));
+    }
+
+    private static IReadOnlyList<LocalChange> LeftBehind(List<LocalChange> changes, params long[] known) =>
+        LocalChangePlanner.LeftBehind(changes, known.ToHashSet());
+
+    /// <summary>A program tried to remove a folder that still had files, and then deleted those: the folder itself was refused, and stays.</summary>
+    [Fact]
+    public void AFolderThatHadFilesWhenItWasTried_IsNotLeftBehind()
+    {
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/a.txt", 11))));
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/a.txt", 11), Deleted("docs/sub/", 2))));
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/", 2), Deleted("docs/a.txt", 11))));
+
+        // Tried again once the files were gone, it is that try that counts.
+        Assert.Equal([3], LeftBehind(InOrder(
+            Deleted("docs/", 1), Deleted("docs/a.txt", 11), Deleted("docs/", 1), Deleted("docs/sub/", 2))).Select(c => c.Seq));
+    }
+
     [Fact]
     public void AFolderDeletedWithWhatIsInIt_IsOneDelete_InEveryOrderReported()
     {

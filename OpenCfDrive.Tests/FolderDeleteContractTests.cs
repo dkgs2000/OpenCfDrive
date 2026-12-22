@@ -1,0 +1,284 @@
+using System.Diagnostics;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Tests.TestSupport;
+using Xunit.Abstractions;
+using static OpenCfDrive.Tests.UploadContractTests;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>
+/// A folder deleted on a real drive goes from the server too, however it is
+/// deleted (<see cref="ShellDelete"/>, <c>rd /s</c>) and whatever it holds; a
+/// delete that Windows refuses changes nothing there. The sync runs of the
+/// interval are off, so each test has the runs it asks for.
+/// </summary>
+[Collection(SettingsCollection.Name)]
+public sealed class FolderDeleteContractTests : IDisposable
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    private readonly ITestOutputHelper _output;
+    private readonly string? _interval = Environment.GetEnvironmentVariable(SyncScheduler.IntervalVariable);
+    private readonly RcloneTestEnvironment? _env;
+
+    public FolderDeleteContractTests(ITestOutputHelper output)
+    {
+        _output = output;
+        Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, "86400");
+        _env = Prerequisites.RcloneEnvironmentAvailable && Prerequisites.CloudFilesAvailable ? RcloneTestEnvironment.Start() : null;
+    }
+
+    public void Dispose()
+    {
+        _env?.Dispose();
+        Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, _interval);
+    }
+
+    /// <summary>
+    /// Folders opened before and holding nothing local, like a repository
+    /// that was only looked at, and ones holding a download: each is gone
+    /// here and on the server after one delete, with no empty folder left.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AFolderOpenedBefore_DeletedInExplorerOrByRd_GoesHereAndOnTheServer(bool inExplorer)
+    {
+        string[] folders = ["flat", "nested", "empty", "downloaded", "read-only"];
+        Put("flat/a.txt", "nested/a.txt", "nested/sub/b.txt", "nested/sub/deep/c.txt", "nested/sub/deep/deeper/d.txt", "nested/other/e.txt",
+            "empty/x", "downloaded/a.txt", "downloaded/sub/b.txt", "read-only/a.txt", "read-only/sub/b.txt", "stays/a.txt");
+        RcloneTestEnvironment.DeleteFile(Url, "empty/x");
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        Assert.Equal("downloaded/sub/b.txt", Cmd($"type \"{drive.PathOf(@"downloaded\sub\b.txt")}\""));
+        Cmd($"attrib +r \"{drive.PathOf(@"read-only\sub\b.txt")}\"");
+        await SyncTwiceAsync(drive);
+
+        if (inExplorer)
+        {
+            Assert.All(ShellDelete.Run(folders.Select(drive.PathOf).ToList()), result => Assert.Equal(0, result));
+        }
+        else
+        {
+            // rd refuses read-only files, as anywhere in Windows.
+            Cmd($"attrib -r \"{drive.PathOf(@"read-only\sub\b.txt")}\"");
+            Cmd(string.Join(" & ", folders.Select(folder => $"rd /s /q \"{drive.PathOf(folder)}\"")));
+        }
+
+        await SyncTwiceAsync(drive);
+        Assert.Equal(["stays"], LocalFolders(drive));
+        Assert.Equal([], folders.Where(OnServer));
+        Assert.True(OnServer("stays/a.txt"));
+
+        // And they stay gone: nothing brings them back.
+        await SyncTwiceAsync(drive);
+        Assert.Equal(["stays"], LocalFolders(drive));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// What this PC never saw is not deleted on the server: a folder never
+    /// opened, or a subfolder of one, comes back with what is in it.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderNeverOpened_DeletedInExplorer_ComesBack_AndLosesNothing()
+    {
+        Put("closed/a.txt", "half/a.txt", "half/closed/b.txt");
+        await using var drive = await StartAsync();
+        Cmd($"dir /b \"{drive.PathOf("half")}\"");
+        await SyncTwiceAsync(drive);
+
+        ShellDelete.Run(drive.PathOf("closed"), drive.PathOf("half"));
+        await SyncTwiceAsync(drive);
+
+        Assert.Equal((true, false, true), (OnServer("closed/a.txt"), OnServer("half/a.txt"), OnServer("half/closed/b.txt")));
+        Assert.Equal("closed", Cmd($"dir /b \"{drive.PathOf("half")}\""));
+        Assert.Equal("a.txt", Cmd($"dir /b \"{drive.PathOf("closed")}\""));
+        Assert.Equal("half/closed/b.txt", Cmd($"type \"{drive.PathOf(@"half\closed\b.txt")}\""));
+    }
+
+    /// <summary>
+    /// <c>rd</c> without <c>/s</c> is for empty folders: a program that tries
+    /// it on one with files is refused, and nothing goes on the server, also
+    /// when what is in it is deleted next.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderWithFiles_IsRefusedToAPlainRd_AndStays()
+    {
+        Put("docs/a.txt", "docs/sub/b.txt", "kept/a.txt");
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+
+        Assert.Contains("not empty", Cmd($"rd \"{drive.PathOf("docs")}\" 2>&1"));
+        Assert.Contains("not empty", Cmd($"rd \"{drive.PathOf("kept")}\" 2>&1"));
+        await SyncTwiceAsync(drive);
+        Assert.Equal((true, true), (OnServer("docs/a.txt"), OnServer("docs/sub/b.txt")));
+
+        Cmd($"del \"{drive.PathOf(@"kept\a.txt")}\"");
+        await SyncTwiceAsync(drive);
+        Assert.False(OnServer("kept/a.txt"));
+        Assert.Equal(["docs", @"docs\sub", "kept"], LocalFolders(drive));
+    }
+
+    /// <summary>
+    /// Versions up to 0.7.4 left opened folders marked to be listed again. One
+    /// that has all it was listed with is taken from disk at the start, and
+    /// deleted as any other. One that has lost something (its online-only files
+    /// go when the drive is registered anew) is still listed when it is opened.
+    /// </summary>
+    [SkippableFact]
+    public async Task FoldersMarkedByAnEarlierVersion_AreDeleted_AndOneWithSomethingMissingIsListed()
+    {
+        Put("docs/a.txt", "docs/sub/b.txt", "lost/a.txt", "lost/b.txt");
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+        await drive.StopAsync();
+        var placeholders = new CloudPlaceholderService();
+        string[] marked = ["docs", @"docs\sub", "lost"];
+        Assert.All(marked, folder => Assert.True(placeholders.EnableOnDemandPopulation(drive.PathOf(folder))));
+        File.Delete(drive.PathOf(@"lost\a.txt"));
+
+        await drive.StartAsync();
+        Assert.Equal([false, false, true], marked.Select(folder => placeholders.QueryState(drive.PathOf(folder)).Partial));
+        Assert.Equal([0], ShellDelete.Run(drive.PathOf("docs")));
+        Assert.Equal("a.txt\r\nb.txt", Cmd($"dir /b \"{drive.PathOf("lost")}\""));
+        await SyncTwiceAsync(drive);
+        Assert.Equal(["lost"], LocalFolders(drive));
+        Assert.Equal((false, true, true), (OnServer("docs/a.txt"), OnServer("lost/a.txt"), OnServer("lost/b.txt")));
+    }
+
+    /// <summary>
+    /// "Sync now" looks at every opened folder, also at more that hold nothing
+    /// local than one run takes.
+    /// </summary>
+    [SkippableFact]
+    public async Task SyncNow_LooksAtEveryOnlineOnlyFolder_AlsoAtMoreThanARunTakes()
+    {
+        var folders = Enumerable.Range(0, (2 * CloudSyncEngine.OnlineOnlyPerRun) + 3).Select(i => $"f{i:00}").ToList();
+        Put(folders.Select(folder => $"{folder}/a.txt").ToArray());
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(folders.Count + 1, drive.Engine.FoldersKeptCurrent);
+
+        Put(folders.Select(folder => $"{folder}/b.txt").ToArray());
+        await SyncTwiceAsync(drive);
+        Assert.All(folders, folder => Assert.True(File.Exists(drive.PathOf($@"{folder}\b.txt")), folder));
+    }
+
+    /// <summary>Deleted, made again on the server, opened and deleted again.</summary>
+    [SkippableFact]
+    public async Task AFolderThatCameBack_IsDeletedAgain()
+    {
+        await using var drive = await StartAsync();
+        for (var time = 0; time < 2; time++)
+        {
+            Put("docs/a.txt", "docs/sub/b.txt");
+            await SyncTwiceAsync(drive);
+            Cmd($"dir /s /b \"{drive.Root}\"");
+            await SyncTwiceAsync(drive);
+            Assert.Equal(["docs", @"docs\sub"], LocalFolders(drive));
+
+            Assert.Equal([0], ShellDelete.Run(drive.PathOf("docs")));
+            await SyncTwiceAsync(drive);
+            Assert.Equal([], LocalFolders(drive));
+            Assert.False(OnServer("docs"));
+        }
+
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>Deleted while the server is gone: sent once it is back, also after the service was started again meanwhile.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFolderDeletedWhileOffline_GoesOnceTheServerIsBack(bool restarted)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "docs/sub/b.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        Assert.Equal([0], ShellDelete.Run(drive.PathOf("docs")));
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal([], LocalFolders(drive));
+        Assert.True(OnServer("docs/sub/b.txt"));
+
+        var deleted = drive.Next("Deleted remote folder");
+        if (restarted)
+        {
+            await drive.StopAsync();
+            server.ComeBack();
+            await drive.StartAsync();
+        }
+        else
+        {
+            server.ComeBack();
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        await deleted.WaitAsync(Timeout);
+        await SyncTwiceAsync(drive);
+        Assert.False(OnServer("docs"));
+        Assert.Equal([], LocalFolders(drive));
+    }
+
+    private string Url => _env!.WebDavUrl;
+
+    private async Task<Drive> StartAsync(string? url = null)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        await AddRemoteAsync(_env.RcUrl, "probe", url ?? Url);
+        var drive = new Drive(_output, new RcloneEndpoint(_env.RcUrl), "probe:");
+        await drive.StartAsync();
+        return drive;
+    }
+
+    /// <summary>Files on the server, each holding its own path.</summary>
+    private void Put(params string[] files)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        foreach (var file in files)
+        {
+            RcloneTestEnvironment.PutFile(Url, file, System.Text.Encoding.UTF8.GetBytes(file));
+        }
+    }
+
+    private bool OnServer(string path) => RcloneTestEnvironment.RemoteFileExists(Url, path);
+
+    /// <summary>What one run finds, the next applies.</summary>
+    private static async Task SyncTwiceAsync(Drive drive)
+    {
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+    }
+
+    /// <summary>The folders in the drive, seen from this process: it has the provider list nothing.</summary>
+    private static List<string> LocalFolders(Drive drive) =>
+        Directory.EnumerateDirectories(drive.Root, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(drive.Root, path))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+
+    private static string Cmd(string command)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /s /c \"{command}\"")
+        {
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        var text = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return text.TrimEnd('\r', '\n', ' ');
+    }
+}

@@ -265,10 +265,8 @@ already downloaded.
   them right away, or open the folder: one that is open in Explorer is checked
   as you open it, when you press F5, once your uploads to it are done, and
   every 30 seconds while it stays open.
-  An online-only folder - one whose files have not
-  been downloaded - is not re-listed every 30 seconds. Once 30 seconds have
-  passed since it was last listed, the next time you open it OpenCfDrive
-  lists it from the server, so it shows what changed there meanwhile.
+  Folders you opened before but have no downloaded files in are checked the
+  same way, ten every 30 seconds at most.
 - **Folders you have never opened are not read** until you open them. The drive
   is never crawled.
 - **Your changes go to the server.** That includes new files, edits, deletes,
@@ -428,11 +426,9 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   server that takes long to list it). This is for Explorer's own windows and
   tabs: a program's "Open" or "Save as" window, or another file manager, shows
   what the background check last found.
-- **Many opened folders do not mean many listings.** Only folders that hold
-  something local (a downloaded, kept or edited file, or a pinned folder) are
-  listed in the background, and those that do not change less and less often
-  (see above). Online-only folders are listed when you open them, and while
-  they are open, so opening many folders does not drive up per-folder polling.
+- **Many opened folders do not mean many listings.** Folders that do not change
+  are listed less and less often (see above), and of those that hold nothing on
+  this computer at most ten every 30 seconds, however many you have opened.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.

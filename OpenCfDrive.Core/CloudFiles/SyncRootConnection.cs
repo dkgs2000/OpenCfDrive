@@ -928,12 +928,9 @@ public sealed class SyncRootConnection : IDisposable
                 Marshal.PtrToStructure<CF_CALLBACK_PARAMETERS>(callbackParametersPtr).FetchPlaceholdersPattern);
             var requester = $"{RequesterOf(info)}, pattern '{pattern}'";
 
-            // Windows Search re-reads folders that change, and a folder marked
-            // to be listed on its next opening has just changed (its
-            // attributes). Listing it from the server for the indexer would
-            // bring back a listing per folder per interval. A folder listed
-            // before is answered from what is on disk; a user opening it later
-            // still gets a listing once it is marked again.
+            // Windows Search re-reads folders that change. One listed before
+            // is answered from what is on disk, with no listing for the
+            // indexer; the background sync brings what is missing.
             if (IsSearchIndexer(info) && WasListedBefore(directory))
             {
                 TransferPlaceholders(info, [], StatusSuccess, populated: true);
@@ -1291,6 +1288,17 @@ public sealed class SyncRootConnection : IDisposable
         _listedOk.ContainsKey(directory) ||
         (directory.Length > 0 && _store.WasListed(directory)) ||
         _store.GetChildren(directory).Count > 0;
+
+    /// <summary>
+    /// The folder is made now: what was listed under its name was another one,
+    /// gone since. Taken for this one's listing, it would be shown empty.
+    /// </summary>
+    public void ForgetListing(string directory)
+    {
+        _lastListed.TryRemove(directory, out _);
+        _listedOk.TryRemove(directory, out _);
+        _answeredForIndexer.TryRemove(directory, out _);
+    }
 
     /// <summary>
     /// Whether the directory's last listing succeeded within the reuse window:

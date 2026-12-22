@@ -269,7 +269,7 @@ Explorer does, and expects the local side to match:
 Mock mode skips these. It's a test stand-in over a plain folder, with no way
 to know when a folder is opened, so it copies the server once at startup.
 
-**Client side (`C01`–`C35`, both modes unless noted).** A local action in the
+**Client side (`C01`–`C36`, both modes unless noted).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
@@ -299,7 +299,7 @@ drive, after which the server is expected to match:
   uploaded
 - create an empty folder; create one and rename it right away (Explorer's New
   folder: only the final name reaches the server); create one, let a sync run
-  pass (which marks it to be listed when next opened), then rename it (cloud
+  pass, then rename it (cloud
   mode): the server has it under the new name; move a folder with files
   and a subfolder in from outside the drive. On S3, which keeps no empty
   folders, an empty folder stays here and is never taken for deleted
@@ -307,12 +307,16 @@ drive, after which the server is expected to match:
 - offline (cloud mode): a delete and a rename made while the server can't be
   reached are kept and reach the server once it answers; nothing comes back
   meanwhile. An edit saved in place offline is uploaded once it answers
-- online-only folders are not re-listed by background sync; folders holding
-  local files are refreshed, failed listings fall back to their disk contents,
-  and an unopened folder is listed when Explorer opens it. A sync run marks an
-  online-only folder to be listed when next opened, and opening it shows what
-  the server changed meanwhile (the E2E sets `OPENCFDRIVE_RELIST_SECONDS=0`,
-  so every run marks them)
+- a folder once opened gets what the server changes from "sync now", also when
+  it holds nothing local, and never counts as not listed again (S35); failed
+  listings fall back to what is on disk, and an unopened folder is listed when
+  Explorer opens it
+- a folder with subfolders, opened before, deleted as Explorer deletes (the
+  shell's file operation, which does other than `Remove-Item`): gone here and
+  on the server, and it stays gone (C36, cloud mode). `FolderDeleteContractTests`
+  has the other cases: flat, empty, never opened, with a downloaded or a
+  read-only file, `rd /s`, a refused `rd`, offline, deleted twice, and marked
+  by an earlier version
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)

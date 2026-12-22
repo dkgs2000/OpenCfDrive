@@ -397,6 +397,45 @@ public static class LocalChangePlanner
         public List<LocalChange> From { get; } = [];
     }
 
+    /// <summary>
+    /// The folders Explorer may have left behind, empty, when it was told to
+    /// delete them, innermost first. It deletes the files in a folder, at any
+    /// depth, then tries each folder once, the outer one first: that one still
+    /// has its subfolders then, stays, and is not tried again, and the user is
+    /// told that all went well. (Only in a cloud drive; seen on Windows 11
+    /// build 26300, with <c>SHFileOperation</c> and <c>IFileOperation</c>.)
+    /// So: a folder reported as deleted, and of what is in it, only folders
+    /// after that. A file deleted or moved away after it says that the folder
+    /// still had some when it was tried, as when a program tries <c>rd</c> on
+    /// it: that is not the user deleting the folder with what is in it, and it
+    /// stays.
+    /// </summary>
+    /// <param name="known">
+    /// Those an earlier run found, by their number: what was deleted in them may
+    /// be sent, and so no longer among the changes.
+    /// </param>
+    public static IReadOnlyList<LocalChange> LeftBehind(IReadOnlyList<LocalChange> changes, IReadOnlySet<long> known)
+    {
+        // What was deleted later in each folder: only folders (true), or files too.
+        var later = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var left = new List<LocalChange>();
+        foreach (var change in changes.Where(c => c.Kind != LocalChangeKind.Changed).OrderByDescending(c => c.Seq))
+        {
+            if (change is { Kind: LocalChangeKind.Deleted, IsDirectory: true, FileId: not 0 } &&
+                (later.TryGetValue(change.LocalPath, out var onlyFolders) ? onlyFolders : known.Contains(change.Seq)))
+            {
+                left.Add(change);
+            }
+
+            for (var folder = Path.GetDirectoryName(change.LocalPath); folder is not null; folder = Path.GetDirectoryName(folder))
+            {
+                later[folder] = change is { Kind: LocalChangeKind.Deleted, IsDirectory: true } && later.GetValueOrDefault(folder, true);
+            }
+        }
+
+        return left.OrderByDescending(c => c.LocalPath.Length).ToList();
+    }
+
     public static LocalChangePlan Plan(IReadOnlyList<LocalChange> changes, ILocalSide side, DateTimeOffset now)
     {
         var steps = new List<Step>();

@@ -137,6 +137,23 @@ public sealed class FolderPollSchedule
         return true;
     }
 
+    /// <summary>
+    /// At most <paramref name="most"/> of the folders that are due, those that
+    /// have been for the longest (never listed first), in the order given.
+    /// </summary>
+    public IReadOnlyList<string> LongestDue(IReadOnlyList<string> folders, int most)
+    {
+        lock (_gate)
+        {
+            var longest = folders
+                .Where(IsDue)
+                .OrderBy(folder => _entries.TryGetValue(folder, out var entry) ? entry.Next : DateTimeOffset.MinValue)
+                .Take(most)
+                .ToHashSet(StringComparer.Ordinal);
+            return folders.Where(longest.Contains).ToList();
+        }
+    }
+
     /// <summary>The folder a server path is in: "a/b" for "a/b/c" and for "a/b/c.txt", "" at the top.</summary>
     internal static string ParentOf(string path)
     {

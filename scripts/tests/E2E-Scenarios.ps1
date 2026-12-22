@@ -88,6 +88,42 @@ function Update-LocalFolder([string]$Folder) {
     }
 }
 
+# Deletes for good as Explorer does, with the shell's own file operation, which
+# says that all went well also where something stayed.
+function Remove-LocalInExplorer([string]$Relative) {
+    if (-not ("OpenCfDriveE2E.Shell" -as [type])) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+namespace OpenCfDriveE2E
+{
+    public static class Shell
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Operation
+        {
+            public IntPtr Window; public uint What; public string From; public string To;
+            public ushort Flags; public int Aborted; public IntPtr Names; public string Title;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperationW(ref Operation operation);
+
+        // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI.
+        public static int Delete(string path)
+        {
+            var operation = new Operation { What = 3, From = path + "\0\0", Flags = 0x4 | 0x10 | 0x400 };
+            var result = SHFileOperationW(ref operation);
+            return result != 0 ? result : operation.Aborted;
+        }
+    }
+}
+'@
+    }
+    $result = [OpenCfDriveE2E.Shell]::Delete((Get-LocalPath $Relative))
+    if ($result -ne 0) { throw "The shell did not delete '$Relative' ($result)." }
+}
+
 # The names in a local folder, sorted, listed as Explorer lists it: the first
 # listing of a folder asks the server.
 function Get-LocalNames([string]$Folder) {
@@ -784,9 +820,6 @@ function Get-E2EScenarios {
             Wait-Local "" { Test-Local "s22-dir" } "s22-dir did not appear locally."
             if (-not (Test-OnlineOnlyFolder "s22-dir")) { throw "s22-dir shows as available before it was ever listed." }
             Wait-Local "s22-dir" { Test-Local "s22-dir/f.txt" } "s22-dir\f.txt did not appear locally."
-            # Keep one file locally so this folder exercises the local-folder
-            # polling path; online-only folders are intentionally refreshed only
-            # when they are opened again after the poll interval.
             Assert-Local "s22-dir/f.txt" "s22"
             if (Test-OnlineOnlyFolder "s22-dir") { throw "s22-dir still shows as online-only after it was listed." }
             Set-RemoteFile "s22-dir/g.txt" "g"
@@ -949,15 +982,15 @@ function Get-E2EScenarios {
             Assert-Local "s31-dir/offline.txt" "offline"
         }
 
-        # A folder opened once is not re-listed on every sync run (a run may
-        # mark it to be listed when next opened), and keeps its files.
-        New-E2EScenario "S32" "a folder opened once is not re-listed by sync runs and keeps its files" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        # A folder opened once has its turn like the others: the scheduled
+        # runs right after it was listed leave it alone, and it keeps its files.
+        New-E2EScenario "S32" "a folder opened once is not re-listed by the next scheduled runs and keeps its files" -Budget @{ DownloadBytes = 3 } -CloudOnly {
             Set-RemoteFile "s32-dir/f.txt" "s32"
             Wait-Local "" { Test-Local "s32-dir" } "s32-dir did not appear locally."
             Wait-Local "s32-dir" { Test-Local "s32-dir/f.txt" } "s32-dir\f.txt did not appear locally."
             $from = Get-LogLength $script:E2ERcloneLog
-            Sync-Remote
-            Sync-Remote
+            Sync-Scheduled
+            Sync-Scheduled
             $listings = @(Get-RcloneListings $from "s32-dir")
             if ($listings.Count -gt 0) { throw "After being opened, s32-dir was listed $($listings.Count) time(s) by sync runs: $($listings -join ' | ')" }
             if (-not (Test-Local "s32-dir/f.txt")) { throw "s32-dir\f.txt is gone although s32-dir stays populated." }
@@ -1038,23 +1071,20 @@ function Get-E2EScenarios {
             Assert-RemoteText "s34.txt" "s34-server-v2-longer"
         }
 
-        # A folder holding nothing local is not listed by sync runs: a run
-        # marks it to be listed when it is next opened, and opening it shows
-        # what changed on the server meanwhile.
-        New-E2EScenario "S35" "an online-only folder is marked by a sync run, and opening it shows the server's change" -Budget @{ DownloadBytes = 15 } -CloudOnly {
+        # A folder holding nothing local is kept current by the sync runs too,
+        # and never goes back to online-only: Explorer cannot delete one that
+        # did (C36).
+        New-E2EScenario "S35" "an opened folder holding nothing local gets the server's change from sync now, without being opened" -Budget @{ DownloadBytes = 15 } -CloudOnly {
             Set-RemoteFile "s35-dir/f.txt" "s35-v1"
             Wait-Local "" { Test-Local "s35-dir" } "s35-dir did not appear locally."
             Wait-Local "s35-dir" { Test-Local "s35-dir/f.txt" } "s35-dir\f.txt did not appear locally."
             Set-RemoteFile "s35-dir/f.txt" "s35-version-two"
             $from = Get-LogLength $script:E2ERcloneLog
             Sync-Remote
-            $listings = @(Get-RcloneListings $from "s35-dir")
-            if ($listings.Count -gt 0) { throw "A sync run listed the online-only s35-dir $($listings.Count) time(s): $($listings -join ' | ')" }
+            if (@(Get-RcloneListings $from "s35-dir").Count -eq 0) { throw "Sync now did not list s35-dir, which holds nothing local." }
+            Wait-Local "" { (Get-LocalLength "s35-dir/f.txt") -eq 15 } "Sync now did not bring the server's change to s35-dir\f.txt."
             # Read from its parent's entry, so it does not open the folder.
-            if (-not (Test-OnlineOnlyFolder "s35-dir")) { throw "The sync run did not mark s35-dir to be listed when it is next opened." }
-
-            Wait-Local "s35-dir" { (Get-LocalLength "s35-dir/f.txt") -eq 15 } "Opened again, s35-dir did not show the server's change to f.txt."
-            if (@(Get-RcloneListings $from "s35-dir").Count -eq 0) { throw "Opening s35-dir did not list it from the server." }
+            if (Test-OnlineOnlyFolder "s35-dir") { throw "A sync run made s35-dir online-only again." }
             Assert-Local "s35-dir/f.txt" "s35-version-two"
         }
 
@@ -1174,9 +1204,8 @@ function Get-E2EScenarios {
         # download is restarted as that version. One grew; one was rewritten at
         # the same size, told by its time where the server keeps the time it
         # is sent (one that stamps its own can give the second of the version
-        # before, and then it is handed over as it is). The folder holds
-        # nothing local, so the sync run before marks it to be listed only when
-        # it is next opened, and nothing here opens it: only the download can
+        # before, and then it is handed over as it is). No sync run comes
+        # between the change and the reads: only the download can
         # find the change. A sync run after the reads sends nothing back and
         # keeps no conflict copy: neither file was edited here.
         New-E2EScenario "S43" "a file changed on the server is read whole at its new size, and an edit of it is no conflict" -Budget @{ DownloadBytes = 43; Uploads = 1 } -CloudOnly {
@@ -1514,8 +1543,7 @@ function Get-E2EScenarios {
             Assert-Local "client-folder-listed-renamed/sub/v.txt" "v"
         }
         # Explorer's New folder, left for a while before it is renamed: the
-        # sync run in between marks it to be listed from the server when next
-        # opened (it holds nothing local). The rename must still reach the
+        # sync run in between lists it. The rename must still reach the
         # server as a rename, not delete the folder there first.
         New-E2EScenario "C32" "client creates a folder, a sync run passes, then it is renamed: the server has it under the new name" -Budget @{ ServerFolders = 1; ServerRenames = 1; ServerDeletes = 1 } -CloudOnly {
             New-Item -ItemType Directory -Path (Get-LocalPath "c32-New folder") | Out-Null
@@ -1586,6 +1614,24 @@ function Get-E2EScenarios {
             Wait-Remote { Test-RemoteItem "c35-renamed.txt" } "c35-renamed.txt did not reach the server."
             Assert-RemoteMissing "c35-New Text Document.txt"
             Assert-Local "c35-renamed.txt" ""
+        }
+
+        # Deleted as Explorer does it, which is not what Remove-Item does (C10):
+        # the shell does not look into a folder Windows takes for not listed,
+        # and it leaves a folder empty that had subfolders; and it says that all
+        # went well either way. The folders were opened before, and nothing in
+        # them is on this PC. One removal per file, and one of the folder.
+        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 4 } -CloudOnly {
+            Set-RemoteFile "c36-dir/a.txt" "a"
+            Set-RemoteFile "c36-dir/sub/b.txt" "b"
+            Set-RemoteFile "c36-dir/sub/deep/c.txt" "c"
+            Wait-Local "" { Test-Local "c36-dir" } "c36-dir did not appear locally."
+            foreach ($folder in @("c36-dir", "c36-dir/sub", "c36-dir/sub/deep")) { Update-LocalFolder $folder }
+            Sync-Remote
+            Remove-LocalInExplorer "c36-dir"
+            Wait-Remote { -not (Test-RemoteItem "c36-dir/a.txt") -and -not (Test-RemoteItem "c36-dir/sub/deep/c.txt") -and -not (Test-RemoteItem "c36-dir") } "c36-dir is still on the server."
+            Sync-Remote
+            if (Test-Local "c36-dir") { throw "c36-dir is still here, or came back." }
         }
 
         # ---------------- a slow or big server ----------------

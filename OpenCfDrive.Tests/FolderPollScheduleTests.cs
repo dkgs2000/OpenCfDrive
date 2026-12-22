@@ -298,6 +298,24 @@ public sealed class FolderPollScheduleTests
         Assert.Equal(1, schedule.CountDueWithin(["", "quiet"], TimeSpan.FromMinutes(1)));
     }
 
+    /// <summary>Of thousands of folders a run takes a few; each has its turn, the one that waited longest first.</summary>
+    [Fact]
+    public void LongestDue_TakesAFew_NeverListedFirst_AndEachHasItsTurn()
+    {
+        var schedule = NewSchedule();
+        schedule.Listed("b", "x");
+        _clock.Advance(TimeSpan.FromSeconds(5));
+        schedule.Listed("a", "x");
+        _clock.Advance(Interval);
+        schedule.Listed("not due", "x");
+        string[] folders = ["a", "b", "never", "not due"];
+
+        Assert.Equal(["b", "never"], schedule.LongestDue(folders, 2));
+        schedule.Listed("b", "x");
+        schedule.Listed("never", "x");
+        Assert.Equal(["a"], schedule.LongestDue(folders, 2));
+    }
+
     [Fact]
     public void ACapBelowTheInterval_IsTheInterval()
     {

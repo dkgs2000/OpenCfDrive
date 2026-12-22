@@ -242,30 +242,6 @@ public sealed class SyncSchedulerTests : IDisposable
         }
     }
 
-    [Fact]
-    public void TheRelistAge_CanBeZero_AndIsTheIntervalWhenNotSet()
-    {
-        var interval = Environment.GetEnvironmentVariable(SyncScheduler.IntervalVariable);
-        var relist = Environment.GetEnvironmentVariable(SyncScheduler.RelistVariable);
-        try
-        {
-            Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, "7");
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, "0");
-            Assert.Equal(TimeSpan.Zero, SyncScheduler.ConfiguredRelistAge());
-
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, "-1");
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
-
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, null);
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, interval);
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, relist);
-        }
-    }
-
     /// <summary>A run a timer started fails with no one waiting for it: the failure is told, and the next run still comes.</summary>
     [Fact]
     public async Task ARunThatFails_IsTold_AndTheRunsGoOn()
