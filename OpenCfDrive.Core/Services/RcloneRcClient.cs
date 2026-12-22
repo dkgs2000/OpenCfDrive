@@ -286,14 +286,19 @@ public sealed partial class RcloneRcClient : IDisposable
         {
             await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
         }
-        catch (HttpRequestException ex) when (CloudFiles.UploadRetries.IsForbidden(ex.Message) || ex.Message.Contains(S3Forbidden, StringComparison.Ordinal))
+        catch (HttpRequestException ex) when (CloudFiles.UploadRetries.IsForbidden(ex.Message) || NotAllowed().IsMatch(ex.Message))
         {
             // The server is there.
         }
     }
 
-    /// <summary>S3's 403 to a HEAD, which has no body to say AccessDenied in.</summary>
-    private const string S3Forbidden = "StatusCode: 403,";
+    /// <summary>
+    /// What else says that a server is there and does not allow it: S3's 403
+    /// to a HEAD, which has no body to say AccessDenied in, and SMB's "Access
+    /// Denied". Only for the check: it gives nothing up.
+    /// </summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b403\b|\baccess (is )?denied\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex NotAllowed();
 
     /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
     private static CloudItem? ParseItem(JsonElement entry, string? hashType)

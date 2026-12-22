@@ -1636,7 +1636,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
-            _server.Failed(ex.Message);
+            // One that a check found out took the drive offline then. The
+            // other uploads of the run have ended only now, and the server
+            // may be back since.
+            if (ex is not ServerUnreachableException)
+            {
+                _server.Failed(ex.Message);
+            }
+
             ReportKeptOffline(LocalChangePlanner.Plan(_changes.Pending(), this, DateTimeOffset.UtcNow));
         }
         finally

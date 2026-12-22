@@ -406,6 +406,7 @@ public sealed class RcloneRcClientTests
     [Theory]
     [InlineData("read metadata failed: 403 Forbidden", true)] // WebDAV
     [InlineData("operation error S3: HeadObject, https response error StatusCode: 403, RequestID: , HostID: , api error Forbidden: Forbidden", true)]
+    [InlineData("response error: {Access Denied} A process has requested access to an object but has not been granted those access rights.", true)] // SMB (its library's words, not seen)
     [InlineData("read metadata failed: error code: 1033: 530 ", false)] // Cloudflare, for a server that is down
     [InlineData("read metadata failed: error code: 502: 502 Bad Gateway", false)]
     [InlineData("operation error S3: HeadObject, https response error StatusCode: 530, RequestID: , HostID: , api error UnknownError: UnknownError", false)]

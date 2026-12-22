@@ -108,6 +108,52 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// Two uploads of one run: the server is down for the one that ends first,
+    /// and back before the other ends. The run ends only then, and the outage
+    /// is over: the drive does not go offline for it again.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnOutageThatIsOverBeforeTheRunEnds_IsNotTakenForANewOne()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "one/online-only.txt", "there"u8.ToArray());
+        await using var drive = await StartDriveAsync(env, server);
+
+        // Both made while the drive is offline, so one run sends them.
+        server.GoDown();
+        var offline = drive.Next(WentOffline);
+        File.WriteAllText(drive.PathOf("long.txt"), "takes long");
+        File.WriteAllText(drive.PathOf("short.txt"), "is short");
+        await offline.WaitAsync(Timeout);
+        await StillDownAsync(drive);
+        var longHeld = server.HoldUploadOf("long.txt");
+        var shortHeld = server.HoldUploadOf("short.txt");
+        server.ComeBack();
+        var run = drive.Engine.SyncNowAsync();
+        await Task.WhenAll(longHeld, shortHeld).WaitAsync(Timeout);
+
+        server.GoDown();
+        offline = drive.Next(WentOffline);
+        server.ReleaseUploadOf("short.txt");
+        await offline.WaitAsync(Timeout);
+
+        // Back: a file opened offline has the server checked.
+        server.ComeBack();
+        var online = drive.Next("working online");
+        TryRun($"/c type \"{Path.Combine(drive.PathOf("one"), "online-only.txt")}\" > nul 2> nul");
+        await online.WaitAsync(Timeout);
+
+        var sent = new[] { "long.txt", "short.txt" }.Select(name => drive.Next($"Uploaded '{name}'")).ToList();
+        server.ReleaseUploadOf("long.txt");
+        await Task.WhenAll(sent.Append(run)).WaitAsync(Timeout);
+        Assert.Equal(2, drive.Logged.Count(line => line.Contains(WentOffline, StringComparison.Ordinal)));
+        Assert.True(drive.Engine.IsOnline, "The drive is offline, and its server is back.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
     /// A folder deleted here goes file by file: the first that cannot be asked
     /// for tells that the server is down, and the others are not asked for.
     /// </summary>

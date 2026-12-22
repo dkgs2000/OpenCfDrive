@@ -166,6 +166,26 @@ internal sealed class TamperingServer : IDisposable
         Interlocked.Exchange(ref _hold, next)?.TrySetResult();
     }
 
+    private readonly ConcurrentDictionary<string, (TaskCompletionSource Held, TaskCompletionSource Release)> _heldUploads = new(StringComparer.Ordinal);
+
+    /// <summary>The uploads of one file ("big.txt", also under rclone's temporary name) are not read until <see cref="ReleaseUploadOf"/>.</summary>
+    /// <returns>Completes when one is held.</returns>
+    public Task HoldUploadOf(string name)
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _heldUploads[name] = (held, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        return held.Task;
+    }
+
+    /// <summary>It goes on, or is answered for if the server is down by now.</summary>
+    public void ReleaseUploadOf(string name)
+    {
+        if (_heldUploads.TryRemove(name, out var upload))
+        {
+            upload.Release.TrySetResult();
+        }
+    }
+
     /// <summary>The files downloaded (GET), in order.</summary>
     public ConcurrentQueue<string> Downloads { get; } = new();
 
@@ -239,6 +259,16 @@ internal sealed class TamperingServer : IDisposable
         if (request.HttpMethod == "PUT")
         {
             Uploads.Enqueue(path);
+            if (_heldUploads.FirstOrDefault(held => path.Contains(held.Key, StringComparison.Ordinal)).Value is { Held: { } reached, Release: { } release })
+            {
+                reached.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+                if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+
             var buffer = new byte[64 * 1024];
             var half = Math.Max(1, request.ContentLength64 / 2);
             var lose = Interlocked.Decrement(ref _loseConnections) >= 0;
@@ -487,6 +517,11 @@ internal sealed class TamperingServer : IDisposable
     public void Dispose()
     {
         Release();
+        foreach (var name in _heldUploads.Keys)
+        {
+            ReleaseUploadOf(name);
+        }
+
         ReleaseDownloads();
         ReleaseListing();
         _listener.Close();
