@@ -930,8 +930,11 @@ public sealed class SyncRootConnection : IDisposable
 
             // Windows Search re-reads folders that change. One listed before
             // is answered from what is on disk, with no listing for the
-            // indexer; the background sync brings what is missing.
-            if (IsSearchIndexer(info) && WasListedBefore(directory))
+            // indexer. Not where something it was listed with is not there
+            // (registering the drive anew removes what is online-only): it
+            // would look empty to every program until the background sync's
+            // turn for it.
+            if (IsSearchIndexer(info) && WasListedBefore(directory) && HasWhatItWasListedWith(directory))
             {
                 TransferPlaceholders(info, [], StatusSuccess, populated: true);
                 if (_answeredForIndexer.TryAdd(directory, 0))
@@ -1288,6 +1291,9 @@ public sealed class SyncRootConnection : IDisposable
         _listedOk.ContainsKey(directory) ||
         (directory.Length > 0 && _store.WasListed(directory)) ||
         _store.GetChildren(directory).Count > 0;
+
+    private bool HasWhatItWasListedWith(string directory) =>
+        _store.GetChildren(directory).All(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
 
     /// <summary>
     /// The folder is made now: what was listed under its name was another one,

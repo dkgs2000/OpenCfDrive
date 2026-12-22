@@ -93,14 +93,33 @@ public class LocalChangePlannerTests
     {
         var folder = Deleted("docs/", 1);
         Assert.Empty(LeftBehind(InOrder(folder)));
-        Assert.Single(LeftBehind(InOrder(folder), 1));
-        Assert.Empty(LeftBehind(InOrder(folder, Deleted("docs/a.txt", 11)), 1));
-        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt")), 1));
+        Assert.Single(LeftBehind(InOrder(folder), known: true));
+        Assert.Empty(LeftBehind(InOrder(folder, Deleted("docs/a.txt", 11)), known: true));
+        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt")), known: true));
         Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt"), Deleted("docs/sub/", 2))));
     }
 
-    private static IReadOnlyList<LocalChange> LeftBehind(List<LocalChange> changes, params long[] known) =>
-        LocalChangePlanner.LeftBehind(changes, known.ToHashSet());
+    /// <summary>
+    /// <c>rd docs</c> is refused, <c>del docs\a.txt</c> is sent, and <c>rd docs\sub</c>
+    /// comes after that: the folder had a file when it was tried, and stays.
+    /// </summary>
+    [Fact]
+    public void AFolderThatHadAFileWhenItWasTried_IsNotLeftBehind_OnceThatIsSentEither()
+    {
+        var known = new Dictionary<long, bool>();
+        var (folder, file, sub) = (Deleted("docs/", 1), Deleted("docs/a.txt", 11), Deleted("docs/sub/", 2));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder, file), known));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder), known));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder, sub), known));
+
+        // Nothing is kept of a delete that is done with.
+        LocalChangePlanner.LeftBehind([], known);
+        Assert.Empty(known);
+    }
+
+    /// <param name="known">What an earlier run found out about the first of them.</param>
+    private static IReadOnlyList<LocalChange> LeftBehind(List<LocalChange> changes, bool? known = null) =>
+        LocalChangePlanner.LeftBehind(changes, known is { } was ? new Dictionary<long, bool> { [1] = was } : []);
 
     /// <summary>A program tried to remove a folder that still had files, and then deleted those: the folder itself was refused, and stays.</summary>
     [Fact]
@@ -109,10 +128,62 @@ public class LocalChangePlannerTests
         Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/a.txt", 11))));
         Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/a.txt", 11), Deleted("docs/sub/", 2))));
         Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/", 2), Deleted("docs/a.txt", 11))));
+    }
 
-        // Tried again once the files were gone, it is that try that counts.
-        Assert.Equal([3], LeftBehind(InOrder(
-            Deleted("docs/", 1), Deleted("docs/a.txt", 11), Deleted("docs/", 1), Deleted("docs/sub/", 2))).Select(c => c.Seq));
+    /// <summary>A first delete of the folder was refused; then Explorer deletes it. It is the last try that counts.</summary>
+    [Fact]
+    public void AFolderTriedAgain_OnceItsFilesAreGone_IsLeftBehind()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        var known = new Dictionary<long, bool>();
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        Assert.Empty(LocalChangePlanner.LeftBehind(changes.Pending(), known));
+        changes.Deleted(Local("docs/a.txt"), "docs/a.txt", 11, isDirectory: false);
+        Assert.Empty(LocalChangePlanner.LeftBehind(changes.Pending(), known));
+
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+        Assert.Equal("docs/", Assert.Single(LocalChangePlanner.LeftBehind(changes.Pending(), known)).RemotePath);
+        Assert.Equal(["docs/", "docs/a.txt", "docs/sub/"], changes.Pending().Select(c => c.RemotePath));
+    }
+
+    /// <summary>
+    /// The service stops between Explorer's delete and the run that sends it.
+    /// The folder left behind is still known for the one deleted; and where it
+    /// cannot go, what was deleted in it does.
+    /// </summary>
+    [Fact]
+    public void AfterARestart_AFolderLeftBehind_IsStillFound_AndTheDeletesInItAreSent()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs/a.txt"), "docs/a.txt", 11, isDirectory: false);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        Assert.Equal("docs/", Assert.Single(LocalChangePlanner.LeftBehind(restarted.Pending(), new Dictionary<long, bool>())).RemotePath);
+
+        var plan = LocalChangePlanner.Plan(restarted.Pending(), new Drive().Folder("docs", fileId: 1), DateTimeOffset.UtcNow);
+        Assert.Equal([Local("docs/a.txt"), Local("docs/sub")], plan.Deletes.Select(d => d.LocalPath));
+        Assert.Equal("docs/", Assert.Single(plan.Later).RemotePath);
+    }
+
+    private sealed class TempDatabase : IDisposable
+    {
+        private readonly string _path = Path.Combine(Path.GetTempPath(), $"opencfdrive-changes-{Guid.NewGuid():N}.db");
+
+        public TempDatabase()
+        {
+            Store = new SqliteMetadataStore(_path);
+            Store.Initialize();
+        }
+
+        public SqliteMetadataStore Store { get; }
+
+        public void Dispose() => SqliteMetadataStore.Delete(_path);
     }
 
     [Fact]

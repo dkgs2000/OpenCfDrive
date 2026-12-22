@@ -140,7 +140,11 @@ The invariants below spell out how.
   lists the ten that have been due the longest (`OnlineOnlyPerRun`): there can
   be thousands, they are listed one at a time, and what is changed here
   meanwhile waits for the run to end. The `sync` request lists them all, ten a
-  run, one run after the other. Folders never opened are not listed until they
+  run, one run after the other; asked again before it is through, it goes on
+  with those it had not come to. A folder the server answers with an error is
+  tried again after one interval, then after twice as long each time, up to the
+  same 30 min: otherwise ten that always fail would be all that a run takes.
+  Folders never opened are not listed until they
   are. The client never relies on server notifications.
 - **A folder once listed is never given on-demand population again.** Versions
   up to 0.7.4 did that to online-only folders, to have Windows ask for them when
@@ -383,7 +387,9 @@ The invariants below spell out how.
   here if it is the same one (by its file id) and empty, before the run is
   planned, so it is one delete on the server too. Where a file in it was deleted
   after it, it still had files when it was tried: a program tried `rd` on it,
-  which Windows refuses, and the folder stays.
+  which Windows refuses, and the folder stays, unless it is tried again later.
+  The journal keeps the id of a deleted folder for this: after a restart
+  nothing else tells that the folder there is the one that was deleted.
 - **Windows may refuse a rename after it was reported,** too: the file it
   would replace is open, say. The same file id tells: a renamed item that is
   still at its old name, or was reported there later, was not renamed, and
@@ -947,7 +953,8 @@ move exist on only some remotes, so they aren't used either.
   Another program that reads a folder (a file dialog, a script) gets what the
   background sync last found. Requests from
   Windows Search for a folder listed before are answered from disk, so the
-  indexer never brings the per-folder listings back. Folders never opened are
+  indexer never brings the per-folder listings back; but for one that has lost
+  something it was listed with, which would look empty then. Folders never opened are
   listed when they are, and are empty while the server can't be reached.
 - The background sync lists every folder that was ever opened, one at a time,
   every 30 s at most, and less and less often while its listing does not

@@ -136,10 +136,12 @@ public sealed class SqliteMetadataStore
                 Kind TEXT NOT NULL,
                 RemotePath TEXT NOT NULL,
                 LocalPath TEXT NOT NULL,
-                NewLocalPath TEXT
+                NewLocalPath TEXT,
+                FileId INTEGER NOT NULL DEFAULT 0
             );
         ";
         pendingTable.ExecuteNonQuery();
+        EnsureColumn(connection, "FileId", "INTEGER NOT NULL DEFAULT 0", table: "PendingChanges");
 
         // The files lately sent and downloaded, for the app's list of them.
         using var transfersTable = connection.CreateCommand();
@@ -183,10 +185,11 @@ public sealed class SqliteMetadataStore
         return results;
     }
 
-    private static void EnsureColumn(SqliteConnection connection, string name, string definition)
+    private static void EnsureColumn(SqliteConnection connection, string name, string definition, string table = "Files")
     {
         using var check = connection.CreateCommand();
-        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('Files') WHERE name = @name;";
+        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info(@table) WHERE name = @name;";
+        check.Parameters.AddWithValue("@table", table);
         check.Parameters.AddWithValue("@name", name);
         var exists = Convert.ToInt64(check.ExecuteScalar() ?? 0L) > 0;
         if (exists)
@@ -195,7 +198,7 @@ public sealed class SqliteMetadataStore
         }
 
         using var alter = connection.CreateCommand();
-        alter.CommandText = $"ALTER TABLE Files ADD COLUMN {name} {definition};";
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {name} {definition};";
         alter.ExecuteNonQuery();
     }
 
@@ -377,6 +380,19 @@ public sealed class SqliteMetadataStore
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = "UPDATE Files SET Listed = 1 WHERE RemotePath = @remotePath AND IsDirectory = 1;";
+        command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// The folder is made anew here, with nothing in it: Windows has it listed
+    /// when it is opened, whatever was listed under its name before.
+    /// </summary>
+    public void MarkNotListed(string directory)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE Files SET Listed = 0 WHERE RemotePath = @remotePath AND Listed = 1;";
         command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
         command.ExecuteNonQuery();
     }
@@ -703,7 +719,7 @@ public sealed class SqliteMetadataStore
     /// <param name="remotePath">The item's server path (folders end in '/').</param>
     /// <param name="localPath">Where it was; for a rename, <paramref name="newLocalPath"/> is where it is now.</param>
     /// <returns>The change's id, the one kept before when it is already there.</returns>
-    public long AddPendingChange(PendingChangeKind kind, string remotePath, string localPath, string? newLocalPath = null)
+    public long AddPendingChange(PendingChangeKind kind, string remotePath, string localPath, string? newLocalPath = null, long fileId = 0)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
@@ -713,12 +729,15 @@ public sealed class SqliteMetadataStore
              WHERE NOT EXISTS (
                 SELECT 1 FROM PendingChanges
                  WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, ''));
+            UPDATE PendingChanges SET FileId = @fileId
+             WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, '') AND FileId <> @fileId;
             SELECT Id FROM PendingChanges
              WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, '');";
         command.Parameters.AddWithValue("@kind", kind.ToString());
         command.Parameters.AddWithValue("@remotePath", remotePath);
         command.Parameters.AddWithValue("@localPath", localPath);
         command.Parameters.AddWithValue("@newLocalPath", newLocalPath ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@fileId", fileId);
         return (long)command.ExecuteScalar()!;
     }
 
@@ -727,7 +746,7 @@ public sealed class SqliteMetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT Id, Kind, RemotePath, LocalPath, NewLocalPath FROM PendingChanges ORDER BY Id;";
+        command.CommandText = "SELECT Id, Kind, RemotePath, LocalPath, NewLocalPath, FileId FROM PendingChanges ORDER BY Id;";
         using var reader = command.ExecuteReader();
         var results = new List<PendingChange>();
         while (reader.Read())
@@ -737,7 +756,8 @@ public sealed class SqliteMetadataStore
                 Enum.Parse<PendingChangeKind>(reader.GetString(1)),
                 reader.GetString(2),
                 reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4)));
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.GetInt64(5)));
         }
 
         return results;
@@ -829,7 +849,8 @@ public sealed record FileRow(
     string? Hash = null);
 
 /// <summary>A delete or rename the user made that has not reached the server yet.</summary>
-public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath);
+/// <param name="FileId">A deleted folder's, 0 for anything else.</param>
+public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath, long FileId = 0);
 
 public sealed class FileRecord
 {

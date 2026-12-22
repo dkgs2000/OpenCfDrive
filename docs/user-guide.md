@@ -180,9 +180,9 @@ choose **Theme** in Settings. Windows 10 has no dark mode for them.
   points (for example `s3 (AWS), region eu-west-1` or
   `crypt over gdrive:secret`), the space used and free, if the server
   reports it, how many items the drive tracks and how much it has downloaded,
-  and how many folders it asks the server about in the background (those
-  holding something on this computer), with how many of them are due in the
-  next minute.
+  and how many folders it asks the server about in the background (those you
+  have opened on this computer), with how many of them are due in the next
+  minute.
   It never shows passwords, keys or tokens.
 - **Recent activity:** uploads, downloads, deletes and warnings, newest first.
   Point at a line to read all of it.

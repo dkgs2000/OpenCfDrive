@@ -5,7 +5,8 @@ namespace OpenCfDrive.Tests.TestSupport;
 
 /// <summary>
 /// Deletes as Explorer does: with the shell's own file operation, for good
-/// (no Recycle Bin), and from another process, since the provider's own
+/// or to the Recycle Bin (which is what the Delete key does), and from another
+/// process, since the provider's own
 /// deletes raise no callbacks. Not the same as <c>rd /s</c> or
 /// <see cref="Directory.Delete(string, bool)"/>: the shell deletes a folder
 /// Windows has not had listed without looking into it, and leaves an empty
@@ -29,20 +30,36 @@ internal static class ShellDelete
             [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
             private static extern int SHFileOperationW(ref Operation operation);
 
-            public static int Delete(string path)
+            public static int Delete(string path, bool toRecycleBin)
             {
-                // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI.
-                var operation = new Operation { What = 3, From = path + "\0\0", Flags = 0x4 | 0x10 | 0x400 };
+                // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI, and FOF_ALLOWUNDO.
+                var operation = new Operation { What = 3, From = path + "\0\0", Flags = (ushort)(0x4 | 0x10 | 0x400 | (toRecycleBin ? 0x40 : 0)) };
                 var result = SHFileOperationW(ref operation);
                 return result != 0 ? result : operation.Aborted;
             }
         }
         "@
-        foreach ($path in $env:SHELL_DELETE -split '\|') { "$([Shell]::Delete($path))" }
+        $paths = $env:SHELL_DELETE -split '\|'
+        foreach ($path in $paths) { "$([Shell]::Delete($path, $env:SHELL_DELETE_TO -eq 'bin'))" }
+        if ($env:SHELL_DELETE_TO -eq 'bin') {
+            # What the test put there, and nothing else, is taken out of the bin again.
+            foreach ($item in @((New-Object -ComObject Shell.Application).Namespace(10).Items())) {
+                $was = Join-Path $item.ExtendedProperty('System.Recycle.DeletedFrom') $item.Name
+                if ($paths -contains $was) {
+                    [Console]::Error.WriteLine("in the bin: $was")
+                    Remove-Item -LiteralPath $item.Path -Recurse -Force
+                    Remove-Item -LiteralPath (Join-Path (Split-Path $item.Path) ((Split-Path $item.Path -Leaf) -replace '^\$R', '$I')) -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
         """;
 
-    /// <summary>One after the other. What the shell answered to each: 0 when it says it is gone.</summary>
-    public static IReadOnlyList<int> Run(params IReadOnlyCollection<string> paths)
+    /// <summary>One after the other, for good. What the shell answered to each: 0 when it says it is gone.</summary>
+    public static IReadOnlyList<int> Run(params IReadOnlyCollection<string> paths) => Run(paths, toRecycleBin: false);
+
+    /// <param name="paths">In the drive of a test.</param>
+    /// <param name="toRecycleBin">As the Delete key does. The bin is left without them.</param>
+    public static IReadOnlyList<int> Run(IReadOnlyCollection<string> paths, bool toRecycleBin)
     {
         var start = new ProcessStartInfo("powershell.exe")
         {
@@ -57,6 +74,7 @@ internal static class ShellDelete
         }
 
         start.Environment["SHELL_DELETE"] = string.Join('|', paths);
+        start.Environment["SHELL_DELETE_TO"] = toRecycleBin ? "bin" : string.Empty;
         using var process = Process.Start(start)!;
         var error = process.StandardError.ReadToEndAsync();
         var text = process.StandardOutput.ReadToEndAsync();

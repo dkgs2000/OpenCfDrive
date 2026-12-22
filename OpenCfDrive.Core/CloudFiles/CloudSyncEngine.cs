@@ -77,6 +77,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Of those, the ones not listed yet, <see cref="OnlineOnlyPerRun"/> less after each run.</summary>
     private volatile IReadOnlyList<string> _askedFor = [];
 
+    /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
+    private volatile int _askedForSoFar;
+
     /// <summary>
     /// Folders whose last listing the server answered with "not found". The
     /// first time is expected (deleted or renamed there) and only logged: the
@@ -242,8 +245,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> _beingSent = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The deletes of folders Explorer may have left behind, by their number (see <see cref="FinishFolderDeletes"/>).</summary>
-    private HashSet<long> _leftBehind = [];
+    /// <summary>Whether Explorer left behind each folder it was told to delete, as far as is known (see <see cref="FinishFolderDeletes"/>).</summary>
+    private readonly Dictionary<long, bool> _leftBehind = [];
 
     /// <summary>
     /// Held by a move on the server of something renamed here, and by a first
@@ -1219,6 +1222,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (item.IsDirectory)
             {
                 _connection?.ForgetListing(relative);
+                if (isKnown)
+                {
+                    _store.MarkNotListed(relative);
+                }
             }
 
             _providerWrites[landingDirectory is null ? localPath : Path.Combine(landingDirectory, Path.GetFileName(relative))] = now;
@@ -1371,14 +1378,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _allAskedFor = true;
-        int before, left = int.MaxValue;
+        int before;
         do
         {
-            before = left;
+            before = _askedForSoFar;
             await scheduler.SyncNowAsync().ConfigureAwait(false);
-            left = _askedFor.Count;
         }
-        while (left > 0 && left < before); // the same as before: stopped, or offline
+        while (_askedFor.Count > 0 && _askedForSoFar != before);
     }
 
     /// <summary>
@@ -1734,9 +1740,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         // One still being deleted now is looked at again by the next run.
-        var left = LocalChangePlanner.LeftBehind(pending, _leftBehind);
-        _leftBehind = left.Select(c => c.Seq).ToHashSet();
-        foreach (var folder in left)
+        foreach (var folder in LocalChangePlanner.LeftBehind(pending, _leftBehind))
         {
             if (_placeholders.QueryState(folder.LocalPath) is not { IsPlaceholder: true, Partial: false } state || state.FileId != folder.FileId)
             {
@@ -1745,13 +1749,35 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             try
             {
-                Directory.Delete(folder.LocalPath);
+                RemoveEmptyFolder(folder.LocalPath);
                 _log?.Invoke($"'{folder.RemotePath}' was deleted here, but Windows left the empty folder: removed it.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Not empty, or in use: it stays for now.
             }
+        }
+    }
+
+    /// <summary>Also a read-only one, as Explorer does. Fails, and leaves the folder as it was, where it is not empty.</summary>
+    private static void RemoveEmptyFolder(string localPath)
+    {
+        var attributes = File.GetAttributes(localPath);
+        if (!attributes.HasFlag(FileAttributes.ReadOnly) || Directory.EnumerateFileSystemEntries(localPath).Any())
+        {
+            Directory.Delete(localPath);
+            return;
+        }
+
+        File.SetAttributes(localPath, attributes & ~FileAttributes.ReadOnly);
+        try
+        {
+            Directory.Delete(localPath);
+        }
+        catch
+        {
+            File.SetAttributes(localPath, attributes);
+            throw;
         }
     }
 
@@ -2171,12 +2197,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (_allAskedFor)
         {
+            // Asked for again before all were listed: it goes on from there,
+            // or on a large drive the last ones would never have their turn.
             _allAskedFor = false;
-            _askedFor = onlineOnly;
+            var left = _askedFor.ToHashSet(StringComparer.Ordinal);
+            _askedFor = [.. onlineOnly.Where(left.Contains), .. onlineOnly.Where(directory => !left.Contains(directory))];
         }
 
         var asked = _askedFor;
         _askedFor = asked.Skip(OnlineOnlyPerRun).ToList();
+        _askedForSoFar += asked.Count - _askedFor.Count;
         if (!await _pollSchedule.CheckAsync(
                 asked.Count > 0 ? asked.Take(OnlineOnlyPerRun).Where(_pollSchedule.IsDue) : _pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun),
                 RefreshInTurnAsync,

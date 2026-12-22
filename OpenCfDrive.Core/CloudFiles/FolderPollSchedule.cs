@@ -16,7 +16,7 @@ public enum FolderCheck
     /// <summary>The server has no such folder: deleted or renamed there, or a folder above it was.</summary>
     NotFound,
 
-    /// <summary>The server answered with an error; the next run tries again.</summary>
+    /// <summary>The server answered with an error; it is tried again, each time after a longer wait.</summary>
     Failed,
 
     /// <summary>The server could not be reached: the run stops.</summary>
@@ -127,6 +127,11 @@ public sealed class FolderPollSchedule
                     return false;
                 }
 
+                if (result is FolderCheck.Failed or FolderCheck.NotFound)
+                {
+                    Failed(current);
+                }
+
                 if (result != FolderCheck.NotFound || current.Length == 0)
                 {
                     break;
@@ -139,7 +144,9 @@ public sealed class FolderPollSchedule
 
     /// <summary>
     /// At most <paramref name="most"/> of the folders that are due, those that
-    /// have been for the longest (never listed first), in the order given.
+    /// have been for the longest (never listed first), in the order given. Of
+    /// those that have been for as long, as all are when they were made due at
+    /// once, the ones not looked at for the longest.
     /// </summary>
     public IReadOnlyList<string> LongestDue(IReadOnlyList<string> folders, int most)
     {
@@ -148,6 +155,7 @@ public sealed class FolderPollSchedule
             var longest = folders
                 .Where(IsDue)
                 .OrderBy(folder => _entries.TryGetValue(folder, out var entry) ? entry.Next : DateTimeOffset.MinValue)
+                .ThenBy(folder => _entries.TryGetValue(folder, out var entry) ? entry.LookedAt : DateTimeOffset.MinValue)
                 .Take(most)
                 .ToHashSet(StringComparer.Ordinal);
             return folders.Where(longest.Contains).ToList();
@@ -217,17 +225,42 @@ public sealed class FolderPollSchedule
     }
 
     /// <summary>
+    /// The folder could not be listed: it is tried again after one interval,
+    /// then after twice as long each time, up to <see cref="MaxInterval"/>, as
+    /// Nextcloud does with what fails. Left due, a few that always fail would
+    /// be all that <see cref="LongestDue"/> ever takes. How long it waits once
+    /// it can be listed again stays.
+    /// </summary>
+    private void Failed(string directory)
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var last = _entries.GetValueOrDefault(directory) ?? new Entry(string.Empty, Interval, now, now);
+            var wait = last.Failing is not { } failing ? Interval
+                : last.Next <= now + Interval / 2 ? Doubled(failing)
+                : failing;
+            _entries[directory] = last with { LookedAt = now, Next = now + Spread(wait), Failing = wait };
+        }
+    }
+
+    /// <summary>
     /// The folder is used here (a local change, a download): it goes back to
-    /// the poll interval, counted from when it was last listed.
+    /// the poll interval, counted from when it was last looked at.
     /// </summary>
     public void Touch(string directory)
     {
         lock (_gate)
         {
-            if (_entries.TryGetValue(directory, out var entry) && entry.Wait > Interval)
+            if (_entries.TryGetValue(directory, out var entry) && (entry.Wait > Interval || entry.Failing > Interval))
             {
-                var next = entry.ListedAt + Interval;
-                _entries[directory] = entry with { Wait = Interval, Next = next < entry.Next ? next : entry.Next };
+                var next = entry.LookedAt + Interval;
+                _entries[directory] = entry with
+                {
+                    Wait = Interval,
+                    Failing = entry.Failing is null ? null : Interval,
+                    Next = next < entry.Next ? next : entry.Next,
+                };
             }
         }
     }
@@ -289,5 +322,7 @@ public sealed class FolderPollSchedule
 
     private TimeSpan Spread(TimeSpan wait) => wait * (1 + Jitter * (2 * _random() - 1));
 
-    private sealed record Entry(string Fingerprint, TimeSpan Wait, DateTimeOffset ListedAt, DateTimeOffset Next);
+    /// <param name="LookedAt">When it was last listed, or could not be.</param>
+    /// <param name="Failing">How long it waits as it could not be listed the last time; null when it was.</param>
+    private sealed record Entry(string Fingerprint, TimeSpan Wait, DateTimeOffset LookedAt, DateTimeOffset Next, TimeSpan? Failing = null);
 }

@@ -530,6 +530,97 @@ public sealed class FolderPollScheduleTests
         Assert.Equal(["", "a", "b", "", "a", "b"], server.Asked);
     }
 
+    /// <summary>One that keeps failing is asked about less and less often, up to the longest wait; and as before once it can be listed.</summary>
+    [Fact]
+    public async Task AFolderThatKeepsFailing_WaitsTwiceAsLongEachTime()
+    {
+        var schedule = NewSchedule();
+        var server = new CountingServer(schedule, "", "a");
+        await server.RunAsync();
+        server.Answer("a", FolderCheck.Failed);
+
+        var waited = new List<int>();
+        for (int run = 1, last = 0; waited.Count < 9; run++)
+        {
+            server.Asked.Clear();
+            await RunAfterAsync(server, Interval);
+            if (server.Asked.Contains("a"))
+            {
+                waited.Add(run - last);
+                last = run;
+            }
+        }
+
+        // The first is the wait it had, the second the first one after a failure.
+        Assert.Equal([1, 1, 2, 4, 8, 16, 32, (int)(Max / Interval), (int)(Max / Interval)], waited);
+        Assert.Equal(Interval, schedule.WaitOf("a"));
+
+        // Used here, it is asked about at the next run.
+        schedule.Touch("a");
+        server.Asked.Clear();
+        await RunAfterAsync(server, Interval);
+        Assert.Contains("a", server.Asked);
+    }
+
+    /// <summary>A run takes only a few of the folders that hold nothing local: ones that always fail must not be all it takes.</summary>
+    [Theory]
+    [InlineData(FolderCheck.Failed)]
+    [InlineData(FolderCheck.NotFound)]
+    public async Task FoldersThatCannotBeListed_LeaveTheOthersTheirTurn(FolderCheck answer)
+    {
+        var schedule = NewSchedule();
+        string[] folders = ["bad1", "bad2", "good1", "good2", "good3"];
+        var asked = new List<string>();
+        for (var run = 0; run < 6; run++)
+        {
+            await schedule.CheckAsync(schedule.LongestDue(folders, 2), (folder, _) =>
+            {
+                asked.Add(folder);
+                if (folder.StartsWith("bad"))
+                {
+                    return Task.FromResult(answer);
+                }
+
+                schedule.Listed(folder, "x");
+                return Task.FromResult(FolderCheck.Listed);
+            });
+            _clock.Advance(Interval);
+        }
+
+        Assert.All(folders, folder => Assert.Contains(folder, asked));
+        Assert.True(asked.Count(folder => folder.StartsWith("good")) >= 6);
+    }
+
+    /// <summary>
+    /// A drive that often goes offline has every folder made due each time it
+    /// is back. The ones that did not have their turn before are next, not the
+    /// first of the list again.
+    /// </summary>
+    [Fact]
+    public void MadeDueAgainAndAgain_EveryFolderHasItsTurn()
+    {
+        var schedule = NewSchedule();
+        var folders = Enumerable.Range(0, 12).Select(i => $"f{i:00}").ToList();
+        var asked = new List<string>();
+        for (var reconnect = 0; reconnect < 8; reconnect++)
+        {
+            schedule.MakeAllDue();
+            for (var run = 0; run < 2; run++)
+            {
+                foreach (var folder in schedule.LongestDue(folders, 2))
+                {
+                    asked.Add(folder);
+                    schedule.Listed(folder, "x");
+                }
+
+                _clock.Advance(Interval);
+            }
+        }
+
+        Assert.Equal(folders, asked.Take(12).Order());
+        Assert.All(folders, folder => Assert.InRange(asked.Count(f => f == folder), 2, 3));
+    }
+
     [Fact]
     public async Task AFolderRemovedByAListingAboveIt_HasNothingAboveItListed()
     {

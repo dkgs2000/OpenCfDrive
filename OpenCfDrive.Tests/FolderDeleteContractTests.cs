@@ -35,35 +35,50 @@ public sealed class FolderDeleteContractTests : IDisposable
         Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, _interval);
     }
 
+    public enum DeletedWith
+    {
+        /// <summary>Shift+Delete.</summary>
+        ExplorerForGood,
+
+        /// <summary>Delete.</summary>
+        ExplorerToTheRecycleBin,
+        Rd,
+    }
+
     /// <summary>
     /// Folders opened before and holding nothing local, like a repository
     /// that was only looked at, and ones holding a download: each is gone
     /// here and on the server after one delete, with no empty folder left.
     /// </summary>
     [SkippableTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AFolderOpenedBefore_DeletedInExplorerOrByRd_GoesHereAndOnTheServer(bool inExplorer)
+    [InlineData(DeletedWith.ExplorerForGood)]
+    [InlineData(DeletedWith.ExplorerToTheRecycleBin)]
+    [InlineData(DeletedWith.Rd)]
+    public async Task AFolderOpenedBefore_IsDeleted_HereAndOnTheServer(DeletedWith with)
     {
-        string[] folders = ["flat", "nested", "empty", "downloaded", "read-only"];
+        string[] folders = ["flat", "nested", "empty", "downloaded", "read-only", "read-only folder"];
         Put("flat/a.txt", "nested/a.txt", "nested/sub/b.txt", "nested/sub/deep/c.txt", "nested/sub/deep/deeper/d.txt", "nested/other/e.txt",
-            "empty/x", "downloaded/a.txt", "downloaded/sub/b.txt", "read-only/a.txt", "read-only/sub/b.txt", "stays/a.txt");
+            "empty/x", "downloaded/a.txt", "downloaded/sub/b.txt", "read-only/a.txt", "read-only/sub/b.txt",
+            "read-only folder/a.txt", "read-only folder/sub/b.txt", "stays/a.txt");
         RcloneTestEnvironment.DeleteFile(Url, "empty/x");
         await using var drive = await StartAsync();
         Cmd($"dir /s /b \"{drive.Root}\"");
         Assert.Equal("downloaded/sub/b.txt", Cmd($"type \"{drive.PathOf(@"downloaded\sub\b.txt")}\""));
         Cmd($"attrib +r \"{drive.PathOf(@"read-only\sub\b.txt")}\"");
+        Cmd($"attrib +r \"{drive.PathOf("read-only folder")}\"");
         await SyncTwiceAsync(drive);
 
-        if (inExplorer)
+        if (with == DeletedWith.Rd)
         {
-            Assert.All(ShellDelete.Run(folders.Select(drive.PathOf).ToList()), result => Assert.Equal(0, result));
+            // rd refuses what is read-only, as anywhere in Windows.
+            Cmd($"attrib -r \"{drive.PathOf(@"read-only\sub\b.txt")}\"");
+            Cmd($"attrib -r \"{drive.PathOf("read-only folder")}\"");
+            Cmd(string.Join(" & ", folders.Select(folder => $"rd /s /q \"{drive.PathOf(folder)}\"")));
         }
         else
         {
-            // rd refuses read-only files, as anywhere in Windows.
-            Cmd($"attrib -r \"{drive.PathOf(@"read-only\sub\b.txt")}\"");
-            Cmd(string.Join(" & ", folders.Select(folder => $"rd /s /q \"{drive.PathOf(folder)}\"")));
+            var results = ShellDelete.Run(folders.Select(drive.PathOf).ToList(), toRecycleBin: with == DeletedWith.ExplorerToTheRecycleBin);
+            Assert.All(results, result => Assert.Equal(0, result));
         }
 
         await SyncTwiceAsync(drive);
@@ -209,19 +224,20 @@ public sealed class FolderDeleteContractTests : IDisposable
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await offline.WaitAsync(Timeout);
         Assert.Equal([0], ShellDelete.Run(drive.PathOf("docs")));
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.Equal([], LocalFolders(drive));
-        Assert.True(OnServer("docs/sub/b.txt"));
-
         var deleted = drive.Next("Deleted remote folder");
         if (restarted)
         {
+            // At once: no run has seen the folder Explorer left behind.
             await drive.StopAsync();
+            Assert.True(OnServer("docs/sub/b.txt"));
             server.ComeBack();
             await drive.StartAsync();
         }
         else
         {
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            Assert.Equal([], LocalFolders(drive));
+            Assert.True(OnServer("docs/sub/b.txt"));
             server.ComeBack();
             await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         }
