@@ -59,6 +59,35 @@ public sealed class DriveSettingsTests : IDisposable
         Assert.Contains(SettingsPath, error.Message);
     }
 
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("", "")]
+    [InlineData(".rvt;.rfa;.rte;.rft", ".rvt .rfa .rte .rft")]
+    [InlineData(" RVT, .Rfa  .rvt", ".rvt .rfa")]
+    [InlineData("*;*.rvt;.*;a.rvt;.tar.gz;.;\\.db", "")]
+    public void SendWhileOpen_IsTheListedExtensions_AndNothingByDefault(string? saved, string expected)
+    {
+        var effective = DriveSettingsFile.Resolve(new DriveSettings { SendWhileOpen = saved }, _ => null);
+
+        Assert.Equal(expected, string.Join(' ', effective.SendWhileOpen!));
+    }
+
+    [Fact]
+    public void SendWhileOpen_ComesFromTheEnvironmentFirst_AndStaysWhenOtherSettingsAreSaved()
+    {
+        Directory.CreateDirectory(_folder);
+        File.WriteAllText(SettingsPath, """{ "Remote": "box:", "SendWhileOpen": ".rvt" }""");
+
+        // As the app saves: the settings it read, with what its fields hold.
+        DriveSettingsFile.Save(DriveSettingsFile.Load(SettingsPath) with { Remote = "other:", Theme = AppTheme.Dark }, SettingsPath);
+
+        var saved = DriveSettingsFile.Load(SettingsPath);
+        Assert.Equal(".rvt", saved.SendWhileOpen);
+        Assert.Equal([".rvt"], DriveSettingsFile.Resolve(saved, _ => null).SendWhileOpen!);
+        var environment = new Dictionary<string, string> { [DriveSettingsFile.SendWhileOpenVariable] = ".dwg" };
+        Assert.Equal([".dwg"], DriveSettingsFile.Resolve(saved, environment.GetValueOrDefault).SendWhileOpen!);
+    }
+
     [Fact]
     public void Resolve_PrefersTheEnvironment_ThenTheFile_ThenTheDefault()
     {

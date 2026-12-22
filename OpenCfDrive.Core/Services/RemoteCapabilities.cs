@@ -20,6 +20,9 @@ public sealed record RemoteCapabilities(
     bool SlowModTime,
     bool CanHaveEmptyDirectories)
 {
+    /// <summary>The server copies a file itself, without it passing through this PC.</summary>
+    public bool CanCopy { get; init; }
+
     /// <summary>rclone's fs.ModTimeNotSupported: the remote cannot set a file's time.</summary>
     public const long ModTimeNotSupported = 3153600000000000000;
 
@@ -74,7 +77,10 @@ public sealed record RemoteCapabilities(
             precision,
             Feature("SlowHash", false),
             Feature("SlowModTime", false),
-            Feature("CanHaveEmptyDirectories", true));
+            Feature("CanHaveEmptyDirectories", true))
+        {
+            CanCopy = Feature("Copy", false),
+        };
     }
 
     /// <summary>One line for the log: what tells a change on this remote.</summary>

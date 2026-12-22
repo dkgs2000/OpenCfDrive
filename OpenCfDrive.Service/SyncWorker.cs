@@ -109,9 +109,15 @@ public sealed class SyncWorker(
             return;
         }
 
+        var sendWhileOpen = settings.SendWhileOpen ?? [];
+        if (sendWhileOpen.Count > 0)
+        {
+            logger.LogInformation("Sent while open in another program, from a copy: {Extensions}", string.Join(' ', sendWhileOpen));
+        }
+
         _engine = new CloudSyncEngine(
             syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg), driveName: settings.DriveName,
-            windows: new ExplorerWindows(msg => logger.LogInformation("{Message}", msg)));
+            windows: new ExplorerWindows(msg => logger.LogInformation("{Message}", msg)), sendWhileOpen: sendWhileOpen);
 
         // Every failed sync step, for the app to tell the user about.
         _engine.ProblemReported += message =>

@@ -2031,6 +2031,12 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>The windows open on its folders; none unless a test gives them.</summary>
         public TestWindows? Windows { get; init; }
 
+        /// <summary>The extensions sent while a program holds the file open; none unless a test gives them.</summary>
+        public string[]? SendWhileOpen { get; init; }
+
+        /// <summary>The clock a file held open has to stay unchanged by.</summary>
+        public TimeProvider? FileTime { get; init; }
+
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
 
@@ -2049,7 +2055,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         public async Task StartAsync(Task? started = null)
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time, sendWhileOpen: SendWhileOpen, fileTime: FileTime);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);

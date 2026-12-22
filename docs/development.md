@@ -87,6 +87,7 @@ set.
 | rclone config file | `RcloneConfig` | | rclone's own default |
 | Remote control you run | `RcUrl` | `OPENCFDRIVE_RC_URL` | `http://127.0.0.1:5572` |
 | Its login | `RcUser`, `RcPasswordProtected` | `OPENCFDRIVE_RC_USER`, `OPENCFDRIVE_RC_PASS` | none |
+| Extensions sent while a program holds the file open | `SendWhileOpen` | `OPENCFDRIVE_SEND_WHILE_OPEN` | none |
 | Start at sign-in | `StartAtSignIn` | | on for the installed app |
 | Check for updates | `CheckForUpdates` | | on |
 | Background sync interval | | `OPENCFDRIVE_REMOTE_POLL_SECONDS` | 30 s |

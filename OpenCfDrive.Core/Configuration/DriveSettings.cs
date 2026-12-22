@@ -53,6 +53,14 @@ public sealed record DriveSettings
 
     /// <summary>The app's colours: as Windows' app mode (the default), or always light or dark.</summary>
     public AppTheme? Theme { get; init; }
+
+    /// <summary>
+    /// The extensions of the files sent while a program holds them open for
+    /// writing, as ".rvt;.rfa"; none by default. Only for files a program
+    /// writes whole when it saves: not for databases or mail stores, a copy of
+    /// which taken between two writes is no usable file.
+    /// </summary>
+    public string? SendWhileOpen { get; init; }
 }
 
 /// <summary>How the app's windows are drawn; kept in the settings file by name.</summary>
@@ -91,7 +99,8 @@ public sealed record EffectiveSettings(
     string? RcloneConfig = null,
     string? RcUser = null,
     string? RcPassword = null,
-    string? DriveName = null)
+    string? DriveName = null,
+    IReadOnlyList<string>? SendWhileOpen = null)
 {
     /// <summary>A remote was chosen; without one the service has nothing to sync.</summary>
     public bool HasRemote => Remote.Source != SettingSource.Default;
@@ -105,7 +114,8 @@ public sealed record EffectiveSettings(
     /// <summary>Never the password.</summary>
     public override string ToString() =>
         $"{nameof(EffectiveSettings)} {{ SyncRoot = {SyncRoot}, DriveName = {DriveName}, Remote = {Remote}, RcUrl = {RcUrl}, " +
-        $"ManageRclone = {ManageRclone}, RclonePath = {RclonePath}, RcloneConfig = {RcloneConfig}, RcUser = {RcUser} }}";
+        $"ManageRclone = {ManageRclone}, RclonePath = {RclonePath}, RcloneConfig = {RcloneConfig}, RcUser = {RcUser}, " +
+        $"SendWhileOpen = {string.Join(';', SendWhileOpen ?? [])} }}";
 }
 
 public static class DriveSettingsFile
@@ -132,6 +142,9 @@ public static class DriveSettingsFile
 
     /// <summary>The rclone program to run, ahead of the settings file.</summary>
     public const string RclonePathVariable = "OPENCFDRIVE_RCLONE";
+
+    /// <summary>The extensions sent while open (<see cref="DriveSettings.SendWhileOpen"/>), ahead of the settings file.</summary>
+    public const string SendWhileOpenVariable = "OPENCFDRIVE_SEND_WHILE_OPEN";
 
     /// <summary>Used when no remote is configured (the name the tests give their remote).</summary>
     public const string DefaultRemote = "e2e:";
@@ -220,8 +233,23 @@ public static class DriveSettingsFile
             RcloneConfig: Blank(saved.RcloneConfig),
             RcUser: rcUser,
             RcPassword: rcUser is null ? null : rcPassword,
-            DriveName: Blank(saved.DriveName));
+            DriveName: Blank(saved.DriveName),
+            SendWhileOpen: Extensions(Blank(environment(SendWhileOpenVariable)) ?? saved.SendWhileOpen));
     }
+
+    /// <summary>
+    /// ".rvt; rfa" as [".rvt", ".rfa"]. Anything that is not one plain
+    /// extension (a pattern, a name, a path) is left out: it sends nothing
+    /// rather than more than was meant.
+    /// </summary>
+    private static IReadOnlyList<string> Extensions(string? list) =>
+        (list ?? "")
+            .Split([';', ',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(e => e.StartsWith('.') ? e : "." + e)
+            .Where(e => e.Length > 1 && e.LastIndexOf('.') == 0 && e.IndexOfAny(['*', '?', '/', '\\', ':']) < 0)
+            .Select(e => e.ToLowerInvariant())
+            .Distinct()
+            .ToList();
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 

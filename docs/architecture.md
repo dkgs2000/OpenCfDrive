@@ -719,6 +719,44 @@ The client notices a conflict in two places:
   happened in between, and a rename onto a name another device has just
   taken.
 
+### Files a program holds open for writing
+
+A program that works in a file (a CAD or BIM model) can hold it open for
+writing for hours, and the upload, which shares no writes, is refused all that
+time. For the extensions in `SendWhileOpen` (none by default) the file is sent
+from a copy instead (`OpenFileCopies`):
+
+- Only once its size, write time and file id have stayed as they are for 10 s.
+  The wait is a timer (`TimeProvider`), not a sleep.
+- The copy is made under the file's own name in a folder of its own, outside
+  the drive and on its volume where the state database is there, and removed
+  after the upload; one left by a run that was ended is removed at the next
+  start.
+- The copy counts only if the file still is the same file with the same size
+  and write time, and reads the same a second time (the write time of an open
+  file can lag behind what is written). Otherwise it is thrown away and the
+  file waits again.
+- Everything after that is the upload of the version copied: the guard, what is
+  checked of what arrived and the row are the same, with the copy read where
+  the file would be.
+- The file is not marked in sync while it is held: a write need not show in its
+  size or time. The version sent is remembered in memory (`_sentOpen`), with
+  its SHA-256, and compared once the program closes the file; a restart before
+  that sends it again.
+- A program that saves by renaming the file aside and writing a new one would
+  leave the name missing on the server until the new file is sent. Where the
+  new file is there when the rename is sent, and the server copies files
+  itself, the rename is made as a copy (`operations/copyfile`), by the guard
+  below, and the old name stays until the new file goes over it:
+
+  | Path | Before | After |
+  |---|---|---|
+  | the new name | nothing | the version last seen |
+  | the old name | the version last seen | the version last seen |
+
+  If the old name has another version on the server, it is moved as ever. The
+  copy costs a lookup of the old name and one of the new name more than a move.
+
 ### Every change to the server
 
 An upload, a delete, a rename or move, and a new folder all go through one

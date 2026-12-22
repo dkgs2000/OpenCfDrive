@@ -287,6 +287,35 @@ already downloaded.
   to it on the server. Freeing up space on a file with an edit that hasn't been
   uploaded yet uploads the edit first, so it isn't lost.
 
+### Sending files a program keeps open
+
+Some programs, CAD and BIM ones among them, keep a file open for writing for as
+long as you work in it. By default such a file is sent once the program closes
+it. To have each save sent while it is still open, name the extensions in
+`settings.json` (the app has no field for it) and restart OpenCfDrive:
+
+```json
+"SendWhileOpen": ".rvt;.rfa;.rte;.rft"
+```
+
+- Only files with those extensions, and only while the other program lets
+  others read them.
+- A file is sent once its size and time have not changed for 10 seconds. A copy
+  of it is made, checked against the file, and sent; if the file changed
+  meanwhile, nothing is sent and it is tried again. The copy needs as much free
+  space as the file, and 256 MB more.
+- While the program holds the file open it shows as not yet in sync, though it
+  was sent. It is marked in sync once closed.
+- A save that renames the old file aside and writes a new one under its name
+  keeps the name on the server until the new file is sent, where the new file
+  is there by the time the rename is sent (about a second) and the server can
+  copy files.
+- **Name only files a program writes whole when it saves.** Never databases,
+  mail stores (`.pst`) or anything written bit by bit: a copy taken between two
+  writes is no usable file. A program that pauses for more than 10 seconds in
+  the middle of a save can have that half-written state sent; its next save
+  replaces it.
+
 ## Offline
 
 When the server can't be reached, the drive goes offline and the app shows
@@ -453,7 +482,9 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
     version that changed at the same time. It stays marked, also after it is
     uploaded, until you rename or delete it.
   - **Open in another program** - the file can't be read while that program has
-    it open; it's uploaded once it's closed
+    it open; it's uploaded once it's closed, or, for the
+    [extensions you name](#sending-files-a-program-keeps-open), once it has
+    stopped changing
   - **Couldn't sync** - the last sync attempt for the file failed; the reason
     is shown, and the state clears on the next success for that file.
 - **No cloud badge on file icons.** OpenCfDrive shows the online/offline state

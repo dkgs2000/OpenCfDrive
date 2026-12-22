@@ -716,6 +716,32 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
+    /// Copies a file within the same remote, on the server where it can
+    /// (<c>operations/copyfile</c>). Asked for once, as a move is: sent again
+    /// by itself it could go over what another device has put there meanwhile.
+    /// </summary>
+    public async Task CopyOnServerAsync(
+        string fs,
+        string sourceRemote,
+        string destinationRemote,
+        CancellationToken cancellationToken = default)
+    {
+        var once = await AskingOnceAsync(fs, cancellationToken).ConfigureAwait(false);
+        var payload = new
+        {
+            srcFs = once,
+            srcRemote = sourceRemote,
+            dstFs = once,
+            dstRemote = destinationRemote,
+
+            // rclone's copy has tries of its own, beside the remote's.
+            _config = new { IgnoreTimes = true, LowLevelRetries = 1 },
+        };
+
+        await PostWhileAliveAsync("operations/copyfile", payload, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// What the remote keeps and what costs extra to read
     /// (<c>operations/fsinfo</c>): its hashes, how exact its times are, and
     /// whether it keeps a folder with nothing in it (bucket stores such as S3

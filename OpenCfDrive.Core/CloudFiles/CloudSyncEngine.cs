@@ -23,7 +23,7 @@ public sealed record SyncRootStatus(
 /// When the Cloud Files API is unavailable the engine falls back to an explicit
 /// simulation mode (plain empty files) and never claims to be a mount.
 /// </summary>
-public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
+public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 {
     private readonly string _syncRootPath;
     private readonly string? _driveName;
@@ -301,6 +301,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Disposed with the engine.
     /// </param>
     /// <param name="windowsTime">The clock those looks go by (tests).</param>
+    /// <param name="sendWhileOpen">
+    /// The extensions (".rvt") of files sent while a program holds them open
+    /// for writing; none by default.
+    /// </param>
+    /// <param name="fileTime">The clock a file held open has to stay unchanged by (tests).</param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -312,7 +317,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string? driveName = null,
         Action<string>? itemChanged = null,
         IFolderWindows? windows = null,
-        TimeProvider? windowsTime = null)
+        TimeProvider? windowsTime = null,
+        IReadOnlyCollection<string>? sendWhileOpen = null,
+        TimeProvider? fileTime = null)
     {
         _shown = windows is null
             ? null
@@ -327,6 +334,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _log = log;
         _forceSimulation = forceSimulation;
         _keptVersions = new KeptVersions(dbPath + "-new");
+        _sendWhileOpen = new HashSet<string>(sendWhileOpen ?? [], StringComparer.OrdinalIgnoreCase);
+        _fileTime = fileTime ?? TimeProvider.System;
+        _openCopies = new OpenFileCopies(OpenFileCopies.FolderFor(syncRootPath, dbPath), _fileTime);
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
         // Plain files in mock mode are outside a sync root, where the shell
@@ -496,11 +506,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     _transfers.NoMoreTries(RelativeOf(retry.LocalPath));
                 }
             }
-            else if (!_changes.HasChangeFor(retry.LocalPath) && (!retry.InUse || !IsOpenElsewhere(retry.LocalPath)))
+            else if (!_changes.HasChangeFor(retry.LocalPath) && (!retry.InUse || CanBeSentNow(retry.LocalPath)))
             {
                 _changes.Changed(retry.LocalPath);
             }
         }
+
+        QueueSentOpen();
     }
 
     /// <summary>
@@ -669,6 +681,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async Task<SyncRootStatus> InitializeAsync(CancellationToken cancellationToken = default)
     {
+        _openCopies.RemoveLeftovers();
+
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
         _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
@@ -1690,6 +1704,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         StepAsync(move.From, $"Rename propagation failed for '{ServerName(move.OldLocalPath, move.IsDirectory)}'", "Renaming it on the server failed.", async () =>
         {
             var moved = await RenameRemoteAsync(move).ConfigureAwait(false);
+            if (_sentOpen.TryRemove(move.OldLocalPath, out var sentOpen))
+            {
+                _sentOpen[move.NewLocalPath] = sentOpen;
+            }
 
             // Sent under its new name: a file the server never had. Or one
             // whose edit failed and waits under the old name. Or one with a
@@ -1702,7 +1720,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                            (_retries.Has(move.OldLocalPath) || (!IsSimulated && HasUnsyncedLocalChanges(move.NewLocalPath)))))
             {
                 follow(move.NewLocalPath);
-                if (File.Exists(move.NewLocalPath))
+                // Not where a new file has the old name now (see KeepsOldName).
+                if (File.Exists(move.NewLocalPath) && !(SendsWhileOpen(move.OldLocalPath) && File.Exists(move.OldLocalPath)))
                 {
                     ForgetNotSent(move.OldLocalPath);
                 }
@@ -1804,9 +1823,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Waiting, null, null);
             }
 
+            var whileOpen = SendsWhileOpen(sent) && File.Exists(sent);
+            if (whileOpen)
+            {
+                WakeWhenSettled(sent);
+            }
+
             if (isNew)
             {
-                _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
+                _log?.Invoke(whileOpen
+                    ? $"'{RelativeOf(sent)}' is open in another program; it is sent once it has not changed for {OpenFileCopies.SettleTime.TotalSeconds:0} s. {(ex is NotSettledException ? ex.Message : "")}".TrimEnd()
+                    : $"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
             }
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
@@ -2839,7 +2866,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// use), and this is the next try. Returns the copy's path, or null if it
     /// could not be made.
     /// </summary>
-    private string? KeepConflictCopy(string localPath, string remotePath)
+    private string? KeepConflictCopy(string localPath, string remotePath, string? contentPath = null)
     {
         _notCopiedAside.TryRemove(localPath, out _);
         try
@@ -2852,7 +2879,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             var copy = ConflictCopies.PathFor(localPath, File.GetLastWriteTime(localPath));
-            File.Copy(localPath, copy);
+            File.Copy(contentPath ?? localPath, copy);
             _itemStates.ConflictCopy(copy);
             ReportConflict(copy, $"'{remotePath}' changed here and on the server; the server's version keeps the name, this PC's is kept as '{RelativeOf(copy)}'.");
             return copy;
@@ -2887,7 +2914,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         long size,
         DateTimeOffset? modifiedUtc,
         string? hash,
-        bool compareContent = true)
+        bool compareContent = true,
+        string? contentPath = null)
     {
         // A kept file's version is put in place by its download, which can be
         // between this being found and its turn here: it is not downloaded again.
@@ -2938,7 +2966,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        if (HasUnsyncedLocalChanges(localPath) && KeepConflictCopy(localPath, remotePath) is null)
+        if (HasUnsyncedLocalChanges(localPath) && KeepConflictCopy(localPath, remotePath, contentPath) is null)
         {
             return false;
         }
@@ -3580,14 +3608,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// (rclone may have read either).
     /// </summary>
     /// <returns>What is wrong, and where the version sent is now.</returns>
-    private async Task<(string? Wrong, string? SentAt)> FindWhatArrivedWrongAsync(string localPath, LocalFileVersion sent, CloudItem? arrived)
+    private async Task<(string? Wrong, string? SentAt)> FindWhatArrivedWrongAsync(
+        string localPath, LocalFileVersion sent, CloudItem? arrived, OpenFileCopy? copy)
     {
         if (arrived is null)
         {
             return ("The server took the file, but does not have it.", null);
         }
 
-        var at = WhereIsSent(localPath, sent);
+        var at = WhereIsSent(localPath, sent, copy);
         if (at is null && File.Exists(localPath))
         {
             return (null, null);
@@ -3599,7 +3628,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return ($"What the server has is not what was sent: {arrived.Size} bytes instead of {sent.Length}.", at);
         }
 
-        return at is not null && await HasServerContentAsync(at, arrived.Hash).ConfigureAwait(false) == false && LocalFileVersion.At(at) == sent
+        return at is not null && await HasServerContentAsync(at, arrived.Hash).ConfigureAwait(false) == false && IsStill(at, sent, copy)
             ? ("What the server has is not what was sent: as many bytes, but others.", at)
             : (null, at);
     }
@@ -3610,11 +3639,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// keeps). Null when it is not there as that version: deleted, moved out,
     /// saved over or written since.
     /// </summary>
-    private string? WhereIsSent(string localPath, LocalFileVersion sent)
+    private string? WhereIsSent(string localPath, LocalFileVersion sent, OpenFileCopy? copy = null)
     {
+        // Sent from a copy: the file itself may have other bytes by now.
+        if (copy?.Version == sent)
+        {
+            return copy.Path;
+        }
+
         var at = File.Exists(localPath) ? localPath : LocalFileVersion.FindIn(_syncRootPath, sent.FileId);
         return at is not null && LocalFileVersion.At(at) == sent ? at : null;
     }
+
+    private static bool IsStill(string at, LocalFileVersion sent, OpenFileCopy? copy) =>
+        at == copy?.Path || LocalFileVersion.At(at) == sent;
 
     /// <summary>
     /// Whether what the server has after an upload that arrived wrong is
@@ -3646,10 +3684,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// off, on a server that writes a file in place: shorter than the version
     /// sent, and its beginning.
     /// </summary>
-    private async ValueTask<bool> IsCutOffAsync(string localPath, LocalFileVersion sent, string relative, CloudItem? found, CancellationToken cancellationToken) =>
+    private async ValueTask<bool> IsCutOffAsync(
+        string localPath, LocalFileVersion sent, string relative, CloudItem? found, CancellationToken cancellationToken, OpenFileCopy? copy) =>
         found is { IsDirectory: false, Size: >= 0 } &&
         found.Size < sent.Length &&
-        WhereIsSent(localPath, sent) is { } at &&
+        WhereIsSent(localPath, sent, copy) is { } at &&
         await IsBeginningOfAsync(at, relative, found.Size, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
@@ -3792,6 +3831,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var info = new FileInfo(localPath);
             return !(_lastSyncedState.TryGetValue(localPath, out var synced) &&
                      synced == (info.Length, info.LastWriteTimeUtc));
+        }
+
+        if (IsSentAndStillOpen(localPath))
+        {
+            return false;
         }
 
         var state = _placeholders.QueryState(localPath);
@@ -4567,13 +4611,27 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var replaced = !isDirectory && _store.GetByRemotePath(newRelative) is { IsDirectory: false } row ? row : null;
 
         ServerChangeResult result;
+        var keepOldName = KeepsOldName(oldRelative, newRelative, oldLocalPath, newLocalPath, record, isDirectory);
         await _moveGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            result = await MoveOnServerAsync(oldRelative, newRelative, record, replaced, isDirectory).ConfigureAwait(false);
+            result = await MoveOnServerAsync(oldRelative, newRelative, record, replaced, isDirectory, keepOldName).ConfigureAwait(false);
+
+            // The server has another version under the old name than the one
+            // to copy: moved, as ever, with whatever it is.
+            if (keepOldName && result.Outcome == ServerChangeOutcome.Conflict && result.At?.Path == oldRelative)
+            {
+                keepOldName = false;
+                result = await MoveOnServerAsync(oldRelative, newRelative, record, replaced, isDirectory, keepOldName).ConfigureAwait(false);
+            }
+
             if (!IsTakenOnServer(result, newRelative))
             {
                 RecordMove(oldRelative, newRelative, oldLocalPath, newLocalPath, isDirectory);
+                if (keepOldName)
+                {
+                    await RecordCopyAsync(oldRelative, newRelative, oldLocalPath, record!).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -4600,7 +4658,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var (_, newRemote) = ResolveRemoteFile(newRelative);
         _log?.Invoke(result.Outcome == ServerChangeOutcome.Conflict
             ? $"'{oldRelative}' was moved here to '{newRelative}', but the server no longer has it; it is gone there."
-            : $"Renamed remote {(isDirectory ? "folder " : "")}'{fs}{oldRemote}' -> '{newRemote}'.");
+            : keepOldName
+                ? $"Copied remote '{fs}{oldRemote}' -> '{newRemote}': a new file has the old name here, and is sent over the server's."
+                : $"Renamed remote {(isDirectory ? "folder " : "")}'{fs}{oldRemote}' -> '{newRemote}'.");
         ClearState(newLocalPath);
 
         if (!IsSimulated)
@@ -4675,7 +4735,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// still at its old name the server checks itself (a move of nothing
     /// fails).
     /// </summary>
-    private async Task<ServerChangeResult> MoveOnServerAsync(string oldRelative, string newRelative, FileRecord? record, FileRecord? replaced, bool isDirectory)
+    private async Task<ServerChangeResult> MoveOnServerAsync(
+        string oldRelative, string newRelative, FileRecord? record, FileRecord? replaced, bool isDirectory, bool keepOldName)
     {
         var (fs, oldRemote) = ResolveRemoteFile(oldRelative);
         var (_, newRemote) = ResolveRemoteFile(newRelative);
@@ -4689,9 +4750,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     After: isDirectory
                         ? Expect.Where("a folder of what is moved", (found, cancellationToken) => HoldsOnlyWhatMovesAsync(oldRelative, newRelative, found, cancellationToken))
                         : Expect.Row(record)),
-                new Guard(oldRelative, Before: isDirectory ? Expect.Folder : Expect.AnyFile, After: Expect.Nothing, ServerRefuses: true),
+                keepOldName
+                    // Copied only as the version last seen, and it stays.
+                    ? new Guard(oldRelative, Before: Expect.Row(record), After: Expect.Row(record))
+                    : new Guard(oldRelative, Before: isDirectory ? Expect.Folder : Expect.AnyFile, After: Expect.Nothing, ServerRefuses: true),
             ],
-            isDirectory
+            keepOldName
+                ? cancellationToken => Rc.CopyOnServerAsync(fs, oldRemote, newRemote, cancellationToken)
+                : isDirectory
                 ? async cancellationToken =>
                 {
                     _movesBegun[(oldRelative, newRelative)] = 0;
@@ -5053,6 +5119,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // local copy is never sent over good server data.
             if (state is { IsPlaceholder: true, InSync: true } && MatchesLastSync(localPath, record))
             {
+                _sentOpen.TryRemove(localPath, out _);
                 ClearState(localPath);
                 return false;
             }
@@ -5073,6 +5140,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
+        if (await WasSentWhileOpenAsync(localPath, relative, state.IsPlaceholder, cancellationToken).ConfigureAwait(false))
+        {
+            ClearState(localPath);
+            return false;
+        }
+
+        // Held open for writing, and of a kind to be sent all the same: a
+        // copy of it is sent, and everything below is about that version.
+        using var copy = SendsWhileOpen(localPath) && IsOpenElsewhere(localPath)
+            ? await _openCopies.TakeAsync(localPath, cancellationToken).ConfigureAwait(false)
+            : null;
+        version = copy?.Version ?? version;
+
         // Sent only over the version this client last saw, or where the
         // server has nothing (see ServerChanges): anything else there is
         // another device's, and both are kept, as in Nextcloud. The server's
@@ -5082,7 +5162,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remoteDirectory = remoteFile.Contains('/')
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
-        var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
+        var transfer = _transfers.Begin(TransferKind.Upload, relative, version.Length);
 
         // The version this is about: the one whose last upload ended in doubt,
         // else the file as it is now, then as each try opens it. It can be
@@ -5101,13 +5181,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 new Guard(
                     relative,
                     Before: Expect.Row(record is { IsDirectory: false } ? record : null).Or(Expect.Nothing)
-                        .Or(Expect.Where("the part of it that got there", async (found, ct) => opened && await IsCutOffAsync(localPath, sent, relative, found, ct).ConfigureAwait(false))),
-                    After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, opened, record, found))),
+                        .Or(Expect.Where("the part of it that got there", async (found, ct) => opened && await IsCutOffAsync(localPath, sent, relative, found, ct, copy).ConfigureAwait(false))),
+                    After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, opened, record, found, copy))),
             ],
-            ct => Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer), v =>
+            ct => Rc.UploadFileAsync(fs, remoteDirectory, copy?.Path ?? localPath, ct, UploadGroup(transfer), v =>
             {
-                (sent, opened) = (v, true);
-                _inDoubt[relative] = v;
+                (sent, opened) = (copy?.Version ?? v, true);
+                _inDoubt[relative] = sent;
             }))
         {
             Resends = Resends,
@@ -5127,7 +5207,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (result.Outcome == ServerChangeOutcome.Made)
             {
                 (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
-                if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is ({ } wrong, var sentAt))
+                if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived, copy).ConfigureAwait(false) is ({ } wrong, var sentAt))
                 {
                     if (arrived is not null && await IsOwnUploadAsync(localPath, sentAt ?? localPath, relative, sent.SizeAndTime, arrived, cancellationToken).ConfigureAwait(false))
                     {
@@ -5149,7 +5229,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (result.Outcome == ServerChangeOutcome.Conflict)
         {
             _transfers.Drop(transfer);
-            await KeepBothAsync(localPath, relative, record, state, result, cancellationToken).ConfigureAwait(false);
+            await KeepBothAsync(localPath, relative, record, state, result, cancellationToken, copy?.Path).ConfigureAwait(false);
             return false;
         }
 
@@ -5179,13 +5259,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localPath: localPath,
             fileIdentity: relative,
             fileId: sent.FileId != 0 ? sent.FileId : state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
-            isPlaceholder: true,
+            isPlaceholder: copy is null || state.IsPlaceholder,
             isDirectory: false,
             size: arrived?.Size ?? sent.Length,
             modifiedUtc: arrived?.ModifiedTime ?? new DateTimeOffset(sent.WriteUtc, TimeSpan.Zero),
-            inSync: true,
-            localSize: sent.Length,
-            localWriteUtc: sent.WriteUtc,
+            inSync: copy is null,
+            // Sent from a copy: the file is held, and could change without
+            // that showing here, so no state of it counts as synced yet.
+            localSize: copy is null ? sent.Length : NoVersion,
+            localWriteUtc: copy is null ? sent.WriteUtc : DateTime.UnixEpoch,
             hash: arrived?.Hash);
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
         RememberSyncedState(localPath, sent);
@@ -5195,7 +5277,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? $"'{relative}' is on the server already, with the same content: nothing to send."
             : $"Uploaded '{relative}' ({sent.Length} bytes) to {fs}{remoteDirectory}.");
 
-        if (!IsSimulated)
+        if (copy is not null && sent == copy.Version)
+        {
+            // Not marked in sync while its program holds it: see _sentOpen.
+            _sentOpen[localPath] = (sent, copy.Sha256);
+        }
+        else if (copy is not null)
+        {
+            _changes.Changed(localPath); // an earlier try's version got there: this one goes next
+        }
+        else if (!IsSimulated)
         {
             MarkSent(localPath, relative, state.IsPlaceholder, sent);
         }
@@ -5282,16 +5373,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// second. Nor while the server's version is still the one last seen: an
     /// edit that keeps the file's size and time looks like it.
     /// </summary>
-    private async ValueTask<bool> HoldsVersionAsync(string localPath, LocalFileVersion version, bool opened, FileRecord? record, CloudItem? found)
+    private async ValueTask<bool> HoldsVersionAsync(
+        string localPath, LocalFileVersion version, bool opened, FileRecord? record, CloudItem? found, OpenFileCopy? copy)
     {
         if (found is not { IsDirectory: false })
         {
             return false;
         }
 
-        if (WhereIsSent(localPath, version) is { } at &&
+        if (WhereIsSent(localPath, version, copy) is { } at &&
             await HasServerContentAsync(at, found.Hash).ConfigureAwait(false) is { } same &&
-            LocalFileVersion.At(at) == version)
+            IsStill(at, version, copy))
         {
             return same;
         }
@@ -5317,7 +5409,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         FileRecord? record,
         PlaceholderState state,
         ServerChangeResult result,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? copyPath = null)
     {
         // Renamed or deleted here meanwhile: that change was recorded, and
         // goes next, with what the server has then looked at first.
@@ -5364,7 +5457,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await ApplyServerVersionAsync(localPath, relative, found.Size, found.ModifiedTime, found.Hash, compareContent: false).ConfigureAwait(false);
+            await ApplyServerVersionAsync(localPath, relative, found.Size, found.ModifiedTime, found.Hash, compareContent: false, copyPath).ConfigureAwait(false);
         }
         finally
         {
@@ -5412,6 +5505,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rc = null;
 
         _itemStates.Dispose();
+        lock (_wakeGate)
+        {
+            _wake?.Dispose();
+        }
 
         // The drive stays registered: stopping the service (the app's Stop,
         // a restart to apply settings) is not removing the drive. Until the
