@@ -288,16 +288,30 @@ public sealed class ServerConnectionTests : IDisposable
         Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero), "The server was checked more than once.");
     }
 
-    /// <summary>The server has no such folder: it answered, and is not asked again.</summary>
-    [Fact]
-    public async Task AFolderThatIsNotThere_NeedsNoCheck()
+    /// <summary>
+    /// rclone's file server answers 404 for any file it could not open, also
+    /// when the server is down: only a check tells which it is.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ANotFound_IsBelievedOnlyOfAServerThatAnswers(bool answers)
     {
-        var missing = new HttpRequestException("directory not found", null, System.Net.HttpStatusCode.NotFound);
-        var run = _server.RunAsync(_ => Task.FromException<int>(missing), Limit, "the test's listing");
+        var missing = new HttpRequestException("Not Found", null, System.Net.HttpStatusCode.NotFound);
+        var asked = _server.AskAsync(() => Task.FromException<int>(missing));
+        var check = await NextCheckAsync();
+        if (answers)
+        {
+            check.SetResult();
+            Assert.Same(missing, await Assert.ThrowsAsync<HttpRequestException>(() => asked.WaitAsync(Timeout)));
+        }
+        else
+        {
+            check.SetException(Refused());
+            await Assert.ThrowsAsync<ServerUnreachableException>(() => asked.WaitAsync(Timeout));
+        }
 
-        Assert.Same(missing, await Assert.ThrowsAsync<HttpRequestException>(() => run.WaitAsync(Timeout)));
-        Assert.Equal(0, _checkStarted.CurrentCount);
-        Assert.True(_server.IsOnline);
+        Assert.Equal(answers, _server.IsOnline);
     }
 
     [Fact]

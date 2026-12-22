@@ -1981,7 +1981,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>Through another process, as <see cref="TryRun"/>: its exit code and what it wrote.</summary>
-    private static (int Exit, string Said) RunAndRead(string arguments)
+    internal static (int Exit, string Said) RunAndRead(string arguments)
     {
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments)
         {

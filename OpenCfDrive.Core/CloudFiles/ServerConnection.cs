@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.NetworkInformation;
 using OpenCfDrive.Core.Services;
 
@@ -277,13 +276,14 @@ public sealed class ServerConnection : IDisposable
 
     /// <summary>
     /// Whether a failure leaves open if the server is there: rclone answered
-    /// that it could not do it, or its answer broke off. Not one that says so
-    /// itself (<see cref="IsUnreachable"/>), an item the server does not have,
+    /// that it could not do it, or its answer broke off. A 404 does too:
+    /// rclone's file server gives it for any file it could not open, whatever
+    /// the reason. Not one that says so itself (<see cref="IsUnreachable"/>),
     /// or a failure of this PC.
     /// </summary>
     private static bool LeavesOpen(Exception ex) =>
         !IsUnreachable(ex) &&
-        ex is RcloneFailedException or HttpIOException or HttpRequestException { StatusCode: not HttpStatusCode.NotFound };
+        ex is RcloneFailedException or HttpIOException or HttpRequestException;
 
     /// <summary>Whether <paramref name="task"/> ends within <paramref name="wait"/>; throws if the caller cancels.</summary>
     private async Task<bool> AnswersWithinAsync(Task task, TimeSpan wait, CancellationToken cancellationToken)

@@ -215,8 +215,9 @@ The invariants below spell out how.
   drive goes offline and the run stops: the user is told once, not once per
   folder and file. If the server answers it, the failure is that item's own.
   A 403 is an answer: a server that does not allow the name asked for is
-  there. Not checked: what already says that the server is gone, an item the
-  server does not have (404), and a failure of this PC. Nextcloud's client
+  there. A 404 is checked too: rclone's file server, which downloads come
+  through, gives it for any file it could not open. Not checked: what already
+  says that the server is gone, and a failure of this PC. Nextcloud's client
   ends a run when the top folder can't be listed or the network fails, and
   goes on after a server error in another folder; its `classifyError` notes
   that a 503 should have the server checked instead, as here.

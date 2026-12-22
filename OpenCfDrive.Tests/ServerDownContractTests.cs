@@ -202,7 +202,9 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         server.GoDown();
         var offline = drive.Next(WentOffline);
         var file = Path.Combine(drive.PathOf("one"), "online-only.txt");
-        Assert.NotEqual(0, TryRun($"/c type \"{file}\" > nul 2> nul"));
+
+        // (type ends with 0 also when it could not read.)
+        Assert.NotEqual("there", RunAndRead($"/c type \"{file}\"").Said);
         await offline.WaitAsync(Timeout);
         Assert.Empty(drive.Problems);
         Assert.DoesNotContain((await drive.Engine.GetTransfersAsync()).Recent, transfer => transfer.State == TransferState.Failed);
@@ -212,7 +214,7 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         var online = drive.Next("working online");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await online.WaitAsync(Timeout);
-        Assert.Equal(0, TryRun($"/c type \"{file}\" > nul"));
+        Assert.Equal("there", RunAndRead($"/c type \"{file}\"").Said);
         Assert.Empty(drive.Problems);
     }
 
