@@ -21,7 +21,7 @@ public enum DriveIndicator
     /// <summary>No remote is chosen yet.</summary>
     NotSetUp,
 
-    /// <summary>Some files could not be synced; the rest syncs.</summary>
+    /// <summary>Some files could not be synced, or are in conflict; the rest syncs.</summary>
     Warning,
 
     /// <summary>Nothing syncs: a settings, rclone or service problem.</summary>
@@ -58,7 +58,7 @@ public static class DriveIndicators
             ServiceState.Offline => DriveIndicator.Offline,
             ServiceState.Unavailable or ServiceState.Failed => DriveIndicator.Problem,
             _ when activity.Busy => DriveIndicator.Syncing,
-            _ when activity.Failing > 0 => DriveIndicator.Warning,
+            _ when activity.Failing > 0 || activity.Conflicts > 0 => DriveIndicator.Warning,
             _ => DriveIndicator.UpToDate,
         };
     }

@@ -159,6 +159,42 @@ public class SqliteMetadataStoreTests
         Assert.Empty(store.GetTree("Docs"));
     }
 
+    /// <summary>
+    /// The conflict copies are found by their own names, files and folders;
+    /// not what is merely in such a folder. They are looked for at every sync
+    /// run, so only they are read, not every row.
+    /// </summary>
+    [Fact]
+    public void ConflictCopies_AreFoundByTheirNames_WithoutReadingEveryRow()
+    {
+        var path = TempDbPath();
+        var store = new SqliteMetadataStore(path);
+        store.Initialize();
+        void Add(string remotePath) => store.UpsertFile(
+            remotePath, Path.Combine(@"C:\drive", remotePath.TrimEnd('/').Replace('/', '\\')), remotePath, 0, true, remotePath.EndsWith('/'), 0, null);
+        const string file = "docs/a (conflicted copy 2026-12-22 101500).txt";
+        const string folder = "docs (conflicted copy 2026-12-22 101500)/";
+        foreach (var remotePath in new[] { "docs/", "docs/a.txt", file, folder, folder + "b.txt" })
+        {
+            Add(remotePath);
+        }
+
+        Assert.Equal(
+            [@"C:\drive\docs (conflicted copy 2026-12-22 101500)", @"C:\drive\docs\a (conflicted copy 2026-12-22 101500).txt"],
+            store.GetConflictCopies().Order(StringComparer.Ordinal));
+
+        store.RenameRemotePath(file, "docs/mine.txt", @"C:\drive\docs\mine.txt", "docs/mine.txt");
+        Assert.Equal([@"C:\drive\docs (conflicted copy 2026-12-22 101500)"], store.GetConflictCopies());
+
+        using var connection = new SqliteConnection($"Data Source={path}");
+        connection.Open();
+        using var plan = connection.CreateCommand();
+        plan.CommandText = "EXPLAIN QUERY PLAN SELECT LocalPath FROM Files WHERE instr(RemotePath, ' (conflicted copy ') > 0;";
+        using var reader = plan.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Contains("idx_files_conflict_copies", reader.GetString(3), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void PendingChanges_AreKeptInOrder_OnceEach_AcrossReopening()
     {

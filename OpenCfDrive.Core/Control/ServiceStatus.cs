@@ -32,7 +32,10 @@ public sealed record ServiceStatus(
     int FoldersDueSoon = 0,
     // The files and folders that could not be synced (those Activity.Failing
     // counts), newest first, and why: no more than NotSyncedItem.Most.
-    IReadOnlyList<NotSyncedItem>? NotSynced = null)
+    IReadOnlyList<NotSyncedItem>? NotSynced = null,
+    // The conflict copies still to be settled (those Activity.Conflicts
+    // counts): no more than ConflictItem.Most.
+    IReadOnlyList<ConflictItem>? Conflicts = null)
 {
     /// <summary>
     /// This status with what <paramref name="pulse"/> says, if the pulse is
@@ -54,7 +57,8 @@ public sealed record ServiceStatus(
 /// <param name="Downloading">Files being downloaded.</param>
 /// <param name="Waiting">Local changes kept while the server cannot be reached.</param>
 /// <param name="Failing">Files whose last sync failed, and that have not synced since (Explorer marks them).</param>
-public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0)
+/// <param name="Conflicts">Conflict copies neither renamed nor deleted yet (Explorer marks them too).</param>
+public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0)
 {
     public static SyncActivity None { get; } = new();
 
@@ -93,6 +97,11 @@ public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Wait
             sentences.Add($"{Count(Failing, "file")} could not be synced.");
         }
 
+        if (Conflicts > 0)
+        {
+            sentences.Add($"{Count(Conflicts, "conflict")} to settle.");
+        }
+
         return string.Join(" ", sentences);
     }
 
@@ -119,6 +128,19 @@ public sealed record NotSyncedItem(string Path, string Problem, DateTimeOffset T
     /// <summary>The folder it is in, or "" at the top.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string Folder => Path.LastIndexOf('/') is >= 0 and var slash ? Path[..slash] : "";
+}
+
+/// <summary>
+/// A file or folder that changed here and on the server: both versions were
+/// kept, this one under a conflict copy's name. It is one until the user
+/// settles it, by renaming or deleting it; Explorer marks it, and the app
+/// lists it as a problem.
+/// </summary>
+/// <param name="Path">The conflict copy, in the drive, with forward slashes.</param>
+public sealed record ConflictItem(string Path)
+{
+    /// <summary>How many the service lists; the count says how many there are.</summary>
+    public const int Most = 100;
 }
 
 /// <summary>

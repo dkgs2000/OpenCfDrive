@@ -6,8 +6,9 @@ namespace OpenCfDrive.App;
 
 /// <summary>
 /// What a click on the notification area icon opens, as OneDrive's and
-/// Nextcloud's do: how the drive is doing, the files on their way and those
-/// lately sent or downloaded, and the things done most. It stands at the
+/// Nextcloud's do: how the drive is doing, its problems (files not synced,
+/// and conflicts), the files on their way and those lately sent or
+/// downloaded, and the things done most. It stands at the
 /// taskbar and goes when something else is clicked.
 /// </summary>
 internal sealed class TrayFlyout : Form
@@ -35,6 +36,7 @@ internal sealed class TrayFlyout : Form
     private Point _near;
     private TransferList? _transfers;
     private IReadOnlyList<NotSyncedItem> _notSynced = [];
+    private IReadOnlyList<ConflictItem> _conflicts = [];
 
     public TrayFlyout(IDriveApp app)
     {
@@ -70,12 +72,15 @@ internal sealed class TrayFlyout : Form
         (_headline, _color) = (headline, SystemInformation.HighContrast ? SystemColors.WindowText : MainForm.ColorOf(health));
 
         // The drive's own problem first. Then what it does now, which says
-        // more than that it is connected. Files that could not be synced are
-        // listed first: the headline counts them.
+        // more than that it is connected. Files that could not be synced and
+        // conflicts are listed first: the headline counts them.
         var activity = snapshot.Status?.Activity;
         var notSynced = snapshot.Status?.NotSynced ?? [];
+        var conflicts = snapshot.Status?.Conflicts ?? [];
+        var quiet = activity is { Busy: false, Waiting: 0 } && snapshot.Status!.State == ServiceState.Syncing;
         _detail = health == Health.Problem ? detail
-            : activity is { Busy: false, Waiting: 0, Failing: > 0 } && notSynced.Count > 0 && snapshot.Status!.State == ServiceState.Syncing ? SeeBelow
+            : quiet && activity!.Conflicts > 0 && conflicts.Count > 0 ? SeeBelowWhatToDo
+            : quiet && activity!.Failing > 0 && notSynced.Count > 0 ? SeeBelow
             : activity?.Describe() is { Length: > 0 } doing ? doing
             : health == Health.Good ? snapshot.Remote : detail;
         if (_app.Checking)
@@ -83,9 +88,10 @@ internal sealed class TrayFlyout : Form
             _detail = TrayApp.CheckingText;
         }
 
-        if (!notSynced.SequenceEqual(_notSynced))
+        if (!notSynced.SequenceEqual(_notSynced) || !conflicts.SequenceEqual(_conflicts))
         {
             _notSynced = notSynced;
+            _conflicts = conflicts;
             ShowList();
         }
 
@@ -105,6 +111,9 @@ internal sealed class TrayFlyout : Form
     /// <summary>What the header says under a count of files not synced: they are listed.</summary>
     internal const string SeeBelow = "See below what went wrong.";
 
+    /// <summary>The same with conflicts among them.</summary>
+    internal const string SeeBelowWhatToDo = "See below what to do.";
+
     /// <summary>The files; null when the service does not say.</summary>
     public void ShowTransfers(TransferList? transfers)
     {
@@ -114,7 +123,7 @@ internal sealed class TrayFlyout : Form
 
     private void ShowList()
     {
-        _list.ShowTransfers(_transfers, _notSynced);
+        _list.ShowTransfers(_transfers, _notSynced, _conflicts);
         _nothing.Text = _transfers is null ? "The files you add or open show here while the sync service runs." : "The files you add or open show here.";
 
         // Not read back from the list: a control in a hidden window says it is not visible.
@@ -371,8 +380,8 @@ internal sealed class GlyphButton : Button
 }
 
 /// <summary>
-/// The files that could not be synced, those on their way, and those lately
-/// sent or downloaded. A list box underneath, so the arrow keys, the wheel and screen readers work as in any
+/// The files that could not be synced, the conflicts, the files on their way,
+/// and those lately sent or downloaded. A list box underneath, so the arrow keys, the wheel and screen readers work as in any
 /// list; each line is drawn in memory first, so one that changes every second
 /// does not flicker.
 /// </summary>
@@ -398,8 +407,8 @@ internal sealed class TransferListBox : ListBox
     public event Action? Measured;
 
     /// <summary>A line of the list, and the heading above the first of each part.</summary>
-    /// <param name="NotSynced">A file or folder that could not be synced: its folder is said too.</param>
-    internal sealed record Row(Transfer Transfer, string? Heading, bool NotSynced = false)
+    /// <param name="IsProblem">A file or folder that could not be synced, or a conflict: its folder is said too.</param>
+    internal sealed record Row(Transfer Transfer, string? Heading, bool IsProblem = false)
     {
         // What a screen reader says.
         public override string ToString() =>
@@ -412,13 +421,19 @@ internal sealed class TransferListBox : ListBox
     /// The files and folders that could not be synced, newest first: shown
     /// first, as failed lines, and not again among the recent ones.
     /// </param>
+    /// <param name="conflicts">The conflicts still to be settled: shown next, as problems too, with what to do.</param>
     /// <param name="headings">A heading above each part; without, where the list has one of its own.</param>
-    public void ShowTransfers(TransferList? transfers, IReadOnlyList<NotSyncedItem>? notSynced = null, bool headings = true)
+    public void ShowTransfers(
+        TransferList? transfers, IReadOnlyList<NotSyncedItem>? notSynced = null, IReadOnlyList<ConflictItem>? conflicts = null, bool headings = true)
     {
         var rows = new List<Row>();
         var failing = notSynced ?? [];
-        var heading = failing.Count >= NotSyncedItem.Most ? $"Not synced: the latest {failing.Count}" : "Not synced";
-        rows.AddRange(failing.Select((item, i) => new Row(AsTransfer(item, i), headings && i == 0 ? heading : null, NotSynced: true)));
+        rows.AddRange(failing.Select((item, i) => new Row(AsTransfer(item, i), headings && i == 0 ? HeadingOf(failing) : null, IsProblem: true)));
+        if (conflicts is { Count: > 0 })
+        {
+            rows.AddRange(conflicts.Select((item, i) => new Row(AsTransfer(item, failing.Count + i), headings && i == 0 ? HeadingOf(conflicts) : null, IsProblem: true)));
+        }
+
         if (transfers is not null)
         {
             var listed = failing.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -481,6 +496,21 @@ internal sealed class TransferListBox : ListBox
     internal static Transfer AsTransfer(NotSyncedItem item, int index) =>
         new(-1 - index, TransferKind.Upload, item.Path, 0, TransferState.Failed, item.Time, Problem: item.Problem, RetryAt: item.RetryAt);
 
+    /// <summary>A conflict, as a line of the list: a problem as one that failed is, with what to do about it.</summary>
+    internal static Transfer AsTransfer(ConflictItem item, int index) =>
+        new(-1 - index, TransferKind.Upload, item.Path, 0, TransferState.Failed, default, Problem: WhatToDo);
+
+    /// <summary>What a conflict's line says: what settles it.</summary>
+    internal const string WhatToDo = "Both versions were kept. Delete this copy, or rename it to keep it.";
+
+    /// <summary>What stands above the files not synced.</summary>
+    internal static string HeadingOf(IReadOnlyList<NotSyncedItem> items) =>
+        items.Count >= NotSyncedItem.Most ? $"Not synced: the latest {items.Count}" : "Not synced";
+
+    /// <summary>What stands above the conflicts.</summary>
+    internal static string HeadingOf(IReadOnlyList<ConflictItem> items) =>
+        items.Count >= ConflictItem.Most ? $"Conflicts: the first {items.Count}" : "Conflicts";
+
     /// <summary>"Uploaded to Photos, 1 min ago", "46.0 MB of 92.0 MB, 3.1 MB/s", or why it failed.</summary>
     internal static string Describe(Transfer transfer, DateTimeOffset now)
     {
@@ -504,13 +534,13 @@ internal sealed class TransferListBox : ListBox
 
     /// <summary>
     /// The line under what became of it, or null for none: when one that
-    /// failed is tried again, and for a file not synced, its folder:
+    /// failed is tried again, and for a problem listed as one, its folder:
     /// "In Documents\Work · Trying again in 10 min".
     /// </summary>
     internal static string? NoteOf(Row row, DateTimeOffset now)
     {
         var retry = DescribeRetry(row.Transfer, now);
-        if (!row.NotSynced || row.Transfer.Folder is not { Length: > 0 } folder)
+        if (!row.IsProblem || row.Transfer.Folder is not { Length: > 0 } folder)
         {
             return retry;
         }

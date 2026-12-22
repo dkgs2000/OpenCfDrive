@@ -653,6 +653,23 @@ to take the tag within Windows' 255-character limit is cut at its end to make
 room (`ConflictCopies.Name`). Nextcloud doesn't do this, so its copy then
 can't be made at all.
 
+A conflict copy is a problem for the user to settle, and the app shows it as
+one until then. As in Nextcloud's client
+(`SyncEngine::conflictRecordMaintenance`), the name alone says what is one,
+whichever device made it, and it counts until it's renamed or deleted:
+
+- `UnsettledConflicts` keeps the copies found and drops those no longer on
+  disk whenever it's asked.
+- It's told of each copy as it's made. At the start and after each sync run,
+  those among the tracked items are added (`GetConflictCopies`, which an index
+  of only those rows serves). That finds the ones from before a restart, and
+  the ones another device made.
+- A copy found on disk but not sent yet, after a restart offline, comes from
+  the look at the whole drive.
+- A new conflict is reported like any problem, which notifies the user.
+- When the copy can't be made (another program keeps the file to itself), the
+  file is marked as not synced instead, until it can be.
+
 The client notices a conflict in two places:
 
 - **When a folder is listed**, by the background sync or the first time it's
@@ -1040,7 +1057,7 @@ decides which one:
 |---|---|---|
 | Up to date | connected, nothing being sent or downloaded | none |
 | Syncing | starting, sending local changes, or downloading | blue arrow |
-| Warning | files whose last sync failed are still there | amber "!" |
+| Warning | files whose last sync failed, or conflicts not settled, are still there | amber "!" |
 | Problem | a settings, rclone or service problem: nothing syncs | red cross |
 | Offline | the server can't be reached | grey icon, line through |
 | Paused | the service isn't running | grey icon, pause sign |
@@ -1053,7 +1070,9 @@ The engine counts what it is doing (`CloudSyncEngine.Activity`, a
 - the downloads under way (`SyncRootConnection.ActiveDownloads`);
 - the changes the last plan kept while offline;
 - the files marked as not synced, which `ItemStates` keeps with Explorer's
-  state. A file stops counting once it syncs, changes again, or is gone.
+  state. A file stops counting once it syncs, changes again, or is gone;
+- the conflicts not settled yet (see
+  [Detecting conflicts](#detecting-conflicts)).
 
 It raises `ActivityChanged` at each change.
 

@@ -62,6 +62,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _menu.OpenFolder.Click += (_, _) => OpenFolder();
         _menu.OpenWindow.Click += (_, _) => ShowWindow();
         _menu.NotSynced.Click += (_, _) => ShowStatus();
+        _menu.Conflicts.Click += (_, _) => ShowStatus();
         _menu.SyncNow.Click += async (_, _) => await SyncNowAsync();
         _menu.Start.Click += async (_, _) => await StartAsync();
         _menu.Stop.Click += async (_, _) => await StopAsync();
@@ -315,7 +316,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// <summary>
     /// The icon for the drive's state (see <see cref="TrayIcons"/>), and a
     /// tooltip with the headline and, while it syncs, is offline or has
-    /// files it could not sync, what it is doing. During a "Sync now", that
+    /// files it could not sync or in conflict, what it is doing. During a "Sync now", that
     /// it is checking the server.
     /// </summary>
     private void ShowOnTray(DriveSnapshot snapshot)
@@ -336,6 +337,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         else if (indicator == DriveIndicator.Warning && snapshot.Status?.NotSynced is { Count: > 0 })
         {
             text += "\nClick to see which, and what went wrong.";
+        }
+        else if (indicator == DriveIndicator.Warning && snapshot.Status?.Conflicts is { Count: > 0 })
+        {
+            text += "\nClick to see which, and what to do.";
         }
         else if (indicator is DriveIndicator.Syncing or DriveIndicator.Offline or DriveIndicator.Warning &&
                  snapshot.Status?.Activity?.Describe() is { Length: > 0 } doing)
@@ -391,9 +396,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     /// <summary>
     /// A change the service told: the icon follows at once. A new state, a
-    /// new sync problem, or another number of files not synced also reads the
-    /// whole status, which says more (which files, and why) and notifies the
-    /// user.
+    /// new sync problem, or another number of files not synced or of conflicts
+    /// also reads the whole status, which says more (which files, and why)
+    /// and notifies the user.
     /// </summary>
     private void OnPulse(ServicePulse pulse)
     {
@@ -406,7 +411,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         Monitor.Apply(pulse);
         if (before is not null && before.ProcessId == pulse.ProcessId &&
             (pulse.State != before.State || pulse.ProblemsReported != before.ProblemsReported ||
-             pulse.Activity.Failing != (before.Activity?.Failing ?? 0)))
+             pulse.Activity.Failing != (before.Activity?.Failing ?? 0) ||
+             pulse.Activity.Conflicts != (before.Activity?.Conflicts ?? 0)))
         {
             _ = RefreshAsync();
         }
@@ -415,8 +421,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// <summary>
     /// Tells the user about every failure: the drive itself in trouble or
     /// offline (once per new state), and each file or folder that could not
-    /// be synced (see <see cref="ProblemNotifier"/>). Clicking opens the
-    /// Status page, which lists the files not synced and the activity.
+    /// be synced or is in conflict (see <see cref="ProblemNotifier"/>).
+    /// Clicking opens the Status page, which lists those and the activity.
     /// </summary>
     private void NotifyProblems(DriveSnapshot snapshot)
     {

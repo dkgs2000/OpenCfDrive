@@ -83,7 +83,7 @@ internal sealed record DriveSnapshot(
     /// </summary>
     public bool CanSyncNow => Running && Status is { State: ServiceState.Syncing or ServiceState.Offline };
 
-    /// <summary>A connected drive: syncing, up to date, or with files that could not be synced.</summary>
+    /// <summary>A connected drive: syncing, up to date, or with files that could not be synced or are in conflict.</summary>
     private static (Health Health, string Headline, string Detail) Connected(ServiceStatus status)
     {
         if (status.Activity is not { } activity)
@@ -96,13 +96,28 @@ internal sealed record DriveSnapshot(
             return (Health.Good, "Syncing", activity.Describe());
         }
 
+        var problems = new List<string>();
+        if (activity.Failing > 0)
+        {
+            problems.Add(activity.Failing == 1 ? "1 file not synced" : $"{activity.Failing:N0} files not synced");
+        }
+
+        if (activity.Conflicts > 0)
+        {
+            problems.Add(activity.Conflicts == 1 ? "1 conflict" : $"{activity.Conflicts:N0} conflicts");
+        }
+
+        if (problems.Count == 0)
+        {
+            return (Health.Good, "Up to date", status.Detail);
+        }
+
         // The Status page lists them (a service from before that does not say which).
-        var listed = status.NotSynced is { Count: > 0 }
-            ? activity.Failing == 1 ? " See below what went wrong." : " See below which, and what went wrong."
+        var what = status.Conflicts is { Count: > 0 } ? "what to do" : "what went wrong";
+        var listed = status.NotSynced is { Count: > 0 } || status.Conflicts is { Count: > 0 }
+            ? activity.Failing + activity.Conflicts == 1 ? $" See below {what}." : $" See below which, and {what}."
             : "";
-        return activity.Failing > 0
-            ? (Health.Busy, activity.Failing == 1 ? "1 file not synced" : $"{activity.Failing:N0} files not synced", activity.Describe() + listed)
-            : (Health.Good, "Up to date", status.Detail);
+        return (Health.Busy, string.Join(", ", problems), activity.Describe() + listed);
     }
 
     /// <summary>The service started before the settings in effect now were saved.</summary>
