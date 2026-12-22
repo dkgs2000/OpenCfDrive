@@ -124,6 +124,7 @@ public sealed class FolderPollSchedule
                 var result = await check(current, cancellationToken).ConfigureAwait(false);
                 if (result == FolderCheck.Unreachable)
                 {
+                    LookedAt(current);
                     return false;
                 }
 
@@ -146,7 +147,10 @@ public sealed class FolderPollSchedule
     /// At most <paramref name="most"/> of the folders that are due, those that
     /// have been for the longest (never listed first), in the order given. Of
     /// those that have been for as long, as all are when they were made due at
-    /// once, the ones not looked at for the longest.
+    /// once, the ones not looked at for the longest. Of those never listed,
+    /// any: which were is known only while the service runs, and in a fixed
+    /// order the last ones of a big drive would never have their turn on a PC
+    /// that is on for a short time each day.
     /// </summary>
     public IReadOnlyList<string> LongestDue(IReadOnlyList<string> folders, int most)
     {
@@ -156,6 +160,7 @@ public sealed class FolderPollSchedule
                 .Where(IsDue)
                 .OrderBy(folder => _entries.TryGetValue(folder, out var entry) ? entry.Next : DateTimeOffset.MinValue)
                 .ThenBy(folder => _entries.TryGetValue(folder, out var entry) ? entry.LookedAt : DateTimeOffset.MinValue)
+                .ThenBy(folder => _entries.ContainsKey(folder) ? 0 : _random())
                 .Take(most)
                 .ToHashSet(StringComparer.Ordinal);
             return folders.Where(longest.Contains).ToList();
@@ -241,6 +246,22 @@ public sealed class FolderPollSchedule
                 : last.Next <= now + Interval / 2 ? Doubled(failing)
                 : failing;
             _entries[directory] = last with { LookedAt = now, Next = now + Spread(wait), Failing = wait };
+        }
+    }
+
+    /// <summary>
+    /// The server could not be reached when the folder was listed. Once it is
+    /// back, all are due, and this one comes after the others: where only this
+    /// one cannot be reached (it is on another server that rclone combines with
+    /// the rest), the drive goes offline each time, and none after it would
+    /// ever be listed.
+    /// </summary>
+    private void LookedAt(string directory)
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            _entries[directory] = (_entries.GetValueOrDefault(directory) ?? new Entry(string.Empty, Interval, now, now)) with { LookedAt = now };
         }
     }
 

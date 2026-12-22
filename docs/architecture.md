@@ -138,12 +138,15 @@ The invariants below spell out how.
   while: they are listed at once, nearest first, until one is found, and its
   listing removes what is gone. Of the folders that hold nothing local a run
   lists the ten that have been due the longest (`OnlineOnlyPerRun`): there can
-  be thousands, they are listed one at a time, and what is changed here
-  meanwhile waits for the run to end. The `sync` request lists them all, ten a
-  run, one run after the other; asked again before it is through, it goes on
-  with those it had not come to. A folder the server answers with an error is
-  tried again after one interval, then after twice as long each time, up to the
-  same 30 min: otherwise ten that always fail would be all that a run takes.
+  be thousands, and they are listed one at a time. The `sync` request lists
+  them all. What is changed here meanwhile is sent by the next run, so a run
+  that has listed such folders for 5 s stops as soon as another one waits, and
+  the `sync` request goes on in the next; asked again before it is through, it
+  goes on with those it had not come to. A folder the server answers with an
+  error is tried again after one interval, then after twice as long each time,
+  up to the same 30 min: otherwise ten that always fail would be all that a run
+  takes. For the same reason one whose listing had the drive go offline comes
+  after all others once it is back.
   Folders never opened are not listed until they
   are. The client never relies on server notifications.
 - **A folder once listed is never given on-demand population again.** Versions
@@ -946,7 +949,8 @@ move exist on only some remotes, so they aren't used either.
   only while the folder keeps changing or is used here. One that has been quiet
   is listed less and
   less often, so a change there can take up to 30 min to show (the price of a
-  server that cannot say cheaply that nothing changed).
+  server that cannot say cheaply that nothing changed), and longer on a drive
+  with more than some 600 opened folders (below).
   In a folder that is open in Explorer they show within 30 s whatever it
   holds, as it is opened or refreshed with F5, and once the uploads to it are
   over.

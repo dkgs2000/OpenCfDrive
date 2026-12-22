@@ -40,6 +40,24 @@ public sealed class SyncSchedulerTests : IDisposable
         }, Interval, _time);
     }
 
+    /// <summary>What a long run asks, to let the next one have its turn.</summary>
+    [Fact]
+    public async Task ARunIsWaiting_FromTheChangeOrTheRequest_UntilItStarts()
+    {
+        _scheduler.Start();
+        var run = await NextRunAsync();
+        Assert.False(_scheduler.IsRunWaiting);
+
+        _scheduler.RequestLocalRun(); // its delay is not over yet
+        Assert.True(_scheduler.IsRunWaiting);
+        var asked = _scheduler.SyncNowAsync();
+        run.SetResult();
+        run = await NextRunAsync();
+        Assert.False(_scheduler.IsRunWaiting);
+        run.SetResult();
+        await asked.WaitAsync(Timeout);
+    }
+
     private IReadOnlyList<bool> Kinds
     {
         get

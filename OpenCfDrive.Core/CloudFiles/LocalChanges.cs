@@ -19,8 +19,6 @@ public enum LocalChangeKind
 /// renamed item's NTFS file id, 0 when unknown (the watcher reports none, and
 /// the journal keeps only those of deleted folders). <paramref name="JournalId"/>
 /// is its row in the store's journal (deletes and renames), 0 when it has none.
-/// <paramref name="Again"/> numbers the last time the same delete was reported
-/// after that, 0 when it was once.
 /// </summary>
 public sealed record LocalChange(
     long Seq,
@@ -33,12 +31,7 @@ public sealed record LocalChange(
     (long Length, DateTime LastWriteUtc)? Synced = null,
     SyncRootConnection.RenameSource? Source = null,
     long JournalId = 0,
-    DateTimeOffset RecordedAt = default,
-    long Again = 0)
-{
-    /// <summary>Its place among the changes by when it was last reported.</summary>
-    public long LastSeq => Math.Max(Seq, Again);
-}
+    DateTimeOffset RecordedAt = default);
 
 /// <summary>
 /// The local changes waiting for the next sync run, in the order they were
@@ -93,25 +86,27 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     }
 
     /// <summary>
-    /// A file or folder deleted, or about to be. One reported twice (a file
+    /// A file or folder deleted, or about to be. A file reported twice (one
     /// replaced by a rename is, by the rename and by its own delete) counts
-    /// once, where it was first: later, the name is another item's. When it
-    /// was last tried is kept as well: the time before, it was refused.
+    /// once, where it was first: later, the name is another item's. A folder
+    /// counts where it was last: it is still there, so it was refused before,
+    /// and what was moved out of it meanwhile has to be moved on the server
+    /// before the folder is deleted there with what is in it.
     /// </summary>
     public void Deleted(string localPath, string remotePath, long fileId, bool isDirectory, (long Length, DateTime LastWriteUtc)? synced = null)
     {
-        var again = false;
+        LocalChange? before;
         lock (_gate)
         {
             var index = fileId == 0 ? -1 : _changes.FindLastIndex(c => c.FileId == fileId);
-            if (index >= 0 && _changes[index] is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath))
+            before = index >= 0 && _changes[index] is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath) ? last : null;
+            if (before is not null && !isDirectory)
             {
-                _changes[index] = last with { Again = ++_seq, RecordedAt = DateTimeOffset.UtcNow };
-                again = true;
+                _changes[index] = before with { RecordedAt = DateTimeOffset.UtcNow };
             }
         }
 
-        if (again)
+        if (before is not null && !isDirectory)
         {
             Recorded?.Invoke();
             return;
@@ -122,6 +117,10 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         // the folder there is still that one once the service was restarted.
         var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath, fileId: isDirectory ? fileId : 0);
         Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, synced, null, journal));
+        if (before is not null)
+        {
+            Complete([before]);
+        }
     }
 
     public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
@@ -431,7 +430,7 @@ public static class LocalChangePlanner
     /// stays, unless it is tried again later.
     /// </summary>
     /// <param name="known">
-    /// What was found out about the folders so far, by their <see cref="LocalChange.LastSeq"/>:
+    /// What was found out about the folders so far, by their <see cref="LocalChange.Seq"/>:
     /// whether each is left behind. Brought up to date. What tells may be sent
     /// by the next run, and is not among the changes any more then.
     /// </param>
@@ -440,21 +439,21 @@ public static class LocalChangePlanner
         // What was deleted later in each folder: only folders (true), or files too.
         var later = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         var left = new List<LocalChange>();
-        foreach (var gone in known.Keys.Except(changes.Select(c => c.LastSeq)).ToList())
+        foreach (var gone in known.Keys.Except(changes.Select(c => c.Seq)).ToList())
         {
             known.Remove(gone);
         }
 
-        foreach (var change in changes.Where(c => c.Kind != LocalChangeKind.Changed).OrderByDescending(c => c.LastSeq))
+        foreach (var change in changes.Where(c => c.Kind != LocalChangeKind.Changed).OrderByDescending(c => c.Seq))
         {
             if (change is { Kind: LocalChangeKind.Deleted, IsDirectory: true, FileId: not 0 })
             {
                 if (later.TryGetValue(change.LocalPath, out var onlyFolders))
                 {
-                    known[change.LastSeq] = onlyFolders && (!known.TryGetValue(change.LastSeq, out var before) || before);
+                    known[change.Seq] = onlyFolders && (!known.TryGetValue(change.Seq, out var before) || before);
                 }
 
-                if (known.TryGetValue(change.LastSeq, out var isLeft) && isLeft)
+                if (known.TryGetValue(change.Seq, out var isLeft) && isLeft)
                 {
                     left.Add(change);
                 }

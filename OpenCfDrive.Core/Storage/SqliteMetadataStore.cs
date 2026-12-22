@@ -714,24 +714,24 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// Keeps a delete or rename for the server until it can be sent. The same
-    /// change of the same item is kept once.
+    /// change of the same item is kept once, but one with a file id is kept
+    /// anew each time, after what was kept meanwhile: a folder deleted again,
+    /// or another one of the same name.
     /// </summary>
     /// <param name="remotePath">The item's server path (folders end in '/').</param>
     /// <param name="localPath">Where it was; for a rename, <paramref name="newLocalPath"/> is where it is now.</param>
-    /// <returns>The change's id, the one kept before when it is already there.</returns>
+    /// <returns>The change's id, the one kept before when it is not kept anew.</returns>
     public long AddPendingChange(PendingChangeKind kind, string remotePath, string localPath, string? newLocalPath = null, long fileId = 0)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = @"
-            INSERT INTO PendingChanges(Kind, RemotePath, LocalPath, NewLocalPath)
-            SELECT @kind, @remotePath, @localPath, @newLocalPath
-             WHERE NOT EXISTS (
+            INSERT INTO PendingChanges(Kind, RemotePath, LocalPath, NewLocalPath, FileId)
+            SELECT @kind, @remotePath, @localPath, @newLocalPath, @fileId
+             WHERE @fileId <> 0 OR NOT EXISTS (
                 SELECT 1 FROM PendingChanges
                  WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, ''));
-            UPDATE PendingChanges SET FileId = @fileId
-             WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, '') AND FileId <> @fileId;
-            SELECT Id FROM PendingChanges
+            SELECT MAX(Id) FROM PendingChanges
              WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, '');";
         command.Parameters.AddWithValue("@kind", kind.ToString());
         command.Parameters.AddWithValue("@remotePath", remotePath);

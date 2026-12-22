@@ -592,6 +592,51 @@ public sealed class FolderPollScheduleTests
     }
 
     /// <summary>
+    /// One folder that looks as if the server was gone each time it is listed
+    /// (it is on another server that rclone combines with the rest): the drive
+    /// goes offline and back, all are due, and the others have their turn
+    /// before that one has it again.
+    /// </summary>
+    [Fact]
+    public async Task AFolderThatLooksUnreachable_LeavesTheOthersTheirTurn()
+    {
+        var schedule = NewSchedule();
+        var folders = Enumerable.Range(0, 12).Select(i => $"f{i:00}").ToList();
+        var listed = new HashSet<string>();
+        for (var reconnect = 0; reconnect < 8; reconnect++)
+        {
+            schedule.MakeAllDue();
+            await schedule.CheckAsync(schedule.LongestDue(folders, 3), (folder, _) =>
+            {
+                if (folder == "f00")
+                {
+                    return Task.FromResult(FolderCheck.Unreachable);
+                }
+
+                listed.Add(folder);
+                schedule.Listed(folder, "x");
+                return Task.FromResult(FolderCheck.Listed);
+            });
+            _clock.Advance(Interval);
+        }
+
+        Assert.Equal(folders.Skip(1), listed.Order());
+    }
+
+    /// <summary>
+    /// Which folders were listed is forgotten when the service stops: on a PC
+    /// that is on for a short time only, the same few must not be first again.
+    /// </summary>
+    [Fact]
+    public void OfTheFoldersNeverListed_AnyAreFirst()
+    {
+        var folders = Enumerable.Range(0, 10).Select(i => $"f{i}").ToList();
+        var order = 10.0;
+        var schedule = new FolderPollSchedule(Interval, Max, _clock, () => order--);
+        Assert.Equal(["f7", "f8", "f9"], schedule.LongestDue(folders, 3));
+    }
+
+    /// <summary>
     /// A drive that often goes offline has every folder made due each time it
     /// is back. The ones that did not have their turn before are next, not the
     /// first of the list again.

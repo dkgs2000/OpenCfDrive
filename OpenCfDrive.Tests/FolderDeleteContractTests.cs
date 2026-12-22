@@ -166,6 +166,39 @@ public sealed class FolderDeleteContractTests : IDisposable
     }
 
     /// <summary>
+    /// A folder that has lost something it was listed with is opened while the
+    /// server is gone: it shows what is here, and is listed when it is opened
+    /// once the server is back.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderWithSomethingMissing_OpenedOffline_IsStillListedLater()
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "docs/b.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+        await drive.StopAsync();
+        Assert.True(new CloudPlaceholderService().EnableOnDemandPopulation(drive.PathOf("docs")));
+        File.Delete(drive.PathOf(@"docs\a.txt"));
+        await drive.StartAsync();
+
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        Assert.Equal("b.txt", Cmd($"dir /b \"{drive.PathOf("docs")}\""));
+        Assert.True(new CloudPlaceholderService().QueryState(drive.PathOf("docs")).Partial);
+
+        var online = drive.Next("answers again");
+        server.ComeBack();
+        Cmd($"dir /b \"{drive.PathOf("docs")}\""); // has the server checked
+        await online.WaitAsync(Timeout);
+        Assert.Equal("a.txt\r\nb.txt", Cmd($"dir /b \"{drive.PathOf("docs")}\""));
+    }
+
+    /// <summary>
     /// "Sync now" looks at every opened folder, also at more that hold nothing
     /// local than one run takes.
     /// </summary>
@@ -246,6 +279,50 @@ public sealed class FolderDeleteContractTests : IDisposable
         await SyncTwiceAsync(drive);
         Assert.False(OnServer("docs"));
         Assert.Equal([], LocalFolders(drive));
+    }
+
+    /// <summary>
+    /// A folder that was refused to <c>rd</c> before is deleted, and between
+    /// the two something was moved out of it: that is moved on the server too,
+    /// not deleted there with the folder.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(DeletedWith.ExplorerForGood)]
+    [InlineData(DeletedWith.Rd)]
+    public async Task WhatWasMovedOutOfAFolder_IsKept_WhenTheFolderIsDeletedAfterIt(DeletedWith with)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "docs/keep/k.txt", "docs/sub/b.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+
+        // Offline, so that one run plans all of it.
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        var docs = drive.PathOf("docs");
+        Assert.Contains("not empty", Cmd($"rd \"{docs}\" 2>&1"));
+        Cmd($"move \"{docs}\\keep\" \"{drive.PathOf("keep")}\"");
+        if (with == DeletedWith.Rd)
+        {
+            Cmd($"rd /s /q \"{docs}\"");
+        }
+        else
+        {
+            Assert.Equal([0], ShellDelete.Run(docs));
+        }
+
+        var deleted = drive.Next("Deleted remote folder");
+        server.ComeBack();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await deleted.WaitAsync(Timeout);
+        await SyncTwiceAsync(drive);
+        Assert.Equal((true, false), (OnServer("keep/k.txt"), OnServer("docs")));
+        Assert.Equal(["keep"], LocalFolders(drive));
+        Assert.Equal("docs/keep/k.txt", Cmd($"type \"{drive.PathOf(@"keep\k.txt")}\""));
     }
 
     private string Url => _env!.WebDavUrl;

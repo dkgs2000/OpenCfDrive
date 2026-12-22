@@ -266,7 +266,8 @@ already downloaded.
   as you open it, when you press F5, once your uploads to it are done, and
   every 30 seconds while it stays open.
   Folders you opened before but have no downloaded files in are checked the
-  same way, ten every 30 seconds at most.
+  same way, ten every 30 seconds at most. With more than about 600 of them, a
+  change can take longer than 30 minutes to show.
 - **Folders you have never opened are not read** until you open them. The drive
   is never crawled.
 - **Your changes go to the server.** That includes new files, edits, deletes,

@@ -145,7 +145,78 @@ public class LocalChangePlannerTests
         changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
         changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
         Assert.Equal("docs/", Assert.Single(LocalChangePlanner.LeftBehind(changes.Pending(), known)).RemotePath);
-        Assert.Equal(["docs/", "docs/a.txt", "docs/sub/"], changes.Pending().Select(c => c.RemotePath));
+        Assert.Equal(["docs/a.txt", "docs/", "docs/sub/"], changes.Pending().Select(c => c.RemotePath));
+
+        // Also after a restart, and nothing is left in the journal of the first try.
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        Assert.Equal(["docs/a.txt", "docs/", "docs/sub/"], restarted.Pending().Select(c => c.RemotePath));
+        Assert.Single(LocalChangePlanner.LeftBehind(restarted.Pending(), new Dictionary<long, bool>()));
+
+        restarted.Complete(restarted.Pending());
+        Assert.Empty(temp.Store.GetPendingChanges());
+    }
+
+    /// <summary>
+    /// A folder is deleted, another one is renamed to its name and deleted too:
+    /// each delete has its place, also after a restart.
+    /// </summary>
+    [Fact]
+    public void TwoFoldersDeletedUnderOneName_AreBothKept()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Renamed(Local("papers"), Local("docs"), "papers/", null, 2);
+        changes.Deleted(Local("docs"), "docs/", 2, isDirectory: true);
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        foreach (var pending in new[] { changes.Pending(), restarted.Pending() })
+        {
+            Assert.Equal([LocalChangeKind.Deleted, LocalChangeKind.Renamed, LocalChangeKind.Deleted], pending.Select(c => c.Kind));
+            var plan = LocalChangePlanner.Plan(pending, new Drive(), DateTimeOffset.UtcNow);
+            Assert.Equal([Local("docs"), Local("papers")], plan.Steps.Cast<PlannedDelete>().Select(d => d.LocalPath));
+        }
+    }
+
+    /// <summary>
+    /// A folder is refused, something is moved out of it, and it is deleted:
+    /// on the server the move comes first too, or what was moved would go with
+    /// the folder.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhatWasMovedOutOfAFolder_BetweenTwoTriesToDeleteIt_IsMovedFirst(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Renamed(Local("docs/keep"), Local("keep"), "docs/keep/", null, 3);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+        if (restarted)
+        {
+            changes = new LocalChanges(temp.Store);
+            changes.LoadJournal();
+        }
+
+        var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("keep", fileId: 3), DateTimeOffset.UtcNow);
+        Assert.Equal(Local("docs/keep"), Assert.IsType<PlannedMove>(plan.Steps[0]).OldLocalPath);
+        Assert.Equal(Local("docs"), Assert.IsType<PlannedDelete>(plan.Steps[1]).LocalPath);
+        Assert.Equal(2, plan.Steps.Count);
+    }
+
+    /// <summary>A file replaced by a rename is reported by that and by its own delete: it counts where it was first.</summary>
+    [Fact]
+    public void AFileReportedTwice_CountsWhereItWasFirst()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("a.txt"), "a.txt", 1, isDirectory: false);
+        changes.Renamed(Local("new.tmp"), Local("a.txt"), "new.tmp", null, 2);
+        changes.Deleted(Local("a.txt"), "a.txt", 1, isDirectory: false);
+        Assert.Equal([LocalChangeKind.Deleted, LocalChangeKind.Renamed], changes.Pending().Select(c => c.Kind));
     }
 
     /// <summary>

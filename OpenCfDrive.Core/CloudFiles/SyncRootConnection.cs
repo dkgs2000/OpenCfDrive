@@ -930,11 +930,8 @@ public sealed class SyncRootConnection : IDisposable
 
             // Windows Search re-reads folders that change. One listed before
             // is answered from what is on disk, with no listing for the
-            // indexer. Not where something it was listed with is not there
-            // (registering the drive anew removes what is online-only): it
-            // would look empty to every program until the background sync's
-            // turn for it.
-            if (IsSearchIndexer(info) && WasListedBefore(directory) && HasWhatItWasListedWith(directory))
+            // indexer.
+            if (IsSearchIndexer(info) && IsWholeOnDisk(directory))
             {
                 TransferPlaceholders(info, [], StatusSuccess, populated: true);
                 if (_answeredForIndexer.TryAdd(directory, 0))
@@ -952,9 +949,9 @@ public sealed class SyncRootConnection : IDisposable
             // Offline, or a listing that failed: a folder that was listed
             // before is marked populated again and shows what is already on
             // disk. What it keeps (downloaded files included) stays, and a new
-            // file can still be made in it. A folder never listed shows what
-            // is local and stays unlisted, so opening it once the server
-            // answers lists it.
+            // file can still be made in it. A folder never listed, or that has
+            // lost something since, shows what is local and stays unlisted, so
+            // opening it once the server answers lists it.
             var populated = listed || fromDisk || IsListedRecently(directory);
             TransferPlaceholders(info, entries, StatusSuccess, populated);
             // Only a slow one: Windows asks again at once for a folder left
@@ -1013,7 +1010,7 @@ public sealed class SyncRootConnection : IDisposable
         if (_server is { IsOnline: false })
         {
             _server.CheckNow();
-            return ([], false, "offline", WasListedBefore(directory));
+            return ([], false, "offline", IsWholeOnDisk(directory));
         }
 
         var gate = _listingGates.GetOrAdd(directory, _ => new SemaphoreSlim(1, 1));
@@ -1029,7 +1026,7 @@ public sealed class SyncRootConnection : IDisposable
             // Gone offline while this one waited for the gate.
             if (_server is { IsOnline: false })
             {
-                return ([], false, "offline", WasListedBefore(directory));
+                return ([], false, "offline", IsWholeOnDisk(directory));
             }
 
             var declined = false;
@@ -1052,9 +1049,9 @@ public sealed class SyncRootConnection : IDisposable
                         _log?.Invoke(
                             $"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: still being listed after " +
                             $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC; the folder fills in when the listing ends.");
-                        return ([], false, null, WasListedBefore(directory));
+                        return ([], false, null, IsWholeOnDisk(directory));
                     case RunningListing.Outcome.HandedOut:
-                        return ([], false, "handed out as it ended", WasListedBefore(directory));
+                        return ([], false, "handed out as it ended", IsWholeOnDisk(directory));
                 }
 
                 _stillListing.TryRemove(new KeyValuePair<string, RunningListing>(directory, running));
@@ -1077,7 +1074,7 @@ public sealed class SyncRootConnection : IDisposable
 
                 // Listed before: keep the folder populated with what is on
                 // disk instead of letting Windows ask again in a loop.
-                return ([], false, null, WasListedBefore(directory));
+                return ([], false, null, IsWholeOnDisk(directory));
             }
             finally
             {
@@ -1285,15 +1282,18 @@ public sealed class SyncRootConnection : IDisposable
     /// Whether this folder was listed from the server before, by this process
     /// or an earlier one: marked so in the store (empty folders included), or,
     /// for a store from before that mark, by the rows its listing wrote. Its
-    /// files stay on disk and are what a failed listing answers with.
+    /// files stay on disk and are what a failed listing answers with. Not where
+    /// one of them is not there (registering the drive anew removes what is
+    /// online-only): taken for listed, the folder would look empty to every
+    /// program until the background sync's turn for it, and deleting it then
+    /// would delete on the server what nobody saw.
     /// </summary>
-    private bool WasListedBefore(string directory) =>
-        _listedOk.ContainsKey(directory) ||
-        (directory.Length > 0 && _store.WasListed(directory)) ||
-        _store.GetChildren(directory).Count > 0;
-
-    private bool HasWhatItWasListedWith(string directory) =>
-        _store.GetChildren(directory).All(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
+    private bool IsWholeOnDisk(string directory)
+    {
+        var children = _store.GetChildren(directory);
+        return (children.Count > 0 || _listedOk.ContainsKey(directory) || (directory.Length > 0 && _store.WasListed(directory))) &&
+               children.All(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
+    }
 
     /// <summary>
     /// The folder is made now: what was listed under its name was another one,

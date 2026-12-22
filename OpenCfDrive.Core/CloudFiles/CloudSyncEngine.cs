@@ -59,11 +59,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         new(SyncScheduler.ConfiguredInterval(), FolderPollSchedule.ConfiguredMaxInterval());
 
     /// <summary>
-    /// How many folders that hold nothing local a run lists at most: there can
-    /// be thousands, one is listed at a time, and what is changed here is sent
-    /// by the next run only.
+    /// How many folders that hold nothing local a run lists at most, unless
+    /// "sync now" was asked for: there can be thousands, and one is listed at
+    /// a time.
     /// </summary>
     internal const int OnlineOnlyPerRun = 10;
+
+    /// <summary>
+    /// How long a run goes on with them once another run waits: what is changed
+    /// here is sent by that one only.
+    /// </summary>
+    private static readonly TimeSpan ListedWhileARunWaits = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// The folders the last full run kept current, those that hold something
@@ -74,7 +80,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>"Sync now" was asked for: the next full run puts every folder that holds nothing local in <see cref="_askedFor"/>.</summary>
     private volatile bool _allAskedFor;
 
-    /// <summary>Of those, the ones not listed yet, <see cref="OnlineOnlyPerRun"/> less after each run.</summary>
+    /// <summary>Of those, the ones not listed yet, where a run stopped to let another have its turn.</summary>
     private volatile IReadOnlyList<string> _askedFor = [];
 
     /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
@@ -1364,7 +1370,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Syncs now (the app's or a script's "sync now"): the local changes, then
     /// a look at the server, at every folder it keeps current however long
     /// each was to wait. Completes once all of them were looked at, which
-    /// takes several runs where many hold nothing local (<see cref="OnlineOnlyPerRun"/>).
+    /// takes several runs where changes are made here meanwhile (<see cref="ListedWhileARunWaits"/>).
     /// </summary>
     public async Task SyncNowAsync()
     {
@@ -2143,7 +2149,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// back online list them all. Folders that hold something local (the root,
     /// a pinned folder, a downloaded, kept or edited file) come first; of those
     /// that hold nothing, a run takes the few that waited longest
-    /// (<see cref="OnlineOnlyPerRun"/>). Folders never opened are left
+    /// (<see cref="OnlineOnlyPerRun"/>), or all after "sync now". Folders never opened are left
     /// to be listed when they are; one that was is never given on-demand
     /// population again, as a folder with contents that Windows takes for not
     /// listed cannot be deleted in Explorer: it is not looked into, does not
@@ -2205,14 +2211,30 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var asked = _askedFor;
-        _askedFor = asked.Skip(OnlineOnlyPerRun).ToList();
-        _askedForSoFar += asked.Count - _askedFor.Count;
-        if (!await _pollSchedule.CheckAsync(
-                asked.Count > 0 ? asked.Take(OnlineOnlyPerRun).Where(_pollSchedule.IsDue) : _pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun),
-                RefreshInTurnAsync,
-                cancellationToken).ConfigureAwait(false))
+        var taken = 0;
+        var since = System.Diagnostics.Stopwatch.StartNew();
+        var reached = await _pollSchedule.CheckAsync(
+            asked.Count > 0 ? InTurn(asked).Where(_pollSchedule.IsDue) : InTurn(_pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun)),
+            RefreshInTurnAsync,
+            cancellationToken).ConfigureAwait(false);
+        if (asked.Count > 0)
         {
-            _askedFor = [];
+            _askedFor = reached ? asked.Skip(taken).ToList() : [];
+            _askedForSoFar += taken;
+        }
+
+        IEnumerable<string> InTurn(IReadOnlyList<string> directories)
+        {
+            foreach (var directory in directories)
+            {
+                if (since.Elapsed > ListedWhileARunWaits && _scheduler is { IsRunWaiting: true })
+                {
+                    yield break;
+                }
+
+                taken++;
+                yield return directory;
+            }
         }
     }
 

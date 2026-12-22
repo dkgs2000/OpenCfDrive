@@ -43,6 +43,7 @@ public sealed class SyncScheduler : IDisposable
     private Task? _worker;
     private bool _wantFull;
     private bool _wantLocal;
+    private bool _localChange;
     private TaskCompletionSource? _next;
 
     /// <param name="run">One sync run, full when its first argument is true.</param>
@@ -93,7 +94,23 @@ public sealed class SyncScheduler : IDisposable
         {
             if (!_stopping.IsCancellationRequested)
             {
+                _localChange = true;
                 _localTimer.Change(LocalChangeDelay, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A run was asked for, or a local change made, since the last run started:
+    /// a run that could go on for long lets the next one have its turn.
+    /// </summary>
+    public bool IsRunWaiting
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _wantFull || _wantLocal || _localChange;
             }
         }
     }
@@ -134,7 +151,7 @@ public sealed class SyncScheduler : IDisposable
                 }
 
                 full = _wantFull;
-                _wantFull = _wantLocal = false;
+                _wantFull = _wantLocal = _localChange = false;
                 done = _next;
                 _next = null;
                 if (full)
