@@ -97,6 +97,9 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         await StillDownAsync(drive);
         Assert.Empty(drive.Problems);
         Assert.Equal(0, drive.Engine.Activity.Failing);
+
+        // Those under way when the first failed; the others were not tried.
+        Assert.InRange(names.Count(name => server.LookupsWhileDown($"/{name}") > 0), 1, 3);
         Assert.Single(drive.Logged, line => line.Contains(WentOffline, StringComparison.Ordinal));
 
         server.ComeBack();
@@ -110,10 +113,14 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
     /// <summary>
     /// Two uploads of one run: the server is down for the one that ends first,
     /// and back before the other ends. The run ends only then, and the outage
-    /// is over: the drive does not go offline for it again.
+    /// is over: the drive goes offline when the first fails, and not again.
+    /// Also for a failure that says itself that the server is gone, which
+    /// needs no check.
     /// </summary>
-    [SkippableFact]
-    public async Task AnOutageThatIsOverBeforeTheRunEnds_IsNotTakenForANewOne()
+    [SkippableTheory]
+    [InlineData(TamperingServer.TunnelError)]
+    [InlineData("dial tcp: lookup server.example: no such host")]
+    public async Task AnOutageThatIsOverBeforeTheRunEnds_IsNotTakenForANewOne(string says)
     {
         SkipIfUnavailable();
         using var env = RcloneTestEnvironment.Start();
@@ -134,7 +141,7 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         var run = drive.Engine.SyncNowAsync();
         await Task.WhenAll(longHeld, shortHeld).WaitAsync(Timeout);
 
-        server.GoDown();
+        server.GoDown(says: says);
         offline = drive.Next(WentOffline);
         server.ReleaseUploadOf("short.txt");
         await offline.WaitAsync(Timeout);

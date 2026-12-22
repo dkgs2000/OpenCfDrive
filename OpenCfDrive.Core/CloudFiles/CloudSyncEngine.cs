@@ -1666,14 +1666,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
-            // One that a check found out took the drive offline then. The
-            // other uploads of the run have ended only now, and the server
-            // may be back since.
-            if (ex is not ServerUnreachableException)
-            {
-                _server.Failed(ex.Message);
-            }
-
+            // The step that met it took the drive offline then (StepAsync).
             ReportKeptOffline(LocalChangePlanner.Plan(_changes.Pending(), this, DateTimeOffset.UtcNow));
         }
         finally
@@ -1782,6 +1775,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var done = true;
         try
         {
+            // Offline since the run began: no more is asked of the server.
+            if (_server is { IsOnline: false } offline)
+            {
+                throw new ServerUnreachableException(offline.OfflineReason ?? "offline");
+            }
+
             await AskServerAsync(step, _stopping.Token).ConfigureAwait(false);
             if (sent is not null)
             {
@@ -1810,7 +1809,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
+        catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
+        {
+            // Now, not when the run ends: its other uploads can take long, and
+            // the server may be back by then. (One that a check found out has
+            // taken the drive offline already.)
+            if (ex is not ServerUnreachableException && !_stopping.IsCancellationRequested)
+            {
+                _server.Failed(ex.Message);
+            }
+
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // A rename or delete the server does not allow is given up: asked
             // again, it would hold what is under it for good. The server

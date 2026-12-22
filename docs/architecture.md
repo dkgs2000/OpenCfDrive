@@ -223,7 +223,9 @@ The invariants below spell out how.
   the server is there has the server checked, by the same small request as for
   a slow listing, one for all that fail at once. If the check fails too, the
   drive goes offline and the run stops: the user is told once, not once per
-  folder and file. If the server answers it, the failure is that item's own.
+  folder and file. An upload that fails so takes the drive offline when it
+  fails, not when the others of its run have ended, and those that had not
+  begun wait. If the server answers it, the failure is that item's own.
   A 403 is an answer: a server that does not allow the name asked for is
   there. A 404 is checked too: rclone's file server, which downloads come
   through, gives it for any file it could not open. Not checked: what already

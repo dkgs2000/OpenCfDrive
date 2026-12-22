@@ -84,6 +84,10 @@ internal sealed class TamperingServer : IDisposable
     public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
 
     private int _down;
+    private volatile string _downSays = TunnelError;
+
+    /// <summary>Cloudflare's words for a server that its tunnel does not reach.</summary>
+    public const string TunnelError = "error code: 1033";
     private readonly ConcurrentQueue<string> _lookupsWhileDown = new();
 
     /// <summary>
@@ -91,7 +95,12 @@ internal sealed class TamperingServer : IDisposable
     /// answers every request with this, until <see cref="ComeBack"/>.
     /// Cloudflare's 530 is one that rclone does not ask again.
     /// </summary>
-    public void GoDown(int status = 530) => Volatile.Write(ref _down, status);
+    /// <param name="says">What it answers; rclone passes that on in its error.</param>
+    public void GoDown(int status = 530, string says = TunnelError)
+    {
+        _downSays = says;
+        Volatile.Write(ref _down, status);
+    }
 
     public void ComeBack() => Volatile.Write(ref _down, 0);
 
@@ -494,7 +503,7 @@ internal sealed class TamperingServer : IDisposable
         context.Response.Close();
     }
 
-    /// <summary>While the server is down: its tunnel's answer, in Cloudflare's words.</summary>
+    /// <summary>While the server is down: its tunnel's answer.</summary>
     private async Task<bool> IsAnsweredForAsync(HttpListenerContext context, string path)
     {
         var status = Volatile.Read(ref _down);
@@ -509,7 +518,7 @@ internal sealed class TamperingServer : IDisposable
         }
 
         await context.Request.InputStream.CopyToAsync(Stream.Null).ConfigureAwait(false);
-        var says = "error code: 1033"u8.ToArray();
+        var says = System.Text.Encoding.UTF8.GetBytes(_downSays);
         context.Response.StatusCode = status;
         context.Response.ContentLength64 = says.Length;
         await context.Response.OutputStream.WriteAsync(says).ConfigureAwait(false);
