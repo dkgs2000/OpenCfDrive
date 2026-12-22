@@ -263,7 +263,8 @@ already downloaded.
   else makes in a folder that has been quiet can take up to 30 minutes to
   show here, unless you press **Sync now** (above), which asks about all of
   them right away, or open the folder: one that is open in Explorer is checked
-  as you open it, when you press F5, and every 30 seconds while it stays open.
+  as you open it, when you press F5, once your uploads to it are done, and
+  every 30 seconds while it stays open.
   An online-only folder - one whose files have not
   been downloaded - is not re-listed every 30 seconds. Once 30 seconds have
   passed since it was last listed, the next time you open it OpenCfDrive
@@ -420,8 +421,9 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   normal local files. Their edits are still uploaded. Windows can't turn an
   existing file into an online-only one.
 - **A folder open in Explorer** shows what is on this PC right away, and is
-  checked on the server as you open it and whenever you press F5. What changed
-  there appears by itself a moment later, as soon as the server has answered.
+  checked on the server as you open it, whenever you press F5, and once your
+  uploads to it are done. What changed there appears by itself a moment later,
+  as soon as the server has answered.
   While it stays open it is checked again every 30 seconds (less often on a
   server that takes long to list it). This is for Explorer's own windows and
   tabs: a program's "Open" or "Save as" window, or another file manager, shows

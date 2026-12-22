@@ -174,6 +174,97 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt();
     }
 
+    /// <summary>
+    /// The uploads to it are over: looked at now, not at its next turn, also
+    /// where the last look is under way still, which may have been too early.
+    /// </summary>
+    [Fact]
+    public void OnceTheUploadsToItAreOver_ItIsLookedAt()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(2));
+        _shown.UploadsOver(At("a"));
+        var look = Look("a");
+        _windows.Time.Pass(TimeSpan.FromSeconds(2));
+        _shown.UploadsOver(At("a"));
+        look.SetResult(true);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>A program that saves one file after the other: one look for those of two seconds.</summary>
+    [Fact]
+    public void UploadsOverJustAfterALook_ItIsLookedAtTwoSecondsAfterThat()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
+        _shown.UploadsOver(At("a"));
+        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
+        _shown.UploadsOver(At("a"));
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(1));
+        _windows.Time.Fire(1);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
+    public void UploadsOver_WhereNoWindowShowsIt_ItIsNotLookedAt()
+    {
+        _windows.Open(At("a"));
+        Look("a").SetResult(true);
+        _windows.Close(At("a"));
+        _windows.Time.Pass(Interval);
+        _shown.UploadsOver(At("a"));
+        _shown.UploadsOver(At("b"));
+
+        // Nor does one that cannot be looked up stop the uploads.
+        _windows.OpenSilently(At("unreadable"));
+        _shown.UploadsOver(At("unreadable"));
+        _windows.Close(At("unreadable"));
+        OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>
+    /// A listing that took 20 s may have been slow only because of the upload:
+    /// it is looked at once that is over. A server that is always that slow is
+    /// not asked after every file saved there: the next has its turn after 200 s.
+    /// </summary>
+    [Fact]
+    public void UploadsOver_WhereAListingTakesLong_ItIsLookedAtOnce_ThenWaitsForItsTurn()
+    {
+        _windows.Open(At("slow"));
+        SlowLook();
+        _windows.Time.Pass(TimeSpan.FromSeconds(10));
+        _shown.UploadsOver(At("slow"));
+        SlowLook();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(100));
+        _shown.UploadsOver(At("slow"));
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(80));
+        _shown.Find();
+        SlowLook();
+        _shown.UploadsOver(At("slow"));
+        SlowLook();
+
+        void SlowLook()
+        {
+            var look = Look("slow");
+            _windows.Time.Pass(TimeSpan.FromSeconds(20));
+            look.SetResult(true);
+            OnlyAMarkerIsLookedAt();
+        }
+    }
+
     [Fact]
     public void ListedByASyncRun_ItIsNotLookedAtAgainAtOnce()
     {

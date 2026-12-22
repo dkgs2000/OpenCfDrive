@@ -95,6 +95,7 @@ public sealed class ShownFoldersContractTests : IDisposable
         Assert.Equal("new", Run($"/c type \"{docs}\\new.txt\""));
 
         var deleted = drive.Next("Server deleted 'docs/x.txt'");
+        told = drive.Next($"Explorer was told that '{docs}' changed");
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/y.txt", "longer than before"u8.ToArray());
         RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "docs/x.txt");
         windows.Time.Pass(TimeSpan.FromSeconds(2));
@@ -102,6 +103,7 @@ public sealed class ShownFoldersContractTests : IDisposable
         windows.Refresh(docs);
         await deleted.WaitAsync(Timeout);
         await changed.WaitAsync(Timeout);
+        await told.WaitAsync(Timeout);
         Assert.False(File.Exists(Path.Combine(docs, "x.txt")));
         Assert.Equal("longer than before", Run($"/c type \"{docs}\\y.txt\""));
         Assert.Empty(drive.Problems);
@@ -394,6 +396,106 @@ public sealed class ShownFoldersContractTests : IDisposable
         Assert.True(new CloudPlaceholderService().QueryState(mine).InSync);
         Assert.Equal(sentBefore ? 2 : 1, server.Uploads.Count(path => path == "/docs/mine.bin"));
         Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// rclone can send a large file under a temporary name and rename it at
+    /// the end. A look at the open folder meanwhile shows that one as any
+    /// file. Once the upload is over, or failed, the folder is looked at
+    /// again, with no F5 and no interval: the temporary file goes, and
+    /// Explorer is told.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheTemporaryFileOfAnUpload_GoesFromAnOpenFolder_OnceTheUploadIsOver(bool refused)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        const string temporary = "big.bin.k3x9q2ab.partial";
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        server.Hold();
+        server.RefuseUploads(refused ? 1 : 0);
+        var over = drive.Next(refused ? "'docs/big.bin' is tried again in" : "Uploaded 'docs/big.bin'");
+        File.WriteAllBytes(Path.Combine(docs, "big.bin"), new byte[300_000]);
+        await server.Held.Task.WaitAsync(Timeout);
+
+        var told = drive.Next($"Explorer was told that '{docs}' changed");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, $"docs/{temporary}", new byte[100_000]);
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        windows.Open(docs);
+        await told.WaitAsync(Timeout);
+        Assert.True(File.Exists(Path.Combine(docs, temporary)));
+
+        // The rename is seen by nothing but a listing.
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, $"docs/{temporary}");
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        told = drive.Next($"Explorer was told that '{docs}' changed");
+        server.Release();
+        await over.WaitAsync(Timeout);
+        await told.WaitAsync(Timeout);
+
+        Assert.Equal(["docs\\big.bin", "docs\\x.txt", "docs\\y.txt"], LocalFiles(drive));
+        Assert.Equal(300_000, new FileInfo(Path.Combine(docs, "big.bin")).Length);
+        Assert.Equal(refused ? 1 : 0, drive.Problems.Count);
+    }
+
+    /// <summary>
+    /// Not every server lists a file from the moment it has it. The look once
+    /// the uploads are over does not take what was sent only now for deleted,
+    /// nor a folder made with a file in it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("docs/mine.txt", "'docs/mine.txt' was sent only now")]
+    [InlineData("docs/trip", "Server deleted folder 'docs/trip/', but 'docs/trip/mine.txt' was sent only now")]
+    public async Task WhatWasSentOnlyNow_StaysHere_WhereTheServerDoesNotListItYet(string unlisted, string left)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var windows = new TestWindows();
+        await using var drive = await StartDriveAsync(env, server, windows);
+        var docs = drive.PathOf("docs");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        server.LeaveOutOfListings("/" + unlisted);
+        var isFolder = !unlisted.EndsWith(".txt");
+        var mine = isFolder ? "docs/trip/mine.txt" : unlisted;
+        var uploaded = drive.Next($"Uploaded '{mine}'");
+        var outside = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(drive.Root)!, "trip")).FullName;
+        File.WriteAllText(Path.Combine(outside, "mine.txt"), "mine");
+        Run(isFolder ? $"/c move \"{outside}\" \"{docs}\\trip\" >nul" : $"/c copy \"{outside}\\mine.txt\" \"{docs}\" >nul");
+        await uploaded.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        var stays = drive.Next(left);
+        var deleted = drive.Next("; removed the local");
+        windows.Time.Pass(TimeSpan.FromSeconds(10));
+        windows.Open(docs);
+        Assert.Same(stays, await Task.WhenAny(stays, deleted).WaitAsync(Timeout));
+
+        // Listed again: nothing was lost, and nothing is sent twice.
+        server.LeaveOutOfListings(null);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal([mine.Replace('/', '\\'), "docs\\x.txt", "docs\\y.txt"], LocalFiles(drive));
+        Assert.Equal("mine", File.ReadAllText(drive.PathOf(mine)));
+        Assert.Single(server.Uploads, path => path == "/" + mine);
+        Assert.False(deleted.IsCompleted);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>For 30 s after it was sent. After that a listing without it says it was deleted.</summary>
+    [Theory]
+    [InlineData(-1, true)]
+    [InlineData(29, true)]
+    [InlineData(31, false)]
+    public void WhatWasSentOnlyNow_MayNotBeListedYet(int secondsBeforeTheListing, bool expected)
+    {
+        var listedAt = DateTimeOffset.UtcNow;
+        Assert.Equal(expected, CloudSyncEngine.MayNotBeListedYet(listedAt - TimeSpan.FromSeconds(secondsBeforeTheListing), listedAt));
     }
 
     /// <summary>
