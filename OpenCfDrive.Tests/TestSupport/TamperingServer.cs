@@ -173,6 +173,15 @@ internal sealed class TamperingServer : IDisposable
 
     public void ReleaseListing() => _listingRelease.TrySetResult();
 
+    private volatile string? _unlisted;
+
+    /// <summary>
+    /// The listings of its folder leave this file or folder (no '/' at its
+    /// end) out, as where a server lists what it has only a while later; null:
+    /// they have everything again. Asked for by itself it is there.
+    /// </summary>
+    public void LeaveOutOfListings(string? path) => _unlisted = path;
+
     private async Task AcceptAsync()
     {
         while (true)
@@ -371,6 +380,14 @@ internal sealed class TamperingServer : IDisposable
         {
             ListingHeld.TrySetResult();
             await _listingRelease.Task.ConfigureAwait(false);
+        }
+
+        if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && _unlisted is { } unlisted &&
+            path.TrimEnd('/') == unlisted[..unlisted.LastIndexOf('/')])
+        {
+            var text = System.Text.Encoding.UTF8.GetString(bytes);
+            bytes = System.Text.Encoding.UTF8.GetBytes(Regex.Replace(
+                text, $@"<(\w+):response><\1:href>{Regex.Escape(unlisted)}/?</\1:href>.*?</\1:response>", string.Empty, RegexOptions.Singleline));
         }
 
         if (request.HttpMethod == "DELETE")

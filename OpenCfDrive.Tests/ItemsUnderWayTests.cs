@@ -19,10 +19,10 @@ public sealed class ItemsUnderWayTests
         _underWay.Add(@"C:\drive\a\1.txt");
         _underWay.Add(@"C:\drive\a\2.txt");
 
-        _underWay.Done(@"C:\drive\a\1.txt");
+        Assert.False(_underWay.Done(@"C:\drive\a\1.txt"));
         Assert.Equal([@"C:\drive\a\1.txt"], _told);
 
-        _underWay.Done(@"C:\drive\a\2.txt");
+        Assert.True(_underWay.Done(@"C:\drive\a\2.txt"));
         Assert.Equal([@"C:\drive\a\1.txt", @"C:\drive\a\2.txt", @"C:\drive\a"], _told);
     }
 
@@ -48,10 +48,10 @@ public sealed class ItemsUnderWayTests
         _underWay.Add(@"C:\drive\a\1.txt");
         _underWay.Add(@"C:\drive\A\1.TXT");
 
-        _underWay.Done(@"C:\drive\a\1.txt");
+        Assert.False(_underWay.Done(@"C:\drive\a\1.txt"));
         Assert.Empty(_told);
 
-        _underWay.Done(@"C:\drive\a\1.txt");
+        Assert.True(_underWay.Done(@"C:\drive\a\1.txt"));
         Assert.Equal([@"C:\drive\a\1.txt", @"C:\drive\a"], _told);
     }
 
@@ -61,8 +61,8 @@ public sealed class ItemsUnderWayTests
     {
         _underWay.Add(@"C:\drive\a\1.txt");
 
-        _underWay.Done(@"C:\drive\a\other.txt");
-        _underWay.Done(@"C:\drive\b\other.txt");
+        Assert.False(_underWay.Done(@"C:\drive\a\other.txt"));
+        Assert.False(_underWay.Done(@"C:\drive\b\other.txt"));
         Assert.Empty(_told);
     }
 }

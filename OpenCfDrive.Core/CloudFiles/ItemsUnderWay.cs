@@ -43,13 +43,14 @@ internal sealed class ItemsUnderWay(Action<string> tell)
 
     /// <summary>
     /// The step is done, the item sent or failed. Nothing is told of one that
-    /// was not added: it had nothing to send.
+    /// was not added: it had nothing to send. True for the last item of its
+    /// folder.
     /// </summary>
-    public void Done(string localPath)
+    public bool Done(string localPath)
     {
         if (Path.GetDirectoryName(localPath) is not { } folder)
         {
-            return;
+            return false;
         }
 
         bool last;
@@ -57,13 +58,13 @@ internal sealed class ItemsUnderWay(Action<string> tell)
         {
             if (!_left.TryGetValue(folder, out var items) || !items.TryGetValue(localPath, out var steps))
             {
-                return;
+                return false;
             }
 
             if (steps > 1)
             {
                 items[localPath] = steps - 1;
-                return;
+                return false;
             }
 
             items.Remove(localPath);
@@ -79,5 +80,7 @@ internal sealed class ItemsUnderWay(Action<string> tell)
         {
             tell(folder);
         }
+
+        return last;
     }
 }

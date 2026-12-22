@@ -3,10 +3,10 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// <summary>
 /// Looks at the server for the folders a window shows (<see cref="IFolderWindows"/>),
 /// so what changed there turns up where it is looked at: as a folder is opened
-/// or gone to, as it is refreshed, and every poll interval for as long as a
-/// window shows it. The window shows what is on this PC at once, and what the
-/// look finds is added to it. A folder no window shows is left to the
-/// background sync, which looks less and less often
+/// or gone to, as it is refreshed, once the uploads to it are over, and every
+/// poll interval for as long as a window shows it. The window shows what is on
+/// this PC at once, and what the look finds is added to it. A folder no window
+/// shows is left to the background sync, which looks less and less often
 /// (<see cref="FolderPollSchedule"/>).
 ///
 /// One look at a time, the folder asked for last first, and none for a folder
@@ -47,6 +47,8 @@ internal sealed class ShownFolders : IAsyncDisposable
     private readonly List<(string Directory, DateTimeOffset At)> _waiting = [];
     private readonly List<(string Directory, DateTimeOffset At)> _refreshed = [];
     private readonly Dictionary<string, (DateTimeOffset At, TimeSpan Took)> _listed = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>When each was last looked at because the uploads to it were over.</summary>
+    private readonly Dictionary<string, DateTimeOffset> _uploadsOver = new(StringComparer.OrdinalIgnoreCase);
     private Task _looking = Task.CompletedTask;
     private bool _busy;
     private int _finding;
@@ -156,25 +158,64 @@ internal sealed class ShownFolders : IAsyncDisposable
     private HashSet<string> Directories() =>
         _windows.Folders.Select(_directoryOf).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The uploads to this local folder are over. What else the server has
+    /// there may have changed with them (rclone can send a file under a
+    /// temporary name, which an earlier look then showed), so a window that
+    /// shows the folder has it looked at as if it was refreshed. Where a look
+    /// takes so long that the folder waits for its turn, only the first such
+    /// look comes at once, and the next no sooner than that wait: a program
+    /// that saves there all the time does not have it listed all the time.
+    /// </summary>
+    public void UploadsOver(string folder)
+    {
+        if (!ContainsFolder(folder) || DirectoryOf(folder) is not { } directory)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            // The last look may have been slow only because the upload took the
+            // whole connection, so that alone is no reason to wait.
+            var now = _time.GetUtcNow();
+            var apart = _listed.TryGetValue(directory, out var last) ? Apart(last.Took) : TimeSpan.Zero;
+            if (apart > _interval && _uploadsOver.TryGetValue(directory, out var before) && now - before < apart)
+            {
+                return;
+            }
+
+            _uploadsOver[directory] = now;
+        }
+
+        AskShown(directory, refreshed: true);
+    }
+
     private void OnShown(string folder, bool refreshed)
     {
-        string? directory;
+        if (DirectoryOf(folder) is { } directory)
+        {
+            AskShown(directory, refreshed);
+        }
+    }
+
+    /// <summary>The server path of a folder a window shows; null where it has none, or it cannot be told now.</summary>
+    private string? DirectoryOf(string folder)
+    {
         try
         {
-            directory = _directoryOf(folder);
+            return _directoryOf(folder);
         }
         catch (Exception ex)
         {
-            // On a thread of its own, where it would end the service.
-            _log?.Invoke($"Looking at the folder that was opened failed: {ex.Message}");
-            return;
+            // A window tells on a thread of its own, where it would end the service.
+            _log?.Invoke($"Looking at the open folder '{folder}' failed: {ex.Message}");
+            return null;
         }
+    }
 
-        if (directory is null)
-        {
-            return;
-        }
-
+    private void AskShown(string directory, bool refreshed)
+    {
         lock (_gate)
         {
             var now = _time.GetUtcNow();
@@ -225,10 +266,12 @@ internal sealed class ShownFolders : IAsyncDisposable
             }
 
             var wait = directory.Length == 0 ? _interval * 2 : _interval;
-            var apart = last.Took < LongestApart / LooksApart ? last.Took * LooksApart : LongestApart;
+            var apart = Apart(last.Took);
             return _time.GetUtcNow() - last.At >= (apart > wait ? apart : wait) - _interval / 2;
         }
     }
+
+    private static TimeSpan Apart(TimeSpan took) => took < LongestApart / LooksApart ? took * LooksApart : LongestApart;
 
     private void Ask(string directory, DateTimeOffset? at = null)
     {

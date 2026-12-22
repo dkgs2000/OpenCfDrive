@@ -123,6 +123,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly ConcurrentDictionary<string, DateTimeOffset> _localChangeAt =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// How long what this PC sent may be missing from the listings of its
+    /// folder: not every server lists a file from the moment it has it.
+    /// </summary>
+    private static readonly TimeSpan ListingsLag = TimeSpan.FromSeconds(30);
+
     /// <summary>Whether the server answers (cloud mode); see <see cref="ServerConnection"/>.</summary>
     private ServerConnection? _server;
 
@@ -1496,6 +1502,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             underWay.Add(upload.LocalPath);
         }
 
+        // The folders something was sent to. Once the last upload to one is
+        // over, a window that shows it has the whole folder looked at: only
+        // the file itself was looked up (see UploadAsync), and what else the
+        // server had there meanwhile, rclone's temporary file of it too, may
+        // be gone. In no other folder would anyone see that.
+        var sentTo = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        void UploadOver(string localPath)
+        {
+            if (underWay.Done(localPath) && Path.GetDirectoryName(localPath) is { } folder && sentTo.ContainsKey(folder) && !IsSimulated)
+            {
+                _shown?.UploadsOver(folder);
+            }
+        }
+
         // New items found on the way (a folder moved in, or renamed before the
         // server had it) join the plan's later steps.
         var folders = new Queue<PlannedItem>(plan.Folders);
@@ -1598,7 +1618,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 if (IsHeld(upload.LocalPath))
                 {
                     AddSending(-1);
-                    underWay.Done(upload.LocalPath);
+                    UploadOver(upload.LocalPath);
                     return;
                 }
 
@@ -1609,7 +1629,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         try
                         {
-                            await SendFileAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false);
+                            if (await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false))
+                            {
+                                sentTo[Path.GetDirectoryName(upload.LocalPath)!] = 0;
+                            }
+                        }
+                        catch (Exception ex) when (ex is not (IOException or OperationCanceledException))
+                        {
+                            // Not the file here: some of it may have been on
+                            // the server for a while.
+                            sentTo[Path.GetDirectoryName(upload.LocalPath)!] = 0;
+                            throw;
                         }
                         catch (Exception ex) when (ex is LocalFileGoneException || (ex is FileNotFoundException or DirectoryNotFoundException && !File.Exists(upload.LocalPath)))
                         {
@@ -1625,7 +1655,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         }
                     }, upload.LocalPath).ConfigureAwait(false);
                     await ShowWaitsForServerVersionAsync(upload.LocalPath).ConfigureAwait(false);
-                    underWay.Done(upload.LocalPath);
+                    UploadOver(upload.LocalPath);
                 }
                 finally
                 {
@@ -1696,8 +1726,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// What fails after that waits (<see cref="UploadRetries"/>).
     /// </summary>
     private const int Resends = 2;
-
-    private Task SendFileAsync(string localPath, CancellationToken cancellationToken) => UploadAsync(localPath, cancellationToken);
 
     /// <summary>The drive's rclone, asked over its rc API.</summary>
     private RcloneRcClient Rc => _rc ??= new RcloneRcClient(_rclone);
@@ -2477,7 +2505,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the server changed too is kept as a conflict copy, and one the server
     /// deleted is uploaded again. Only the client's own upload or rename still
     /// on its way is waited for (the listing may predate it); the upload then
-    /// checks the server itself.
+    /// checks the server itself. Explorer is then told that the folder changed,
+    /// once: a window open on it is not left to notice by itself.
     /// </summary>
     private async Task ApplyServerChangesAsync(string relativeDirectory)
     {
@@ -2485,6 +2514,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             return;
         }
+
+        var applied = false;
 
         // Item by item: one that fails (a file in use, one gone meanwhile)
         // stays as it is, and the next listing finds it again; the rest are
@@ -2512,11 +2543,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         ApplyServerDirectoryDelete(record, diff.ListedAt);
                     }
+                    else if (MayNotBeListedYet(record.RemotePath, diff.ListedAt))
+                    {
+                        _log?.Invoke($"'{record.RemotePath}' was sent only now and is not listed; a later listing tells whether it was deleted.");
+                    }
                     else if (!IsOwnChangeInFlight(record.LocalPath, record.RemotePath, diff.ListedAt))
                     {
                         ApplyServerFileDelete(record);
                     }
 
+                    applied |= !Path.Exists(record.LocalPath);
                     return Task.CompletedTask;
                 }).ConfigureAwait(false);
             }
@@ -2525,14 +2561,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 if (!IsOwnChangeInFlight(change.Record.LocalPath, change.Record.RemotePath, diff.ListedAt))
                 {
-                    await EachAsync(change.Record.RemotePath, () =>
-                        ApplyServerVersionAsync(change.Record.LocalPath, change.Record.RemotePath, change.Size, change.ModifiedUtc, change.Hash)).ConfigureAwait(false);
+                    await EachAsync(change.Record.RemotePath, async () =>
+                        applied |= await ApplyServerVersionAsync(change.Record.LocalPath, change.Record.RemotePath, change.Size, change.ModifiedUtc, change.Hash).ConfigureAwait(false)).ConfigureAwait(false);
                 }
             }
         }
         finally
         {
             _applyGate.Release();
+        }
+
+        if (applied && !IsSimulated)
+        {
+            _folderChanged(LocalPathOf(relativeDirectory));
         }
     }
 
@@ -2591,7 +2632,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// it with local changes the server never got stay, with the folders
     /// they are in, and are uploaded again (as Nextcloud keeps them); only
     /// the rest goes. The client's own upload or rename still on its way is
-    /// waited for.
+    /// waited for, and what was sent only now may not be listed yet.
     /// </summary>
     private void ApplyServerDirectoryDelete(FileRecord record, DateTimeOffset listedAt)
     {
@@ -2623,6 +2664,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // provider, so this sees exactly what is on disk.
             foreach (var file in Directory.EnumerateFiles(record.LocalPath, "*", SearchOption.AllDirectories))
             {
+                if (MayNotBeListedYet(RelativeOf(file), listedAt))
+                {
+                    LeaveForNow($"'{RelativeOf(file)}' was sent only now");
+                    return;
+                }
+
                 if (IsOwnChangeInFlight(file, RelativeOf(file), listedAt))
                 {
                     LeaveForNow($"'{RelativeOf(file)}' is still being sent");
@@ -2634,6 +2681,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     edited.Add(file);
                 }
             }
+        }
+
+        if (MayNotBeListedYet(record.RemotePath, listedAt))
+        {
+            LeaveForNow("it was made or renamed only now");
+            return;
         }
 
         if (edited.Count > 0)
@@ -3667,6 +3720,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _beingSent.ContainsKey(localPath) ||
         (_localChangeAt.TryGetValue(remotePath, out var changedAt) && changedAt >= listedAt - TimeSpan.FromSeconds(2)) ||
         (_connection?.VersionRecordedAt(remotePath) is { } recordedAt && recordedAt >= listedAt - TimeSpan.FromSeconds(2));
+
+    /// <summary>
+    /// True for an item a listing does not have, but that this PC sent, made
+    /// or renamed so shortly before that the server may have it all the same.
+    /// It is not taken for deleted: the folder is listed again an interval
+    /// later, and one that is gone goes then.
+    /// </summary>
+    private bool MayNotBeListedYet(string remotePath, DateTimeOffset listedAt) =>
+        _localChangeAt.TryGetValue(remotePath, out var sentAt) && MayNotBeListedYet(sentAt, listedAt);
+
+    internal static bool MayNotBeListedYet(DateTimeOffset sentAt, DateTimeOffset listedAt) => sentAt >= listedAt - ListingsLag;
 
     /// <summary>
     /// True when the local file holds something the server does not have: a
