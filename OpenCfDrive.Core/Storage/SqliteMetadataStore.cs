@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Core.Storage;
@@ -109,6 +110,9 @@ public sealed class SqliteMetadataStore
             CREATE INDEX IF NOT EXISTS idx_files_local_path_nocase ON Files(LocalPath COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_files_file_identity ON Files(FileIdentity);
             CREATE INDEX IF NOT EXISTS idx_files_file_id ON Files(FileId);
+            -- Only the few conflict copies, so that looking for them at every
+            -- sync run reads those alone (see GetConflictCopies).
+            CREATE INDEX IF NOT EXISTS idx_files_conflict_copies ON Files(LocalPath) WHERE " + IsConflictCopy + @";
         ";
         indexes.ExecuteNonQuery();
 
@@ -151,6 +155,32 @@ public sealed class SqliteMetadataStore
             );
         ";
         transfersTable.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// A conflict copy, or something in a folder that is one: the same words
+    /// in the index and in the query, or SQLite does not use the index.
+    /// </summary>
+    private const string IsConflictCopy = $"instr(RemotePath, '{ConflictCopies.Marker}') > 0";
+
+    /// <summary>The local paths of the conflict copies among the tracked files and folders.</summary>
+    public IReadOnlyList<string> GetConflictCopies()
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT LocalPath FROM Files WHERE {IsConflictCopy};";
+        using var reader = command.ExecuteReader();
+        var results = new List<string>();
+        while (reader.Read())
+        {
+            var localPath = reader.GetString(0);
+            if (ConflictCopies.IsConflictCopy(Path.GetFileName(localPath)))
+            {
+                results.Add(localPath);
+            }
+        }
+
+        return results;
     }
 
     private static void EnsureColumn(SqliteConnection connection, string name, string definition)

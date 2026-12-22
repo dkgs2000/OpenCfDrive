@@ -35,6 +35,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly SyncRootRegistrar _registrar = new();
     private readonly CloudPlaceholderService _placeholders = new();
     private readonly ItemStates _itemStates;
+    private readonly UnsettledConflicts _conflicts = new();
     private readonly Action<string> _folderChanged;
     private readonly Action<string> _itemChanged;
 
@@ -357,12 +358,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     public event Action? ActivityChanged;
 
-    /// <summary>What the drive is doing now: what it sends, downloads, keeps offline, and what failed.</summary>
+    /// <summary>What the drive is doing now: what it sends, downloads, keeps offline, what failed, and the conflicts.</summary>
     public SyncActivity Activity => new(
         Sending: Math.Max(0, Volatile.Read(ref _sending)),
         Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
-        Failing: _itemStates.Failing);
+        Failing: _itemStates.Failing,
+        Conflicts: _conflicts.Count);
 
     // The steps of the run's plan not yet done, and the changes the last
     // plan kept while offline.
@@ -424,6 +426,46 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _itemStates.NotSynced(most)
             .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath) ?? _stepRetries.NextTry(item.LocalPath)))
             .ToList();
+
+    /// <summary>
+    /// The conflict copies neither renamed nor deleted yet (those
+    /// <see cref="Activity"/> counts), at most <paramref name="most"/>.
+    /// </summary>
+    public IReadOnlyList<ConflictItem> Conflicts(int most = ConflictItem.Most) =>
+        _conflicts.List(most).Select(localPath => new ConflictItem(RelativeOf(localPath))).ToList();
+
+    /// <summary>A conflict was found, and this PC's version kept as <paramref name="copy"/>: the user is told, and the app lists it.</summary>
+    private void ReportConflict(string copy, string message)
+    {
+        _conflicts.Found(copy);
+        ReportProblem(ProblemText.Conflict + message);
+        OnActivityChanged();
+    }
+
+    /// <summary>
+    /// The conflict copies among what is tracked: those from before a
+    /// restart, and those another PC made, which came with a listing. The
+    /// store has them where the server does: one renamed here since, or in a
+    /// folder that was, is where the renames not sent yet put it. Those are
+    /// read first: one sent meanwhile has the store right by then.
+    /// </summary>
+    private void LookForConflicts()
+    {
+        var renames = _store.GetPendingChanges()
+            .Where(change => change is { Kind: PendingChangeKind.Rename, NewLocalPath: not null })
+            .Select(change => (change.LocalPath, change.NewLocalPath!))
+            .ToList();
+        _conflicts.Found(_store.GetConflictCopies(), renames);
+
+        var count = _conflicts.Count;
+        if (Interlocked.Exchange(ref _conflictsSeen, count) != count)
+        {
+            OnActivityChanged();
+        }
+    }
+
+    // How many there were when they were last looked for.
+    private int _conflictsSeen;
 
     /// <summary>
     /// What failed before and is due goes with this run as any other change,
@@ -800,6 +842,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        LookForConflicts();
         return new SyncRootStatus(
             support.IsSupported,
             support.Reason,
@@ -1305,6 +1348,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     public Task ScheduledSyncAsync() => _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
 
+    /// <summary>Until Explorer shows every sync state set so far, which opens the files one by one; for tests.</summary>
+    internal Task WhenItemStatesShownAsync(TimeSpan timeout) => _itemStates.WhenIdleAsync(timeout);
+
     /// <summary>How many folders the background sync keeps current (as of its last run).</summary>
     public int FoldersKeptCurrent => _keptCurrent.Count;
 
@@ -1359,6 +1405,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        LookForConflicts();
     }
 
     /// <summary>
@@ -1797,13 +1845,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// Done with <paramref name="from"/>: their files show no state, unless
     /// another change of the file still waits (one reported again while this
-    /// was sent, or put back because the file was still downloading).
+    /// was sent, or put back because the file was still downloading), or the
+    /// step found a conflict it could not keep a copy of, and marked it.
     /// </summary>
     private void ClearStates(IReadOnlyList<LocalChange> from)
     {
         foreach (var localPath in ChangedPaths(from).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!_changes.HasChangeFor(localPath, from))
+            if (!_changes.HasChangeFor(localPath, from) && !_notCopiedAside.ContainsKey(localPath))
             {
                 _itemStates.Clear(localPath);
             }
@@ -1817,6 +1866,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void ClearState(string localPath)
     {
+        _notCopiedAside.TryRemove(localPath, out _);
         if (!_changes.HasChangeFor(localPath))
         {
             _itemStates.Clear(localPath);
@@ -1908,6 +1958,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _changes.Deleted(replaced, RelativeOf(replaced), _placeholders.QueryState(replaced).FileId, isDirectory: false);
         }
 
+        _conflicts.Renamed(oldLocalPath, newLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
     }
 
@@ -2685,6 +2736,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
+    /// The files marked as not synced because no conflict copy could be made
+    /// of them, until they are looked at again: the upload step that found the
+    /// conflict must not clear the mark as it ends (<see cref="ClearStates"/>).
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _notCopiedAside = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Keeps the local version of a file the server changed too: a copy of
     /// it next to it, named like Nextcloud's conflict copies, which is
     /// uploaded as a file of its own (OneDrive and Nextcloud keep both).
@@ -2695,10 +2753,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private string? KeepConflictCopy(string localPath, string remotePath)
     {
+        _notCopiedAside.TryRemove(localPath, out _);
         try
         {
             if (ConflictCopies.KeptCopyOf(localPath) is { } kept)
             {
+                _conflicts.Found(kept);
                 _log?.Invoke($"Conflict: '{remotePath}' changed here and on the server; this PC's version is kept as '{RelativeOf(kept)}' already.");
                 return kept;
             }
@@ -2706,12 +2766,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var copy = ConflictCopies.PathFor(localPath, File.GetLastWriteTime(localPath));
             File.Copy(localPath, copy);
             _itemStates.ConflictCopy(copy);
-            _log?.Invoke($"Conflict: '{remotePath}' changed here and on the server; the server's version keeps the name, this PC's is kept as '{RelativeOf(copy)}'.");
+            ReportConflict(copy, $"'{remotePath}' changed here and on the server; the server's version keeps the name, this PC's is kept as '{RelativeOf(copy)}'.");
             return copy;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            ReportProblem($"Conflict: '{remotePath}' changed here and on the server, and the local version could not be copied aside ({ex.Message}); it is kept as it is for now.");
+            _notCopiedAside[localPath] = 0;
+            _itemStates.CouldNotSync(localPath, ex.Message, $"Changed here and on the server, and this PC's version could not be copied aside. {ex.Message}");
+            ReportProblem($"{ProblemText.Conflict}'{remotePath}' changed here and on the server, and the local version could not be copied aside ({ex.Message}); it is kept as it is for now.");
             return null;
         }
     }
@@ -4033,6 +4095,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // many events are the client's own writes, which carry no state.
         if (!_populating && !IsStateFile(localPath))
         {
+            _conflicts.Found(localPath); // one not sent yet, moved to another folder, is only told as made there
             _changes.Changed(localPath);
         }
     }
@@ -4082,6 +4145,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        // Done already: the copy may have been missed at its old path by now.
+        _conflicts.Renamed(oldLocalPath, newLocalPath);
+        _conflicts.Found(newLocalPath);
         var record = _store.GetByLocalPath(oldLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, record?.RemotePath ?? RelativeOf(oldLocalPath), null);
     }
@@ -4579,7 +4645,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _itemStates.ConflictCopy(aside);
         }
 
-        _log?.Invoke($"Conflict: '{RelativeOf(newLocalPath)}' was moved here onto a name the server has something else at; both are kept, this PC's as '{RelativeOf(aside)}'.");
+        ReportConflict(aside, $"'{RelativeOf(newLocalPath)}' was moved here onto a name the server has something else at; both are kept, this PC's as '{RelativeOf(aside)}'.");
         return aside;
     }
 
@@ -4733,7 +4799,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             var aside = ConflictCopies.PathFor(localPath, Directory.GetLastWriteTime(localPath));
             Directory.Move(localPath, aside);
-            _log?.Invoke($"Conflict: the server has a file at '{relative}', where a folder was made here; both are kept, this PC's as '{RelativeOf(aside)}'.");
+            ReportConflict(aside, $"the server has a file at '{relative}', where a folder was made here; both are kept, this PC's as '{RelativeOf(aside)}'.");
             return [aside];
         }
 
@@ -4816,6 +4882,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 _changes.Changed(folder);
                 _itemStates.WaitingToUpload(folder);
+                _conflicts.Found(folder);
                 folders++;
             }
         }
@@ -4826,6 +4893,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 _changes.Changed(file);
                 _itemStates.WaitingToUpload(file);
+                _conflicts.Found(file);
                 files++;
             }
         }
@@ -4841,6 +4909,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {
+        _notCopiedAside.TryRemove(localPath, out _);
+        _conflicts.Found(localPath); // sent or not, it is one: also in a folder not sent yet that was moved
         if (!File.Exists(localPath))
         {
             ClearState(localPath);

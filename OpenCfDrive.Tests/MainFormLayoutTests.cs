@@ -520,6 +520,61 @@ public sealed class MainFormLayoutTests
         Assert.False(NotSynced("up to date").Shown);
     });
 
+    /// <summary>
+    /// Conflicts show as problems, as files not synced do: in the headline,
+    /// in the window at the icon and on the Status page, each with what
+    /// settles it and its folder, after the files not synced.
+    /// </summary>
+    [Fact]
+    public void Conflicts_AreListedAsProblems() => Sta.Run(() =>
+    {
+        const string where = "In Documents\\Work";
+        var app = Samples.App("conflicts");
+        var conflicts = app.Latest!.Status!.Conflicts!;
+        Assert.Equal((Health.Busy, "2 conflicts", "2 conflicts to settle. See below which, and what to do."), app.Latest.Summary);
+        Assert.Equal(DriveIndicator.Warning, app.Latest.Indicator);
+        var one = app.Latest with { Status = app.Latest.Status with { Activity = new SyncActivity(Conflicts: 1), Conflicts = [conflicts[0]] } };
+        Assert.Equal((Health.Busy, "1 conflict", "1 conflict to settle. See below what to do."), one.Summary);
+
+        using var flyout = new TrayFlyout(app) { Opacity = 0 };
+        flyout.ShowSnapshot(app.Latest);
+        flyout.ShowTransfers(Samples.Transfers());
+        flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
+        flyout.Show();
+        Application.DoEvents();
+        var now = DateTimeOffset.Now;
+        Assert.Equal("OpenCfDrive: 2 conflicts. " + TrayFlyout.SeeBelowWhatToDo, flyout.AccessibleName);
+        Assert.Equal(["Conflicts", "In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Equal(
+            [(conflicts[0].Path, TransferState.Failed, TransferListBox.WhatToDo, where), (conflicts[1].Path, TransferState.Failed, TransferListBox.WhatToDo, null)],
+            flyout.List.Rows.Take(2).Select(r => (r.Transfer.Path, r.Transfer.State, r.Transfer.Problem, TransferListBox.NoteOf(r, now))));
+
+        // With files not synced, after those; settled, no more.
+        var both = Samples.App("files not synced and conflicts").Latest!;
+        Assert.Equal("7 files not synced, 4 conflicts", both.Summary.Headline);
+        flyout.ShowSnapshot(both);
+        Assert.Equal(["Not synced", "Conflicts", "In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+        flyout.ShowSnapshot(app.Latest with { Status = app.Latest.Status with { Activity = SyncActivity.None, Conflicts = [] } });
+        Assert.Equal(["In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
+
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(both);
+        form.Show();
+        Application.DoEvents();
+        TransferListBox List(string name) => Descendants(form).OfType<TransferListBox>().Single(l => l.AccessibleName == name);
+        var heading = Descendants(form).OfType<Label>().Single(l => l.Text == "Conflicts");
+        Assert.True(Shown(List("Conflicts")) && Shown(heading) && Shown(List("Files not synced")));
+        Assert.Equal(both.Status!.Conflicts!.Select(c => c.Path), List("Conflicts").Rows.Select(r => r.Transfer.Path));
+        Assert.All(List("Conflicts").Rows, r => Assert.Null(r.Heading));
+        Assert.Equal(List("Conflicts").HeightOfLines(3), List("Conflicts").Height);
+
+        form.ShowSnapshot(app.Latest);
+        Application.DoEvents();
+        Assert.True(Shown(List("Conflicts")));
+        Assert.False(Shown(List("Files not synced")));
+    });
+
     [Theory]
     [InlineData(1800, 10, 1488, 12)] // a taskbar on top: under it, at the right
     [InlineData(1800, 1070, 1488, 576)] // at the bottom: over it
@@ -591,6 +646,28 @@ public sealed class MainFormLayoutTests
         Assert.Equal(("Not set up, OpenCfDrive", ""), Menu("not set up"));
         Assert.Equal(("rclone not found, box:", "Start syncing"), Menu("rclone not found"));
         Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing, Restart and update to 1.4.0"), Menu("update ready"));
+    });
+
+    /// <summary>While there are conflicts, the menu says so, and leads to them, beside the files not synced.</summary>
+    [Fact]
+    public void TheTrayMenu_LeadsToTheConflicts() => Sta.Run(() =>
+    {
+        static (string Header, string[] Problems) Menu(DriveSnapshot snapshot)
+        {
+            using var menu = new TrayMenu();
+            menu.Show(snapshot, new UpdateStatus(UpdateStage.UpToDate, ""), busy: false, checking: false);
+            return (menu.Items[0].Text!, new[] { menu.NotSynced, menu.Conflicts }.Where(i => i.Available).Select(i => i.Text!).ToArray());
+        }
+
+        var two = Samples.App("conflicts").Latest!;
+        Assert.Equal("2 conflicts, box:", Menu(two).Header);
+        Assert.Equal(["See the 2 conflicts, and what to do"], Menu(two).Problems);
+        var one = two with { Status = two.Status! with { Activity = new SyncActivity(Conflicts: 1), Conflicts = [two.Status.Conflicts![0]] } };
+        Assert.Equal(["See the conflict, and what to do"], Menu(one).Problems);
+        var both = Menu(Samples.App("files not synced and conflicts").Latest!);
+        Assert.Equal("7 files not synced, 4 conflicts, box:", both.Header);
+        Assert.Equal(["See the 7 files not synced, and why", "See the 4 conflicts, and what to do"], both.Problems);
+        Assert.Empty(Menu(Samples.App("up to date").Latest!).Problems);
     });
 
     /// <summary>While files could not be synced, the menu says so, and leads to them.</summary>
@@ -1178,7 +1255,7 @@ public sealed class MainFormLayoutTests
         public static readonly string[] Names =
         [
             "not set up", "up to date", "syncing", "offline", "rclone not found", "own rclone", "update ready", "long names",
-            "checking the server", "rclone stopped", "files not synced",
+            "checking the server", "rclone stopped", "files not synced", "conflicts", "files not synced and conflicts",
         ];
 
         private const string Root = @"C:\Users\someone\OpenCfDrive";
@@ -1230,6 +1307,8 @@ public sealed class MainFormLayoutTests
                 "offline" => new SyncActivity(Waiting: 2),
                 "up to date" or "update ready" or "long names" or "checking the server" => SyncActivity.None,
                 "files not synced" => new SyncActivity(Failing: 7),
+                "conflicts" => new SyncActivity(Conflicts: 2),
+                "files not synced and conflicts" => new SyncActivity(Failing: 7, Conflicts: 4),
                 _ => new SyncActivity(Failing: 1),
             };
             var status = running
@@ -1263,7 +1342,8 @@ public sealed class MainFormLayoutTests
                     Revision: 3,
                     FoldersKeptCurrent: 1240,
                     FoldersDueSoon: 37,
-                    NotSynced: NotSynced().Take(activity.Failing).ToList())
+                    NotSynced: NotSynced().Take(activity.Failing).ToList(),
+                    Conflicts: Conflicts().Take(activity.Conflicts).ToList())
                 : null;
 
             var update = state == "update ready"
@@ -1313,6 +1393,14 @@ public sealed class MainFormLayoutTests
             yield return new NotSyncedItem("Photos/New album", "Creating the folder on the server failed. The server answered 403 Forbidden.", now.AddHours(-4));
             yield return new NotSyncedItem("notes.txt", "Upload failed. The server answered 500 Internal Server Error.", now.AddHours(-5), now.AddHours(1));
             yield return new NotSyncedItem("Photos/IMG_2042.jpg", "Upload failed. The server answered 413 Payload Too Large.", now.AddHours(-6), now.AddHours(20));
+        }
+
+        private static IEnumerable<ConflictItem> Conflicts()
+        {
+            yield return new ConflictItem("Documents/Work/plan (conflicted copy 2026-12-22 101500).docx");
+            yield return new ConflictItem("notes (conflicted copy 2026-12-21 083000).txt");
+            yield return new ConflictItem("Photos/Album (conflicted copy 2026-12-20 190512)");
+            yield return new ConflictItem("Documents/A folder with a long name/Quarterly report with a long name (conflicted copy 2026-12-19 120000).xlsx");
         }
 
         private static List<ActivityEntry> Activity(int count) => Enumerable.Range(0, count)

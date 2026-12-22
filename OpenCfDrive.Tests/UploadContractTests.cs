@@ -306,6 +306,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         var failed = drive.Next("Upload failed for");
         File.WriteAllText(drive.PathOf(@"folder\new.txt"), "new");
         await failed.WaitAsync(Timeout);
+        await drive.RestAsync();
         server.RefuseUploads(0);
 
         var renamed = drive.Next("Renamed remote folder");
@@ -746,6 +747,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         File.WriteAllText(drive.PathOf(old), "first");
         await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
 
         var moved = drive.Next(folder ? "-> 'Photos'" : "-> 'NOTE.txt'");
         Run(folder ? $"/c ren \"{drive.PathOf("photos")}\" Photos" : $"/c ren \"{drive.PathOf("note.txt")}\" NOTE.txt");
@@ -771,6 +773,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         // An edit and the old name back, in one go: the edit was reported
         // under the other case.
+        await drive.RestAsync();
         Run($"/c cd /d \"{drive.Root}\"&echo edited>{renamed.Replace('/', '\\')}&ren {(folder ? "Photos photos" : "NOTE.txt note.txt")}");
         expected = folder ? ["photos", "photos/note.txt"] : ["note.txt"];
         var deadline = DateTime.UtcNow + Timeout;
@@ -849,6 +852,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Directory.CreateDirectory(drive.PathOf("folder"));
         File.WriteAllText(drive.PathOf(@"folder\note.txt"), "first");
         await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "folder/theirs.txt", "from another device"u8.ToArray());
 
         server.LoseNextAnswer("MOVE");
@@ -939,7 +943,192 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal("moved", File.ReadAllText(drive.PathOf(copy)));
         Run($"/c type \"{drive.PathOf("b.txt")}\" > nul"); // downloads it
         Assert.Equal("another PC's", File.ReadAllText(drive.PathOf("b.txt")));
-        Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Equal((0, 1), (drive.Engine.Activity.Failing, drive.Engine.Activity.Conflicts));
+        Assert.Equal([new ConflictItem(copy)], drive.Engine.Conflicts());
+    }
+
+    /// <summary>
+    /// A conflict is a problem of the drive's until the user settles it: it
+    /// is told, counted and listed, also after the service starts again, and
+    /// no more once the copy is renamed or deleted, here or on another PC.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("renamed")]
+    [InlineData("deleted")]
+    [InlineData("deleted on another PC")]
+    public async Task AConflict_IsAProblem_UntilItIsSettled(string how)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await first.WaitAsync(Timeout);
+        Assert.Equal(0, drive.Engine.Activity.Conflicts);
+        Assert.Empty(drive.Engine.Conflicts());
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "note.txt", "another PC's"u8.ToArray());
+        var copySent = drive.Next("Uploaded 'note (conflicted copy");
+        Edit(drive.PathOf("note.txt"), "this PC's edit");
+        await copySent.WaitAsync(Timeout);
+        var copy = Assert.Single(Directory.GetFiles(drive.Root).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.StartsWith("Conflict: 'note.txt' changed here and on the server", Assert.Single(drive.Problems), StringComparison.Ordinal);
+        Assert.Equal(1, drive.Engine.Activity.Conflicts);
+        Assert.Equal([new ConflictItem(copy)], drive.Engine.Conflicts());
+
+        // Sent, and still to be settled: also for a service that starts now.
+        await drive.StopAsync();
+        await drive.StartAsync();
+        Assert.Equal((0, 1), (drive.Engine.Activity.Failing, drive.Engine.Activity.Conflicts));
+        Assert.Equal([new ConflictItem(copy)], drive.Engine.Conflicts());
+        Assert.Single(drive.Problems); // told once
+
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        drive.Engine.ActivityChanged += () =>
+        {
+            if (drive.Engine.Activity.Conflicts == 0)
+            {
+                settled.TrySetResult();
+            }
+        };
+        switch (how)
+        {
+            case "renamed":
+                Run($"/c ren \"{drive.PathOf(copy)}\" mine.txt");
+                break;
+            case "deleted":
+                Run($"/c del \"{drive.PathOf(copy)}\"");
+                break;
+            default:
+                RcloneTestEnvironment.DeleteFile(env.WebDavUrl, copy);
+                await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+                break;
+        }
+
+        await settled.Task.WaitAsync(Timeout);
+        Assert.Empty(drive.Engine.Conflicts());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
+    }
+
+    /// <summary>
+    /// A conflict stays one while its folder is renamed: where the server
+    /// refuses the rename for now, and where the copy itself is not on the
+    /// server (too large for it). It is listed where it is, at every moment,
+    /// also by a service that starts then, until the copy is renamed.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AConflict_InAFolderRenamed_StaysAProblem(bool copySent)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var first = drive.Next("Uploaded 'docs/note.txt'");
+        Directory.CreateDirectory(drive.PathOf("docs"));
+        File.WriteAllText(drive.PathOf(@"docs\note.txt"), "first");
+        await first.WaitAsync(Timeout);
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/note.txt", "another PC's"u8.ToArray());
+        var copyDone = drive.Next(copySent ? "Uploaded 'docs/note (conflicted copy" : "Upload failed for");
+        if (!copySent)
+        {
+            server.RefuseUploads(100);
+        }
+
+        Edit(drive.PathOf(@"docs\note.txt"), "this PC's edit");
+        await copyDone.WaitAsync(Timeout);
+        var copy = Assert.Single(Directory.GetFiles(drive.PathOf("docs")).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
+        Assert.Equal([new ConflictItem("docs/" + copy)], drive.Engine.Conflicts());
+        await drive.RestAsync();
+
+        if (copySent)
+        {
+            server.RefusalStatus = 409;
+            server.Refuses = "MOVE";
+        }
+
+        var counts = new ConcurrentQueue<int>();
+        drive.Engine.ActivityChanged += () => counts.Enqueue(drive.Engine.Activity.Conflicts);
+        var renamed = drive.Next(copySent ? "Rename propagation failed for" : "Renamed remote folder");
+        Run($"/c ren \"{drive.PathOf("docs")}\" papers");
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        Assert.NotEmpty(counts);
+        Assert.All(counts, count => Assert.Equal(1, count));
+
+        await drive.StopAsync();
+        await drive.StartAsync();
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+
+        // The server takes it: the same one, until it is settled.
+        var taken = drive.Next(copySent ? "Renamed remote folder" : "Uploaded 'papers/note (conflicted copy");
+        server.Refuses = null;
+        server.RefuseUploads(0);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await taken.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "papers/" + copy));
+
+        Run($"/c ren \"{drive.PathOf(Path.Combine("papers", copy))}\" mine.txt");
+        Assert.Empty(drive.Engine.Conflicts());
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(0, drive.Engine.Activity.Conflicts);
+    }
+
+    /// <summary>
+    /// A conflict in a file another program keeps to itself: no copy can be
+    /// made of it, so it is listed as not synced, and why, until it can be;
+    /// then both are kept, as in any conflict.
+    /// </summary>
+    [SkippableFact]
+    public async Task AConflict_InAFileThatCannotBeCopied_IsNotSynced_UntilItCanBe()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        await AddRemoteAsync(env.RcUrl, "probe", env.WebDavUrl);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var first = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await first.WaitAsync(Timeout);
+
+        Task<string> copySent;
+        using (var held = new FileStream(drive.PathOf("note.txt"), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            held.Write("this PC's"u8);
+            held.Flush(flushToDisk: true);
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, "note.txt", "another PC's"u8.ToArray());
+            var cannot = drive.Next("could not be copied aside");
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await cannot.WaitAsync(Timeout);
+            var item = Assert.Single(drive.Engine.NotSynced());
+            Assert.Equal("note.txt", item.Path);
+            Assert.StartsWith("Changed here and on the server, and this PC's version could not be copied aside.", item.Problem, StringComparison.Ordinal);
+            Assert.Equal((1, 0), (drive.Engine.Activity.Failing, drive.Engine.Activity.Conflicts));
+
+            // Saved as it is closed: a change, which is sent without waiting
+            // for the next look at the server.
+            copySent = drive.Next("Uploaded 'note (conflicted copy");
+            held.Write(" edit"u8);
+        }
+
+        await copySent.WaitAsync(Timeout);
+        AssertBothAreKept(env, drive);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal((0, 1), (drive.Engine.Activity.Failing, drive.Engine.Activity.Conflicts));
     }
 
     /// <summary>
@@ -1883,6 +2072,19 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         private void ItemTold(string path) =>
             ItemsTold.Enqueue((path, new CloudPlaceholderService().QueryState(path).InSync));
+
+        /// <summary>
+        /// Until the drive has none of its files open. It says "Uploaded"
+        /// before it marks the file in sync and shows its state, which both
+        /// open it, and Windows renames no folder with an open file in it.
+        /// What failed is not tried again, and what is changed next is left
+        /// alone for <see cref="SyncScheduler.LocalChangeDelay"/>.
+        /// </summary>
+        public async Task RestAsync()
+        {
+            await Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+            await Engine.WhenItemStatesShownAsync(Timeout);
+        }
 
         public Task StopAsync() => Engine.DisposeAsync().AsTask();
 

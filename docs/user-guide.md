@@ -117,25 +117,26 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 |---|---|
 | The plain icon | Up to date: connected, with nothing to send or download. |
 | A blue arrow | Syncing: starting, sending your changes, or downloading. |
-| An amber "!" | Some files couldn't be synced. Explorer marks them **Couldn't sync**, and Recent activity says why. |
+| An amber "!" | Some files couldn't be synced, or are in [conflict](#conflicts). Explorer marks them **Couldn't sync** and **Conflict copy**; the app lists them, with what went wrong or what to do. |
 | A red cross | Nothing syncs: a problem with the settings, rclone or the sync service. |
 | Grey, with a line through | Offline: the server can't be reached. Your changes wait for it. |
 | Grey, with a pause sign | The sync service isn't running. |
 | Grey | Not set up yet: choose your remote in Settings. |
 
-- **Click the icon** to see the drive's files: those being uploaded or
-  downloaded now, with how far they are, and the last 50, newest first, with
-  the reason for one that failed and when it's tried again: after about 25
-  seconds, then 2 minutes, 10 minutes, 1 hour, 5 hours and a day. One the
-  server finds too large is tried again after a day. Changing the file, or
+- **Click the icon** to see the drive's files: first the problems, if there
+  are any (files that couldn't be synced, and conflicts), then those being
+  uploaded or downloaded now, with how far they are, and the last 50, newest
+  first, with the reason for one that failed and when it's tried again: after
+  about 25 seconds, then 2 minutes, 10 minutes, 1 hour, 5 hours and a day. One
+  the server finds too large is tried again after a day. Changing the file, or
   **Sync now**, tries it right away. Click a file to show it in Explorer. The
   buttons below open the drive folder, check the server (**Sync now**) and open
   the app (**Status**); the gear opens its settings. Click anywhere else, or
   press Esc, to close it.
-- **The icon's menu** (right-click) says how the drive is doing, opens the
-  drive folder, checks the server at once
-  (**Sync now**, described under Status below), starts, stops or restarts
-  syncing, and shows the log.
+- **The icon's menu** (right-click) says how the drive is doing, leads to the
+  files not synced and the conflicts while there are any, opens the drive
+  folder, checks the server at once (**Sync now**, described under Status
+  below), starts, stops or restarts syncing, and shows the log.
 - **Closing the window** only hides it. **Exit** in the icon's menu closes the
   app, and syncing carries on in the background.
 - The installed app **starts when you sign in** to Windows. You can turn that
@@ -148,11 +149,12 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   Windows' code for it. While the app is closed, nothing restarts the service.
 - **A notification tells you about every problem:** a file or folder that
   couldn't be synced (with the server's answer, for example "413 Payload Too
-  Large" from a server that refuses big uploads), a download that failed, and
-  the drive going offline or stopping. Several at once come as one. A file
-  that keeps failing is tried again by itself, less and less often, and
-  announced again only when it fails for another reason. Click the
-  notification to open the app, whose Recent activity has the details.
+  Large" from a server that refuses big uploads), a download that failed, a
+  [conflict](#conflicts), and the drive going offline or stopping. Several at
+  once come as one. A file that keeps failing is tried again by itself, less
+  and less often, and announced again only when it fails for another reason.
+  Click the notification to open the app, whose Recent activity has the
+  details.
 
 The window has four pages, listed on its left. The drive's state icon and
 remote sit at the top of the list. The window opens as big as its pages need
@@ -170,6 +172,10 @@ choose **Theme** in Settings. Windows 10 has no dark mode for them.
   restart syncing. Before a remote is chosen, or when rclone can't be found,
   a button takes you to Settings; when something is wrong, another takes you
   to Troubleshooting. An update ready to install shows above it.
+- **Not synced,** while there are any: the files and folders that couldn't be
+  synced, what went wrong, and when each is tried again.
+- **Conflicts,** while there are any: the [conflict copies](#conflicts) you
+  haven't renamed or deleted yet. Click one to show it in Explorer.
 - **Drive:** the folder, the remote, what kind of storage it is and where it
   points (for example `s3 (AWS), region eu-west-1` or
   `crypt over gdrive:secret`), the space used and free, if the server
@@ -315,8 +321,20 @@ copy changed in the meantime. In that case:
 | a file | a new folder with the same name | Both are kept. Your folder takes a conflict name. |
 | unchanged | edited | Not a conflict: your edit is uploaded. |
 
-To resolve a conflict, delete whichever version you don't want. The copy is on
-the server too, so other devices see it.
+The app shows a conflict as a problem until you settle it: a notification says
+which file it is, the icon gets its amber "!", and the icon's window, its menu
+and the Status page list the copy. This holds for every conflict copy in the
+folders you have opened, also one that another device made, or that the
+Nextcloud app left there.
+
+To settle it, look at both versions, and then:
+
+- **to keep the server's version,** delete the copy;
+- **to keep yours,** delete the other file and give the copy its name;
+- **to keep both,** give the copy a name of its own.
+
+The copy is on the server too, so other devices see it, and settling it on one
+settles it on all.
 
 When the server doesn't allow a rename, a move or a delete (a folder you can
 only read there, say), the app tells you, and the item goes back to where it

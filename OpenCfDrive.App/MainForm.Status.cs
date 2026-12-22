@@ -7,8 +7,9 @@ namespace OpenCfDrive.App;
 /// <summary>
 /// The Status page: how the drive is doing, in the notification area icon's
 /// picture and words, with what can be done about it; the files that could
-/// not be synced, and why; what the drive is and holds; and what it did
-/// lately, in a list that takes the rest of the window.
+/// not be synced, and why; the conflicts to settle; what the drive is and
+/// holds; and what it did lately, in a list that takes the rest of the
+/// window.
 /// </summary>
 internal sealed partial class MainForm
 {
@@ -31,8 +32,8 @@ internal sealed partial class MainForm
     private readonly Label _space = Theme.Text();
     private readonly Label _items = Theme.Text();
     private readonly Label _serverChecks = Theme.Text();
-    private readonly Card _notSyncedCard = new() { Padding = new Padding(1, 4, 1, 4), Visible = false };
-    private readonly TransferListBox _notSynced = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Files not synced" };
+    private readonly ProblemList _notSynced = new("Files not synced");
+    private readonly ProblemList _conflicts = new("Conflicts");
 
     private readonly Card _activityCard = new() { Padding = new Padding(1, 4, 1, 4) };
     private readonly ListView _activity = new()
@@ -48,7 +49,6 @@ internal sealed partial class MainForm
     };
 
     private TableLayoutPanel _statusColumn = null!;
-    private Label _notSyncedHeading = null!;
     private (int Count, DateTimeOffset Last) _shownActivity = (-1, default);
     private bool _fittingActivity;
 
@@ -99,12 +99,14 @@ internal sealed partial class MainForm
 
         // The files that could not be synced, while there are: which, what
         // went wrong, where, and when it is tried again; as the window at the
-        // icon lists them. A click shows one in Explorer.
-        _notSynced.Chosen += transfer => _app.ShowItem(transfer.Path);
-        _notSynced.Measured += FitNotSynced;
-        _notSyncedCard.AddRow(_notSynced);
-        _notSyncedHeading = Heading("Not synced");
-        _notSyncedHeading.Visible = false;
+        // icon lists them. Then the conflicts the same way, each with what
+        // settles it. A click shows one in Explorer.
+        foreach (var problems in new[] { _notSynced, _conflicts })
+        {
+            problems.List.Chosen += transfer => _app.ShowItem(transfer.Path);
+            problems.Heading = Heading("");
+            problems.Heading.Visible = false;
+        }
 
         _activity.Columns.Add("Time");
         _activity.Columns.Add("What happened");
@@ -112,7 +114,7 @@ internal sealed partial class MainForm
         UseExplorerLook(_activity);
         _activityCard.AddRow(_activity);
 
-        Add(column, _updateBar, hero, _notSyncedHeading, _notSyncedCard, Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
+        Add(column, _updateBar, hero, _notSynced.Heading, _notSynced.Card, _conflicts.Heading, _conflicts.Card, Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
 
         // The list takes the height the rest leaves, but keeps a few lines:
         // below that, the page scrolls.
@@ -198,38 +200,58 @@ internal sealed partial class MainForm
         _items.Text = ItemsText(snapshot.Status);
         _serverChecks.Text = ServerChecksText(snapshot.Status);
 
-        ShowNotSynced(snapshot.Status?.NotSynced ?? []);
+        var notSynced = snapshot.Status?.NotSynced ?? [];
+        var conflicts = snapshot.Status?.Conflicts ?? [];
+        _notSynced.Show(notSynced.Count, TransferListBox.HeadingOf(notSynced), list => list.ShowTransfers(null, notSynced, headings: false));
+        _conflicts.Show(conflicts.Count, TransferListBox.HeadingOf(conflicts), list => list.ShowTransfers(null, conflicts: conflicts, headings: false));
         ShowActivity(snapshot.Status?.RecentActivity ?? []);
     }
 
-    /// <summary>Most files the list of those not synced shows before it scrolls.</summary>
-    private const int NotSyncedShown = 3;
-
     /// <summary>
-    /// The files that could not be synced, newest first, as the window at the
-    /// icon lists them: the name, what went wrong in red, the folder and when
-    /// it is tried again. Hidden while there are none.
+    /// One kind of problem on the page, as the window at the icon lists it:
+    /// a heading, and a card with the files, each with its name, what is
+    /// wrong in red, the folder and when it is tried again. Hidden while
+    /// there are none.
     /// </summary>
-    private void ShowNotSynced(IReadOnlyList<NotSyncedItem> items)
+    private sealed class ProblemList
     {
-        _notSyncedHeading.Visible = _notSyncedCard.Visible = items.Count > 0;
-        _notSyncedHeading.Text = items.Count >= NotSyncedItem.Most ? $"Not synced: the latest {items.Count}" : "Not synced";
-        _notSynced.ShowTransfers(null, items, headings: false);
-        FitNotSynced();
-    }
+        /// <summary>Most files it shows before it scrolls.</summary>
+        private const int Shown = 3;
 
-    /// <summary>
-    /// As high as the first <see cref="NotSyncedShown"/> files; more scroll.
-    /// Fitted again whenever the list measures its lines anew: narrower, a
-    /// problem may take more lines (never fewer, so a page that gets a scroll
-    /// bar for it keeps it, and this ends).
-    /// </summary>
-    private void FitNotSynced()
-    {
-        var height = Math.Max(1, _notSynced.HeightOfLines(NotSyncedShown));
-        if (Math.Abs(_notSynced.Height - height) > 1)
+        public ProblemList(string name)
         {
-            _notSynced.Height = height;
+            List = new TransferListBox { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = name };
+            List.Measured += Fit;
+            Card.AddRow(List);
+        }
+
+        public Label Heading { get; set; } = null!;
+
+        public Card Card { get; } = new() { Padding = new Padding(1, 4, 1, 4), Visible = false };
+
+        public TransferListBox List { get; }
+
+        public void Show(int count, string heading, Action<TransferListBox> fill)
+        {
+            Heading.Visible = Card.Visible = count > 0;
+            Heading.Text = heading;
+            fill(List);
+            Fit();
+        }
+
+        /// <summary>
+        /// As high as the first <see cref="Shown"/> files; more scroll. Fitted
+        /// again whenever the list measures its lines anew: narrower, a
+        /// problem may take more lines (never fewer, so a page that gets a
+        /// scroll bar for it keeps it, and this ends).
+        /// </summary>
+        private void Fit()
+        {
+            var height = Math.Max(1, List.HeightOfLines(Shown));
+            if (Math.Abs(List.Height - height) > 1)
+            {
+                List.Height = height;
+            }
         }
     }
 

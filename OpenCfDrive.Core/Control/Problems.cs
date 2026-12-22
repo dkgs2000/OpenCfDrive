@@ -103,11 +103,18 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
             _told[text] = now;
         }
 
+        // A conflict is a problem of its own kind: both versions were synced,
+        // and the user is to choose.
+        var conflicts = fresh.Count(text => text.StartsWith(ProblemText.Conflict, StringComparison.Ordinal));
         return fresh.Count switch
         {
             0 => null,
-            1 => new ProblemNotice("OpenCfDrive couldn't sync", fresh[0]),
-            _ => new ProblemNotice($"OpenCfDrive couldn't sync {fresh.Count} items", $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
+            1 => new ProblemNotice(conflicts == 1 ? "OpenCfDrive found a conflict" : "OpenCfDrive couldn't sync", fresh[0]),
+            _ => new ProblemNotice(
+                conflicts == fresh.Count ? $"OpenCfDrive found {conflicts} conflicts"
+                    : conflicts > 0 ? $"OpenCfDrive had {fresh.Count} problems"
+                    : $"OpenCfDrive couldn't sync {fresh.Count} items",
+                $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
         };
     }
 }
@@ -120,6 +127,9 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
 public static partial class ProblemText
 {
     private const int MaxLength = 220;
+
+    /// <summary>What the message of a conflict begins with.</summary>
+    public const string Conflict = "Conflict: ";
 
     /// <summary>Only why: what the server said, else the message itself.</summary>
     public static string Reason(string message)

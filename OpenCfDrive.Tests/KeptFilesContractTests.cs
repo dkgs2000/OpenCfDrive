@@ -605,7 +605,7 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Equal("edited here", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
         Assert.Equal("made here", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/made.txt"));
         Assert.Equal("old", File.ReadAllText(Local("kept")));
-        Assert.Empty(drive.Problems);
+        Assert.StartsWith("Conflict: 'docs/both.txt' changed here and on the server", Assert.Single(drive.Problems), StringComparison.Ordinal);
         server.ReleaseDownloads();
     }
 

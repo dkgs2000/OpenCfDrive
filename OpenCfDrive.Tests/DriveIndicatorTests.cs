@@ -62,6 +62,8 @@ public sealed class DriveIndicatorTests
         Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: new SyncActivity(Sending: 1))));
         Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: new SyncActivity(Downloading: 1, Failing: 2))));
         Assert.Equal(DriveIndicator.Warning, Of(Status(activity: new SyncActivity(Failing: 2))));
+        Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: new SyncActivity(Sending: 1, Conflicts: 1))));
+        Assert.Equal(DriveIndicator.Warning, Of(Status(activity: new SyncActivity(Conflicts: 1))));
         Assert.Equal(DriveIndicator.UpToDate, Of(Status()));
 
         // Changes kept offline are no activity once the server answers again.
@@ -69,17 +71,19 @@ public sealed class DriveIndicatorTests
     }
 
     [Theory]
-    [InlineData(0, 0, 0, 0, "")]
-    [InlineData(1, 0, 0, 0, "Sending 1 change.")]
-    [InlineData(3, 1, 0, 0, "Sending 3 changes and downloading 1 file.")]
-    [InlineData(0, 2, 0, 0, "Downloading 2 files.")]
-    [InlineData(0, 0, 1, 0, "1 change waits for the server.")]
-    [InlineData(0, 0, 2, 0, "2 changes wait for the server.")]
-    [InlineData(0, 0, 0, 1, "1 file could not be synced.")]
-    [InlineData(1, 0, 0, 2, "Sending 1 change. 2 files could not be synced.")]
-    public void Activity_IsSaidInWords(int sending, int downloading, int waiting, int failing, string expected)
+    [InlineData(0, 0, 0, 0, 0, "")]
+    [InlineData(1, 0, 0, 0, 0, "Sending 1 change.")]
+    [InlineData(3, 1, 0, 0, 0, "Sending 3 changes and downloading 1 file.")]
+    [InlineData(0, 2, 0, 0, 0, "Downloading 2 files.")]
+    [InlineData(0, 0, 1, 0, 0, "1 change waits for the server.")]
+    [InlineData(0, 0, 2, 0, 0, "2 changes wait for the server.")]
+    [InlineData(0, 0, 0, 1, 0, "1 file could not be synced.")]
+    [InlineData(1, 0, 0, 2, 0, "Sending 1 change. 2 files could not be synced.")]
+    [InlineData(0, 0, 0, 0, 1, "1 conflict to settle.")]
+    [InlineData(0, 0, 0, 1, 3, "1 file could not be synced. 3 conflicts to settle.")]
+    public void Activity_IsSaidInWords(int sending, int downloading, int waiting, int failing, int conflicts, string expected)
     {
-        Assert.Equal(expected, new SyncActivity(sending, downloading, waiting, failing).Describe());
+        Assert.Equal(expected, new SyncActivity(sending, downloading, waiting, failing, conflicts).Describe());
     }
 
     [Fact]

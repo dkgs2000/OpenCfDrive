@@ -28,10 +28,11 @@ internal sealed class TrayMenu : ContextMenuStrip
         OpenWindow.Font = new Font(Font, FontStyle.Bold);
         InstallUpdate.Visible = false;
         NotSynced.Visible = false;
+        Conflicts.Visible = false;
         Items.AddRange(
         [
             _header, new ToolStripSeparator(),
-            NotSynced, OpenFolder, OpenWindow, new ToolStripSeparator(),
+            NotSynced, Conflicts, OpenFolder, OpenWindow, new ToolStripSeparator(),
             SyncNow, Start, Stop, Restart, new ToolStripSeparator(),
             OpenLog, InstallUpdate, Exit,
         ]);
@@ -39,6 +40,9 @@ internal sealed class TrayMenu : ContextMenuStrip
 
     /// <summary>Shown while files could not be synced: the Status page lists them, and why.</summary>
     public ToolStripMenuItem NotSynced { get; } = Item("See the files not synced", Theme.WarningGlyph);
+
+    /// <summary>Shown while there are conflicts to settle: the Status page lists them, and what to do.</summary>
+    public ToolStripMenuItem Conflicts { get; } = Item("See the conflicts", Theme.WarningGlyph);
 
     public ToolStripMenuItem OpenFolder { get; } = Item("Open the OpenCfDrive folder", Theme.FolderGlyph);
 
@@ -76,6 +80,9 @@ internal sealed class TrayMenu : ContextMenuStrip
         var failing = Math.Max(latest?.Status?.Activity?.Failing ?? 0, latest?.Status?.NotSynced?.Count ?? 0);
         NotSynced.Visible = latest?.Status?.NotSynced is { Count: > 0 };
         NotSynced.Text = failing == 1 ? "See the file not synced, and why" : $"See the {failing:N0} files not synced, and why";
+        var conflicts = Math.Max(latest?.Status?.Activity?.Conflicts ?? 0, latest?.Status?.Conflicts?.Count ?? 0);
+        Conflicts.Visible = latest?.Status?.Conflicts is { Count: > 0 };
+        Conflicts.Text = conflicts == 1 ? "See the conflict, and what to do" : $"See the {conflicts:N0} conflicts, and what to do";
 
         OpenFolder.Enabled = latest is not null && Directory.Exists(latest.Settings.SyncRoot.Value);
         var running = latest?.Running ?? false;

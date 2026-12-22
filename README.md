@@ -79,9 +79,9 @@ Your drive is now in Explorer as **OpenCfDrive**, at `%USERPROFILE%\OpenCfDrive`
   conflict copy, or couldn't sync, with the reason.
 - **Right-click** a file or folder and choose **Free up space** to remove the
   local copy, or **Always keep on this device** to keep it available offline.
-- **Click the OpenCfDrive icon** in the notification area to see the status
-  and recent activity. Its menu opens the drive, starts and stops syncing, and
-  shows the log.
+- **Click the OpenCfDrive icon** in the notification area to see the status,
+  any files not synced or in conflict, and recent activity. Its menu opens the
+  drive, starts and stops syncing, and shows the log.
 - **Uninstall** from **Settings → Apps**. The drive folder stays behind as a
   normal folder with everything you downloaded.
 
