@@ -1348,6 +1348,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     public Task ScheduledSyncAsync() => _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
 
+    /// <summary>Until Explorer shows every sync state set so far, which opens the files one by one; for tests.</summary>
+    internal Task WhenItemStatesShownAsync(TimeSpan timeout) => _itemStates.WhenIdleAsync(timeout);
+
     /// <summary>How many folders the background sync keeps current (as of its last run).</summary>
     public int FoldersKeptCurrent => _keptCurrent.Count;
 

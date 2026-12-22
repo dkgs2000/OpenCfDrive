@@ -306,6 +306,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         var failed = drive.Next("Upload failed for");
         File.WriteAllText(drive.PathOf(@"folder\new.txt"), "new");
         await failed.WaitAsync(Timeout);
+        await drive.RestAsync();
         server.RefuseUploads(0);
 
         var renamed = drive.Next("Renamed remote folder");
@@ -746,6 +747,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         File.WriteAllText(drive.PathOf(old), "first");
         await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
 
         var moved = drive.Next(folder ? "-> 'Photos'" : "-> 'NOTE.txt'");
         Run(folder ? $"/c ren \"{drive.PathOf("photos")}\" Photos" : $"/c ren \"{drive.PathOf("note.txt")}\" NOTE.txt");
@@ -771,6 +773,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         // An edit and the old name back, in one go: the edit was reported
         // under the other case.
+        await drive.RestAsync();
         Run($"/c cd /d \"{drive.Root}\"&echo edited>{renamed.Replace('/', '\\')}&ren {(folder ? "Photos photos" : "NOTE.txt note.txt")}");
         expected = folder ? ["photos", "photos/note.txt"] : ["note.txt"];
         var deadline = DateTime.UtcNow + Timeout;
@@ -849,6 +852,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Directory.CreateDirectory(drive.PathOf("folder"));
         File.WriteAllText(drive.PathOf(@"folder\note.txt"), "first");
         await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "folder/theirs.txt", "from another device"u8.ToArray());
 
         server.LoseNextAnswer("MOVE");
@@ -1044,6 +1048,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await copyDone.WaitAsync(Timeout);
         var copy = Assert.Single(Directory.GetFiles(drive.PathOf("docs")).Select(Path.GetFileName).OfType<string>(), ConflictCopies.IsConflictCopy);
         Assert.Equal([new ConflictItem("docs/" + copy)], drive.Engine.Conflicts());
+        await drive.RestAsync();
 
         if (copySent)
         {
@@ -2067,6 +2072,19 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         private void ItemTold(string path) =>
             ItemsTold.Enqueue((path, new CloudPlaceholderService().QueryState(path).InSync));
+
+        /// <summary>
+        /// Until the drive has none of its files open. It says "Uploaded"
+        /// before it marks the file in sync and shows its state, which both
+        /// open it, and Windows renames no folder with an open file in it.
+        /// What failed is not tried again, and what is changed next is left
+        /// alone for <see cref="SyncScheduler.LocalChangeDelay"/>.
+        /// </summary>
+        public async Task RestAsync()
+        {
+            await Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+            await Engine.WhenItemStatesShownAsync(Timeout);
+        }
 
         public Task StopAsync() => Engine.DisposeAsync().AsTask();
 
