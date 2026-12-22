@@ -114,6 +114,9 @@ With **OpenCfDrive runs it** (the default), the service starts
   environment, so it never shows up in a process list.
 - It runs in a Windows job object with the service, so Windows ends rclone
   whenever the service ends, even if the service is killed.
+- When the service stops normally, it asks rclone to quit and gives it 5 s, so
+  that rclone can delete the temporary file of an upload it was in the middle
+  of.
 - If rclone stops on its own, the service starts it again, after 1 s, then 5,
   15 and 60 s, on the same port and with the same login.
 - Its log is `%LOCALAPPDATA%\OpenCfDrive\logs\rclone.log`.

@@ -103,6 +103,49 @@ public sealed class RcloneDaemonContractTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task Dispose_InTheMiddleOfAnUpload_LeavesNoTemporaryFile()
+    {
+        Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
+        var daemon = await StartAsync(Prepare());
+        using var process = Process.GetProcessById(daemon.ProcessId!.Value);
+        _ = process.SafeHandle; // held, or its exit code is not known afterwards
+
+        // Slow enough to be stopped halfway.
+        using (var http = daemon.Endpoint.CreateHttpClient(TimeSpan.FromSeconds(10)))
+        using (var slowed = await http.PostAsync(
+            $"{daemon.Endpoint.BaseUrl}/core/bwlimit",
+            new StringContent("""{"rate":"400k"}""", Encoding.UTF8, "application/json")))
+        {
+            slowed.EnsureSuccessStatusCode();
+        }
+
+        var local = Path.Combine(_folder, "hello.txt");
+        await File.WriteAllBytesAsync(local, new byte[20 * 1024 * 1024]);
+        var rc = new RcloneRcClient(daemon.Endpoint);
+        var upload = rc.UploadFileAsync("files:", "", local);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+        while (Directory.GetFiles(DataFolder, "*.partial").Length == 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline && !upload.IsCompleted, "The upload was never seen under its temporary name.");
+            await Task.Delay(50);
+        }
+
+        // As the service stops: the engine's requests end, then rclone.
+        rc.Dispose();
+        await daemon.DisposeAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => upload);
+
+        // It quit by itself. Killed right after the upload was stopped, it
+        // would have no time to delete the file from a server far away.
+        Assert.True(process.WaitForExit(10_000));
+        Assert.Equal(0, process.ExitCode);
+
+        // Only the file that was there, as it was.
+        Assert.Equal("hello.txt", Path.GetFileName(Assert.Single(Directory.GetFiles(DataFolder))));
+        Assert.Equal("hello from the managed rclone", await File.ReadAllTextAsync(Path.Combine(DataFolder, "hello.txt")));
+    }
+
+    [SkippableFact]
     public async Task AProgramThatIsNoRclone_FailsWithAReason()
     {
         Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
