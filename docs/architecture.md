@@ -943,9 +943,13 @@ move exist on only some remotes, so they aren't used either.
     it) would never get an edit, so files are sent in place from then on. While
     it is sent, a listing shows the temporary name as a file like any other, as
     it does to any rclone client; it goes with the next listing after the
-    rename. Until it is sent it is held open for reading: a program can rename
-    it, delete it or save over it meanwhile, but not write into it (see "A file
-    renamed, deleted or saved over while it is sent" above).
+    rename. rclone deletes the temporary file of an upload that fails or is
+    stopped, so the service, when it stops, asks its rclone to quit
+    (`core/quit`) and kills it only if it has not after 5 s. After a crash, a
+    power cut or a lost connection the file stays, until the same version is
+    sent again. Until it is sent it is held open for reading: a program can
+    rename it, delete it or save over it meanwhile, but not write into it (see
+    "A file renamed, deleted or saved over while it is sent" above).
   - The folder is given as a local remote with names as they are on disk
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find
