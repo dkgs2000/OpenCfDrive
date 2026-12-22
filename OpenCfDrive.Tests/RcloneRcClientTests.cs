@@ -165,6 +165,62 @@ public sealed class RcloneRcClientTests
     }
 
     /// <summary>
+    /// A move is made, but its answer is lost: rclone's WebDAV would ask for it
+    /// again by itself, and the server (rclone's own here, as others written in
+    /// Go) clears the new name for that before it finds the old one gone. The
+    /// move is asked for once, also where the drive's remote wraps the server's:
+    /// it fails, and what was moved is there.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("plain:")]
+    [InlineData("alias:")]
+    [InlineData("crypt:")]
+    [InlineData("both:")]
+    public async Task AMoveWhoseAnswerIsLost_IsAskedForOnce(string remote)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        using var http = new HttpClient();
+        async Task Ask(string command, object payload)
+        {
+            using var response = await http.PostAsync($"{env.RcUrl}/{command}", new StringContent(System.Text.Json.JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"));
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        Task Add(string name, string type, object parameters) => Ask("config/create", new { name, type, parameters, opt = new { obscure = true } });
+        await Add("plain", "webdav", new { url = server.Url, vendor = "other", user = "demo", pass = "demo" });
+        await Add("alias", "alias", new { remote = "plain:" });
+        await Add("crypt", "crypt", new { remote = "plain:hidden", password = "secret" });
+        await Add("both", "alias", new { remote = "crypt:" });
+
+        var here = Directory.CreateDirectory(Path.Combine(env.TempRoot, "here")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(here, "a.txt"), "the only copy");
+        foreach (var path in new[] { "a.txt", "folder/x.txt" })
+        {
+            await Ask("operations/copyfile", new { srcFs = here, srcRemote = "a.txt", dstFs = remote, dstRemote = path });
+        }
+
+        using var rc = new RcloneRcClient(env.RcUrl);
+        async Task IsMoved(Func<Task> move, string old, string renamed)
+        {
+            server.LoseNextAnswer("MOVE");
+            await Assert.ThrowsAnyAsync<Exception>(move);
+            Assert.Null(await rc.StatAsync(remote, old, ListingOptions.Default));
+            Assert.Equal(13, (await rc.StatAsync(remote, renamed, ListingOptions.Default))?.Size);
+        }
+
+        await IsMoved(() => rc.MoveFileAsync(remote, "a.txt", "b.txt"), "a.txt", "b.txt");
+        await IsMoved(() => rc.MoveDirectoryAsync(remote, "folder", "other"), "folder/x.txt", "other/x.txt");
+
+        // And one that is answered.
+        await rc.MoveFileAsync(remote, "b.txt", "c.txt");
+        await rc.MoveDirectoryAsync(remote, "other", "again");
+        Assert.NotNull(await rc.StatAsync(remote, "c.txt", ListingOptions.Default));
+        Assert.NotNull(await rc.StatAsync(remote, "again/x.txt", ListingOptions.Default));
+    }
+
+    /// <summary>
     /// rclone opens the file by its path, a moment after the upload opened it.
     /// Renamed between the two, rclone does not find it: that is the rename,
     /// which the next sync sends, and no failed upload. A failure of a file
@@ -235,6 +291,110 @@ public sealed class RcloneRcClientTests
         {
             listener.Stop();
             Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A server that takes a file under rclone's temporary name but refuses
+    /// to rename it over the one there, as Windows' FTP server does by
+    /// default (the answer is what rclone 1.75 says of it): it counts as not
+    /// taken yet, for the caller to look and send again, which goes in place,
+    /// as do the ones after it. One that fails in place too is told, and the
+    /// next goes under a temporary name again.
+    /// </summary>
+    [SkippableFact]
+    public async Task AServerThatRefusesTheRename_IsSentFilesInPlace()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "Reads a Windows file id.");
+        var localFile = Path.Combine(Path.GetTempPath(), $"opencfdrive-upload-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(localFile, "the-bytes");
+        var inPlace = new List<bool>();
+        var full = false;
+        using var listener = new HttpListener();
+        var url = $"http://127.0.0.1:{RcloneTestEnvironment.GetFreePort()}/";
+        listener.Prefixes.Add(url);
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                try
+                {
+                    var context = await listener.GetContextAsync();
+                    using var body = await System.Text.Json.JsonDocument.ParseAsync(context.Request.InputStream);
+                    var answer = """{"item":{"Name":"x"}}""";
+                    if (context.Request.Url!.AbsolutePath == "/operations/copyfile")
+                    {
+                        inPlace.Add(body.RootElement.GetProperty("_config").GetProperty("Inplace").GetBoolean());
+                        answer = !inPlace[^1] ? """{"error":"Move Rename failed: 550 \"Cannot create a file when that file already exists. \"","status":500}"""
+                            : full ? """{"error":"update stor: 552 Disk full","status":500}"""
+                            : "{}";
+                        context.Response.StatusCode = answer == "{}" ? 200 : 500;
+                    }
+
+                    await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(answer));
+                    context.Response.Close();
+                }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
+                {
+                    return;
+                }
+            }
+        });
+
+        try
+        {
+            using var rc = new RcloneRcClient(url);
+            Task Upload() => rc.UploadFileAsync("e2e:", "folder", localFile).WaitAsync(TimeSpan.FromSeconds(30));
+
+            var refused = await Assert.ThrowsAsync<UploadFailedException>(Upload);
+            Assert.False(refused.Answered);
+            Assert.Contains("Rename failed: 550", refused.Message);
+            await Upload();
+            await Upload();
+            full = true;
+            Assert.True((await Assert.ThrowsAsync<UploadFailedException>(Upload)).Answered);
+            await Assert.ThrowsAsync<UploadFailedException>(Upload);
+            Assert.Equal([false, true, true, true, false], inPlace);
+        }
+        finally
+        {
+            listener.Stop();
+            File.Delete(localFile);
+        }
+    }
+
+    /// <summary>
+    /// A look at the server that fails says why, in rclone's words: a server
+    /// that cannot be reached is only told there. Taken for a failure of the
+    /// file, each change made meanwhile counted as failed, not as waiting.
+    /// </summary>
+    [Theory]
+    [InlineData("Propfind \\\"http://127.0.0.1:1/\\\": dial tcp 127.0.0.1:1: connect: connection refused", true)]
+    [InlineData("read metadata failed: 502 Bad Gateway", false)]
+    public async Task ALookThatFails_SaysWhetherTheServerWasThere(string error, bool unreachable)
+    {
+        using var listener = new HttpListener();
+        var url = $"http://127.0.0.1:{RcloneTestEnvironment.GetFreePort()}/";
+        listener.Prefixes.Add(url);
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.StatusCode = 500;
+                await context.Response.OutputStream.WriteAsync(
+                    System.Text.Encoding.UTF8.GetBytes($$$"""{"error":"{{{error}}}","input":{"remote":"dial tcp.txt"},"status":500}"""));
+                context.Response.Close();
+            }
+        });
+
+        using var rc = new RcloneRcClient(url);
+        foreach (var look in new Func<Task>[] { () => rc.StatAsync("e2e:", "dial tcp.txt"), () => rc.ListDirectoryAsync("e2e:", "") })
+        {
+            var failed = await Assert.ThrowsAsync<HttpRequestException>(() => look().WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Equal(unreachable, OpenCfDrive.Core.CloudFiles.ServerConnection.IsUnreachable(failed));
         }
     }
 

@@ -42,6 +42,7 @@ public sealed class SyncScheduler : IDisposable
     public static readonly TimeSpan LongestConfigured = TimeSpan.FromDays(30);
 
     private readonly Func<bool, CancellationToken, Task> _run;
+    private readonly Action<Exception>? _failed;
     private readonly ITimer _timer;
     private readonly ITimer _localTimer;
     private readonly CancellationTokenSource _stopping = new();
@@ -53,9 +54,14 @@ public sealed class SyncScheduler : IDisposable
 
     /// <param name="run">One sync run, full when its first argument is true.</param>
     /// <param name="time">Its two timers are made in order: the interval, then the local delay.</param>
-    public SyncScheduler(Func<bool, CancellationToken, Task> run, TimeSpan interval, TimeProvider? time = null)
+    /// <param name="failed">
+    /// Told of a run that failed. Most runs are started by a timer, and no
+    /// one waits for them: without it, their failure would go unseen.
+    /// </param>
+    public SyncScheduler(Func<bool, CancellationToken, Task> run, TimeSpan interval, TimeProvider? time = null, Action<Exception>? failed = null)
     {
         _run = run;
+        _failed = failed;
         Interval = interval;
         var clock = time ?? TimeProvider.System;
         _timer = clock.CreateTimer(_ => _ = SyncNowAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -158,6 +164,15 @@ public sealed class SyncScheduler : IDisposable
             }
             catch (Exception ex)
             {
+                try
+                {
+                    _failed?.Invoke(ex);
+                }
+                catch (Exception)
+                {
+                    // Telling must not stop the runs that follow.
+                }
+
                 done.TrySetException(ex);
             }
             finally

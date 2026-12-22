@@ -58,6 +58,18 @@ internal sealed class TamperingServer : IDisposable
     public void LoseConnections(int count) => Volatile.Write(ref _loseConnections, count);
 
     /// <summary>
+    /// The next upload arrives whole and is kept, but its answer is lost: the
+    /// connection breaks instead. The delete that rclone's WebDAV sends then
+    /// is not passed on, as with <see cref="RefuseUploads"/>. With
+    /// <see cref="RefuseLookupsAfterNextUpload"/>, nor can the file be asked
+    /// for after that. So is the answer to the next request of another
+    /// <paramref name="method"/>: a MOVE is made, and not known to be.
+    /// </summary>
+    public void LoseNextAnswer(string method = "PUT") => Volatile.Write(ref _loseAnswer, method);
+
+    private string? _loseAnswer;
+
+    /// <summary>
     /// The delete that rclone's WebDAV sends after an upload that failed is
     /// passed on, as by a real server. Otherwise what was there stays.
     /// </summary>
@@ -71,8 +83,11 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>It answers again; what was asked meanwhile is lost.</summary>
     public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
 
-    /// <summary>Requests of this kind (MOVE, DELETE) are refused; null for none.</summary>
+    /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
+
+    /// <summary>How a request is refused: 403 Forbidden (not allowed), or another status (409 Conflict, which rclone does not ask again).</summary>
+    public int RefusalStatus { get; set; } = 403;
 
     /// <summary>
     /// After the next upload, a file asked for by itself is refused, once
@@ -285,8 +300,9 @@ internal sealed class TamperingServer : IDisposable
                     Interlocked.Increment(ref _refusedLookups);
                 }
 
-                context.Response.StatusCode = 403;
-                context.Response.StatusDescription = "Forbidden";
+                var status = refusedLookup ? 403 : RefusalStatus;
+                context.Response.StatusCode = status;
+                context.Response.StatusDescription = status switch { 403 => "Forbidden", 409 => "Conflict", _ => "Refused" };
                 context.Response.Close();
                 return;
             }
@@ -342,6 +358,14 @@ internal sealed class TamperingServer : IDisposable
 
         using var answer = await _http.SendAsync(message).ConfigureAwait(false);
         var bytes = await answer.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        if (Volatile.Read(ref _loseAnswer) == request.HttpMethod && Interlocked.Exchange(ref _loseAnswer, null) is not null)
+        {
+            _refused[path] = 0;
+            Interlocked.CompareExchange(ref _refuseLookups, 3, 1);
+            context.Response.Abort();
+            return;
+        }
+
         if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && Volatile.Read(ref _holdListing) is { } held &&
             path.Trim('/') == held && Interlocked.CompareExchange(ref _holdListing, null, held) == held)
         {

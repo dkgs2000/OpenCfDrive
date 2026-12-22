@@ -85,10 +85,13 @@ public sealed partial class RcloneRcClient : IDisposable
     /// Lists everything below <paramref name="remotePath"/>, recursively. Like
     /// <see cref="ListDirectoryAsync"/>, paths are relative to it.
     /// </summary>
-    public async Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, CancellationToken cancellationToken = default) =>
+        ListFilesAsync(remotePath, ListingOptions.Default, cancellationToken);
+
+    public async Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, ListingOptions options, CancellationToken cancellationToken = default)
     {
         var (fs, remote) = SplitRemote(remotePath);
-        return RelativeTo(remote, await ListAsync(fs, remote, recurse: true, ListingOptions.Default, cancellationToken).ConfigureAwait(false));
+        return RelativeTo(remote, await ListAsync(fs, remote, recurse: true, options, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -189,7 +192,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/list", response, cancellationToken).ConfigureAwait(false);
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
         using var doc = JsonDocument.Parse(json);
@@ -241,7 +244,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
 
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
         if (!doc.RootElement.TryGetProperty("item", out var itemElement) || itemElement.ValueKind != JsonValueKind.Object)
@@ -277,7 +280,7 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
     }
 
     /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
@@ -339,21 +342,26 @@ public sealed partial class RcloneRcClient : IDisposable
     /// what is there.
     /// </summary>
     /// <param name="group">What <see cref="GetUploadProgressAsync"/> names this upload.</param>
-    /// <returns>The version that was sent: the file as it was opened.</returns>
+    /// <param name="opened">
+    /// Told the version that is sent, the file as it was opened, before it
+    /// goes: an upload that fails may have reached the server all the same.
+    /// </param>
     /// <exception cref="LocalFileGoneException">
     /// rclone's copy failed, and the file it was to read is no longer at its
     /// path: renamed, deleted or saved over between this open and rclone's own.
     /// </exception>
-    public async Task<LocalFileVersion> UploadFileAsync(
+    public async Task UploadFileAsync(
         string fs,
         string remoteDirectory,
         string localFilePath,
         CancellationToken cancellationToken = default,
-        string? group = null)
+        string? group = null,
+        Action<LocalFileVersion>? opened = null)
     {
         await using var file = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, UploadSharing);
         var sent = LocalFileVersion.Of(file.SafeFileHandle) ??
                    new LocalFileVersion(0, file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle));
+        opened?.Invoke(sent);
         if (await SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
         {
             try
@@ -374,8 +382,6 @@ public sealed partial class RcloneRcClient : IDisposable
         {
             await SendFileAsync(fs, remoteDirectory.Trim('/'), file, Path.GetFileName(localFilePath), cancellationToken).ConfigureAwait(false);
         }
-
-        return sent;
     }
 
     /// <summary>Whether the file at a path is still the one opened: a rename keeps its id, a save over it does not.</summary>
@@ -441,6 +447,7 @@ public sealed partial class RcloneRcClient : IDisposable
     {
         var path = Path.GetFullPath(localFilePath);
         var name = Path.GetFileName(path);
+        var inPlace = _sendsInPlace;
         var payload = new
         {
             srcFs = LocalFolder(Path.GetDirectoryName(path)!),
@@ -450,12 +457,17 @@ public sealed partial class RcloneRcClient : IDisposable
 
             // The caller has compared the file with the server's: it is sent
             // whatever its size and time, without asking for the server's
-            // again, and straight to its name (not under a temporary one that
-            // others would see, on SFTP and the like). And without rclone's
-            // check of what arrived (IgnoreSize, IgnoreChecksum). Once
-            // (LowLevelRetries): sent again by itself it would go over
-            // whatever another PC has put there meanwhile.
-            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = true, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
+            // again. And without rclone's check of what arrived (IgnoreSize,
+            // IgnoreChecksum). Once (LowLevelRetries): sent again by itself it
+            // would go over whatever another PC has put there meanwhile.
+            // Not in place: where the remote can rename (SFTP, FTP, SMB, a
+            // local disk), rclone sends it under a temporary name and renames
+            // it at the end, as rclone mount does, so an upload broken off
+            // leaves the server's file whole; sent in place, it left the file
+            // cut short, and the server's version was lost. Meanwhile a
+            // listing shows the temporary name, as to any rclone client.
+            // In place all the same where the server refuses that rename.
+            _config = new { IgnoreTimes = true, NoCheckDest = true, Inplace = inPlace, IgnoreSize = true, IgnoreChecksum = true, LowLevelRetries = 1 },
             _group = group ?? "opencfdrive",
         };
 
@@ -465,8 +477,36 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
-        await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ThrowIfFailedAsync(response, "operations/copyfile", cancellationToken).ConfigureAwait(false);
+        }
+        catch (UploadFailedException ex)
+        {
+            _sendsInPlace = !inPlace && RefusedRename().IsMatch(ex.Message);
+            if (_sendsInPlace)
+            {
+                // Not taken, so not lost either, but goes again as one lost
+                // does: once the caller has looked at the server, and in place.
+                throw new UploadFailedException(ex.Message, answered: false);
+            }
+
+            throw;
+        }
     }
+
+    /// <summary>
+    /// Some servers take a file but do not rename it over another: Windows'
+    /// FTP server (IIS) unless it is set to, or an account that may not
+    /// rename at all. No edit would ever reach such a server under a
+    /// temporary name, so files are sent in place from then on, until one
+    /// fails that way too.
+    /// </summary>
+    private volatile bool _sendsInPlace;
+
+    // The server's answer to rclone's rename, not a connection lost at it.
+    [System.Text.RegularExpressions.GeneratedRegex(@"\bRename failed: (5\d\d |sftp: |permission denied)")]
+    private static partial System.Text.RegularExpressions.Regex RefusedRename();
 
     /// <summary>How many times in a row rclone may not say that it is there.</summary>
     private const int MissedAnswers = 5;
@@ -644,30 +684,18 @@ public sealed partial class RcloneRcClient : IDisposable
         string destinationRemote,
         CancellationToken cancellationToken = default)
     {
+        // Where the server cannot move a file, rclone copies it there and
+        // deletes it: a big file takes as long as its copy.
+        var once = await AskingOnceAsync(fs, cancellationToken).ConfigureAwait(false);
         var payload = new
         {
-            srcFs = fs,
+            srcFs = once,
             srcRemote = sourceRemote,
-            dstFs = fs,
+            dstFs = once,
             dstRemote = destinationRemote,
         };
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/movefile")
-        {
-            Content = new StringContent(
-                JsonSerializer.Serialize(payload),
-                System.Text.Encoding.UTF8,
-                "application/json"),
-        };
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"operations/movefile failed ({(int)response.StatusCode}): {body}");
-        }
+        await PostWhileAliveAsync("operations/movefile", payload, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -734,17 +762,86 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
-    /// Moves a whole directory (<c>sync/move</c>). Uses the server's own
+    /// Moves a whole directory within the same remote (<c>sync/move</c>). Uses the server's own
     /// directory move where it has one; otherwise rclone copies and deletes.
     /// </summary>
-    public async Task MoveDirectoryAsync(string srcFs, string dstFs, CancellationToken cancellationToken = default)
+    public async Task MoveDirectoryAsync(string fs, string sourceRemote, string destinationRemote, CancellationToken cancellationToken = default)
     {
+        var once = await AskingOnceAsync(fs, cancellationToken).ConfigureAwait(false);
+
         // Empty folders move too: a folder made here is on the server even
         // with nothing in it, and must stay there under its new name.
-        await PostAsync(
+        await PostWhileAliveAsync(
             "sync/move",
-            new { srcFs = AsFolderRoot(srcFs), dstFs = AsFolderRoot(dstFs), createEmptySrcDirs = true, deleteEmptySrcDirs = true },
+            new
+            {
+                srcFs = AsFolderRoot(once + sourceRemote),
+                dstFs = AsFolderRoot(once + destinationRemote),
+                createEmptySrcDirs = true,
+                deleteEmptySrcDirs = true,
+            },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The same remote, opened so that rclone asks a WebDAV server for a move
+    /// once. rclone asks again by itself when the answer is lost, and the move
+    /// is made by then: a server written in Go (rclone's own, Caddy's) first
+    /// clears the new name for it, and only then finds nothing at the old one.
+    /// The file or folder was lost, on the server and then here too. Asked
+    /// once, the move fails, and the caller looks at what came of it.
+    /// </summary>
+    /// <remarks>
+    /// The number of tries belongs to an opened remote, not to a request, and
+    /// rclone opens one apart only for a setting of the remote's own: a
+    /// description, which every kind has. A remote that wraps another (crypt,
+    /// alias) is given the one it wraps like this. A rclone too old to know
+    /// <c>override.</c> goes on asking again. What the remotes are is read
+    /// from rclone's config for each move, which asks the server nothing:
+    /// remembered, a wrapped remote that was changed since would have the move
+    /// made where it pointed before.
+    /// </remarks>
+    private async Task<string> AskingOnceAsync(string fs, CancellationToken cancellationToken, int depth = 0)
+    {
+        if (RemoteName().Match(fs) is not { Success: true } match || depth == 8)
+        {
+            return fs;
+        }
+
+        var (name, path) = (match.Groups["name"].Value, match.Groups["path"].Value);
+        var (type, wrapped) = await GetRemoteAsync(name, cancellationToken).ConfigureAwait(false);
+        if (type == "webdav")
+        {
+            return $"{name},description=once,override.low_level_retries=1:{path}";
+        }
+
+        if (string.IsNullOrEmpty(wrapped))
+        {
+            return fs;
+        }
+
+        var once = await AskingOnceAsync(wrapped, cancellationToken, depth + 1).ConfigureAwait(false);
+        return once == wrapped ? fs : $"{name},remote=\"{once.Replace("\"", "\"\"")}\":{path}";
+    }
+
+    // A remote by its name in rclone's config: "nas:folder". Not one with
+    // settings of its own ("nas,x=y:"), nor a drive letter's path.
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?<name>[^:,/\\""']{2,}|[^:,/\\""'A-Za-z]):(?<path>.*)$", System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex RemoteName();
+
+    /// <summary>A remote's kind, and the remote it wraps, if it does (<c>config/get</c>).</summary>
+    private async Task<(string? Type, string? Wrapped)> GetRemoteAsync(string name, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/config/get")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { name }), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync("config/get", response, cancellationToken).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+        string? Setting(string key) => doc.RootElement.TryGetProperty(key, out var value) ? value.ToString() : null;
+        return (Setting("type"), Setting("remote"));
     }
 
     /// <summary>
@@ -785,6 +882,27 @@ public sealed partial class RcloneRcClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// A request that can take long, a move: a server that cannot move a
+    /// folder at once (S3 and the like) has it copied and deleted file by
+    /// file. It has no time limit while rclone is there, as an upload; with
+    /// one, a big folder's move was cut off every time, and half done.
+    /// </summary>
+    private async Task PostWhileAliveAsync(string command, object payload, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/{command}")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await SendWhileAliveAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+        }
+    }
+
     private async Task PostAsync(string command, object payload, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/{command}")
@@ -799,7 +917,20 @@ public sealed partial class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {body}");
+            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+        }
+    }
+
+    /// <summary>
+    /// A failed look at the server, with what rclone says of it: that it
+    /// cannot be reached is only told there (see <see cref="CloudFiles.ServerConnection.IsUnreachable"/>).
+    /// </summary>
+    private static async Task EnsureSuccessAsync(string command, HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            throw new HttpRequestException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}", null, response.StatusCode);
         }
     }
 

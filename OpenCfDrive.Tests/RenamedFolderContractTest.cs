@@ -110,7 +110,7 @@ public class RenamedFolderContractTest(ITestOutputHelper output)
             store,
             serve,
             log.Enqueue,
-            localRename: (_, newLocalPath, _, _) => _ = Task.Run(() => RenameRemote(newLocalPath)),
+            localRename: (_, newLocalPath, _, _, _) => _ = Task.Run(() => RenameRemote(newLocalPath)),
             listDirectory: ListDirectory);
 
         try

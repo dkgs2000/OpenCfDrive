@@ -71,7 +71,13 @@ folder on demand.
   Sync runs happen at start, right after the server is back, and on request.
 - Local changes are recorded from the Cloud Files notifications and a file
   watcher, and sent to the server in one plan per sync run, which starts a
-  second after the last change.
+  second after the last change. The whole drive is read for changes at start,
+  once an hour (Nextcloud's full local discovery), and at the next run after
+  the watcher lost events (its buffer overflowed, or it stopped and was
+  started again). What waits to be tried again after a failure is left to its
+  wait by those reads. A local path is looked up in the store whatever its
+  case, through an index of its own (`idx_files_local_path_nocase`), so a read
+  of the whole drive costs one index search a file, not a pass over the table.
 - When the server can't be reached, the drive is offline. It serves what is
   local and keeps local changes until the server answers.
 
@@ -283,9 +289,9 @@ The invariants below spell out how.
   changed (`LocalChanges`), and a run starts 1 s after the last change
   (`SyncScheduler`); the timer's full runs, "sync now" and back online send
   them too. The run plans every item once, read from the drive as it is then
-  (`LocalChangePlanner`), and carries the plan out in order: moves in the order
-  they were made, deletes, new folders (parents first), then uploads, three at
-  a time. Changes the server made are applied after the plan, in the same run;
+  (`LocalChangePlanner`), and carries the plan out: moves and deletes in the
+  order they were made, new folders (parents first), then uploads, three at a
+  time. Changes the server made are applied after the plan, in the same run;
   one run at a time, so nothing of one runs beside anything else. Deletes and
   renames are written to the store's journal (`PendingChanges`) the moment
   they are reported and leave it once they reached the server, so one made
@@ -322,17 +328,51 @@ The invariants below spell out how.
     rename into place) reports a delete of the original.
 
   So the run deletes the server copy only if the path is empty. If a different
-  file (another NTFS file id) is there, it was replaced: its upload updates the
-  server copy, with no delete. If the same file is still there, the delete
-  waits for a later run (the next download that completes starts one), and
-  30 s after it was reported the operation counts as failed and the server copy
-  is kept.
+  file (another NTFS file id) is there, it was replaced: its upload (or the
+  rename that put it there) updates the server copy, with no delete. If the
+  same file is still there, the delete waits for a later run (the next
+  download that completes starts one), and 30 s after it was reported the
+  operation counts as failed and the server copy is kept.
+- **Windows may refuse a rename after it was reported,** too: the file it
+  would replace is open, say. The same file id tells: a renamed item that is
+  still at its old name, or was reported there later, was not renamed, and
+  the server copy keeps its name.
+- **Moves and deletes are made on the server in the order they were made
+  here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at
+  that moment. A program that saves by putting the old file aside, the new one
+  in its place, and deleting the old one, ends in the same way there; sent as
+  moves first and deletes last, that delete took the new file. A step names
+  the paths the item had here then. Which item of the server that is, the
+  store says when the step is made, as all before it are recorded by then.
+  - Two become one (a rename of what was renamed, a delete of what was
+    renamed, a delete inside a folder that is deleted) only if nothing
+    between them has to do with any of their names.
+  - One that fails, or waits for its next try, holds every name it went
+    through, and with them all later ones that have to do with those.
+  - `LocalChangePlannerTests.WhateverIsDone_TheServerEndsAsTheDrive` tries it
+    on thousands of random histories, with failures and runs in between: the
+    server must end up as the drive, and no step may write over or delete
+    what it was not meant for.
 - **A folder deleted with what is inside is one delete,** whatever was
   reported inside it and in whichever order. The run deletes the files this
   client knows in it, then removes the server folder only if it is empty
   (`operations/rmdirs`), so files added on the server that this client never
   listed survive. A file renamed and then deleted is deleted under its old
   name, the one the server has.
+- **A rename that changes only the case of a name goes through a name of its
+  own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
+  item itself is what is found at the new name, and rclone, moving it there,
+  deletes that first. If the second move fails, the store knows the name the
+  server has it under, and the next try goes on from there. Windows finds the
+  item under both names, with the same file id, so whether it was renamed its
+  own name on the drive tells (`LocalFileVersion.NameAt`).
+- **The server path of an item is the one its row has,** not its path here:
+  Windows ignores case and a server may not, and a change can be reported
+  under the case a name had before. By the path here, an edit could make a
+  second file beside the one edited. What has no row yet goes into its
+  folder's server path, under the name the drive has it by. For the same
+  reason a delete is done with by what replaced the file only if that has
+  exactly its name.
 - **Mock mode has only the file watcher, which reports a move between folders
   as delete + create.** A file appearing elsewhere with the size and exact
   write time the deleted one last had in sync (or the same file id) is the
@@ -618,10 +658,85 @@ The client notices a conflict in two places:
 - **When a folder is listed**, by the background sync or the first time it's
   opened. The listing is compared with what the client last saw for each file
   (see [What tells a change](#what-tells-a-change)).
-- **Just before an upload or a delete.** It looks up that one file on the
-  server (`operations/stat`), and sends the change only if the server still
-  has the version the client last saw. This covers an edit saved while the
-  server copy changed and no listing happened in between.
+- **Just before it changes the server**, for every kind of change (below).
+  This covers an edit saved while the server copy changed and no listing
+  happened in between, and a rename onto a name another device has just
+  taken.
+
+### Every change to the server
+
+An upload, a delete, a rename or move, and a new folder all go through one
+piece of code, `ServerChanges`, by one rule. Each change names the paths it
+touches (`Guard`), and for each what it may be made over (`Before`) and what
+the path holds once it is made (`After`):
+
+| Change | Path | Before | After |
+|---|---|---|---|
+| Upload | the file | the version last seen, nothing, or the beginning of the version sent, left by a try that broke off | the version sent |
+| Delete | the file | the version last seen | nothing |
+| Rename or move | the new name | nothing; for a file moved over another here, also the version last seen there | the version last seen, or a folder |
+| | the old name | a file or a folder (the server refuses otherwise) | nothing |
+| New folder | the folder | no file | a folder |
+
+1. **Look.** Each path is looked up (`operations/stat`, one request each). A
+   path where the server refuses the change by itself (the source of a move)
+   costs no lookup first.
+2. **Act** if every path holds what the change may be made over.
+3. **Otherwise, nothing is changed.** If every path already holds what the
+   change leaves there, the change was made already (by an earlier try whose
+   answer was lost, or by another device), and that counts as done. A path
+   that holds neither, or the source of a move gone, is a conflict (a change
+   made only in part is not, see 5), and the caller resolves it by one rule
+   for each kind:
+
+   | Conflict | What happens |
+   |---|---|
+   | Upload over a version not seen here | Both are kept: this PC's becomes a conflict copy, the server's takes the name ([Putting the server's version in place](#putting-the-servers-version-in-place)). |
+   | Delete of a file changed on the server | The server's version is kept and comes back. |
+   | Rename onto a name taken on the server by something this client did not see there | The moved item takes a conflict name (`a (conflicted copy …).txt`), here and on the server. Nothing is overwritten. |
+   | Rename whose source is gone from the server | The rename is recorded; the server's delete comes through the next listing. |
+   | New folder where the server has a file | The local folder takes a conflict name and is sent under it. |
+
+4. **After a failure, look again.** An error doesn't say whether the server
+   has the change. A change lost on its way (an error that quotes no answer of
+   the server's) is looked at again and sent again, twice at most. Any other
+   failure is looked at once: made after all (the answer was lost), a
+   conflict, or nothing changed, and then the failure stands and the step is
+   tried again later (`UploadRetries`). An unreachable server isn't looked at:
+   the run stops and the drive is offline.
+   For an upload, "the version sent" is the file as the upload opened it, not
+   whatever is at the path by then: it can be renamed, deleted or saved over
+   meanwhile. It is told by its content hash, read where that version is now
+   (found by its file id), where the server keeps one. Else, or if it is no
+   longer here, by its size and time, where the server keeps times and no
+   longer has the version last seen. So an upload whose answer was lost is
+   recorded as sent, and what was done to the file meanwhile goes next, as
+   after any upload. If the server can't be looked at either (the network is
+   gone), the client remembers which version it was (`_inDoubt`, until the
+   service stops), and the next try begins with that look.
+5. **A change made in part is finished, not a conflict.** A folder move is
+   file by file on a remote that can't move folders (S3, Swift, B2): one that
+   stops half way leaves some files under the old name and some under the new.
+   When no path holds anything but what the change may be made over or what it
+   leaves there, the change was begun before: it is made again, which moves
+   what is left. Only a path that holds neither is a conflict. For a moved
+   folder, what it leaves is "a folder of what is moved": a folder at the new
+   name with no file other than the files moved (by name, size and hash or
+   time), so a folder that another device made there with other files in it is
+   a conflict, and nothing is merged into it. A folder can hold files this
+   client never listed, though, which its move takes along: they count as
+   moved too if nothing is left at the old name, or if this service began the
+   move (it found the new name free) and they are not still at the old name
+   as another version. After a failure, a change made in part stays failed
+   and is finished by the next try.
+
+A move has no time limit while rclone answers, as an upload (below): a folder
+moved file by file can take long, and broken off by a timeout it would be left
+half way.
+
+A failed rename or delete holds back what is at or under the names it went
+through for that run: an upload into a folder whose rename failed would
+recreate the old folder on the server.
 
 ### Putting the server's version in place
 
@@ -648,6 +763,12 @@ them again:
 - When the server's version can't be put in place after the copy was made
   (the file was in use), the next try uses that copy again: a copy with the
   file's current size and write time (`ConflictCopies.KeptCopyOf`).
+- A file made here and on another device under one name gets a row that names
+  no version (`NoVersion`) until the server's is in place. The client may
+  upload over the version a row names, so one named too early (the file is
+  open in a program, or the service stops while the copy is made) would let
+  the next save go over it. A listing takes no file for the server's version
+  either, unless it is a placeholder that is in sync.
 - When both sides hold the same content, what is recorded as in sync is the
   size and write time from before the content was compared, so a save made
   meanwhile still counts as an edit.
@@ -657,18 +778,37 @@ Known limits:
 - On a remote without content hashes, a server change is recognised by size
   and modification time (a difference of 1 s or more), so a change that keeps
   both isn't seen there.
-- The check before an upload and the upload are two separate calls. A server
-  change that lands between them is overwritten by the upload.
+- The look and the change are two separate calls: rclone sends no conditional
+  request (an `If-Match`, as Nextcloud's client does). A server change that
+  lands between them, within one request, is overwritten by an upload or a
+  rename, or deleted by a delete.
+- An upload whose answer was lost is taken for another device's version, and
+  becomes a conflict copy, on a server that keeps neither content hashes nor
+  the file's time (plain WebDAV): nothing there tells whose it is. If the
+  service stopped in the middle of an edit's upload, that goes for every
+  server without content hashes, and for the part of a file that got to a
+  server which writes files in place (`rclone serve webdav`): that part then
+  takes the name, and the whole file is kept as the conflict copy.
+- Between an upload and the look at what arrived, another device's version can
+  land too. It's told from the one sent, unless the file was saved over here
+  meanwhile: then it is taken for this client's, and the save goes over it.
+- Two files swapped here (`a` to `tmp`, `b` to `a`, `tmp` to `b`) are sent as
+  two moves, `a` to `b` and `b` to `a`. The first finds `b` still there, and
+  `a` takes a conflict name instead of `b`; nothing is lost. Sending it
+  through a temporary name on the server would keep the names.
+- rclone doesn't refuse a new folder over a file of the same name on every
+  remote (its WebDAV takes the server's 405 for a folder that is there), so a
+  new folder is looked up first too; within that window it isn't covered.
 - A file the client is still uploading, or has just renamed, is skipped by a
   listing that may predate that change. The check before the upload covers it.
 - A file renamed or deleted here while it's being uploaded isn't a failed
   upload. That change was recorded too, and the next run sends it.
 - A file saved over (renamed away, a new one renamed to its name) in the
-  moment before rclone opens it, between rclone's look at the file and its open, makes rclone stop
-  the upload, and rclone's WebDAV then deletes the server's file. On ownCloud
-  and Nextcloud-type WebDAV remotes that moment also covers rclone's reading
-  of the file for its checksum (`OC-Checksum`) before the upload. The next
-  run uploads the saved version.
+  moment before rclone opens it, between rclone's look at the file and its
+  open, makes rclone stop the upload, and rclone's WebDAV then deletes the
+  server's file. On ownCloud and Nextcloud-type WebDAV remotes that moment
+  also covers rclone's reading of the file for its checksum (`OC-Checksum`)
+  before the upload. The next run uploads the saved version.
 
 ## What tells a change
 
@@ -777,10 +917,22 @@ move exist on only some remotes, so they aren't used either.
   whole file, and the file gets the time of its upload. `copyfile` does none of
   that, and rclone's own progress (`core/stats`) says what was really sent.
   - The file is sent whatever its size and time, without asking for the
-    server's again (the engine has just compared them), and straight to its
-    name. Until it is sent it is held open for reading: a program can rename
-    it, delete it or save over it meanwhile, but not write into it (see "A
-    file renamed, deleted or saved over while it is sent" above).
+    server's again (the engine has just compared them). Where the remote can
+    rename (SFTP, FTP, SMB, a local disk), rclone sends it under a temporary
+    name (`report.docx.1a2b3c4d.partial`) and renames it at the end, as rclone
+    mount does, so an upload broken off leaves the server's file whole; sent
+    in place, it left the file cut short. A server that refuses that rename
+    (Windows' FTP server over a file that is there, unless it is set to allow
+    it) would never get an edit, so files are sent in place from then on. While
+    it is sent, a listing shows the temporary name as a file like any other, as
+    it does to any rclone client; it goes with the next listing after the
+    rename. rclone deletes the temporary file of an upload that fails or is
+    stopped, so the service, when it stops, asks its rclone to quit
+    (`core/quit`) and kills it only if it has not after 5 s. After a crash, a
+    power cut or a lost connection the file stays, until the same version is
+    sent again. Until it is sent it is held open for reading: a program can
+    rename it, delete it or save over it meanwhile, but not write into it (see
+    "A file renamed, deleted or saved over while it is sent" above).
   - The folder is given as a local remote with names as they are on disk
     (`encoding=Raw`). rclone's own encoding for Windows takes a full-width `？`
     or `：` for the `?` and `:` that Windows does not allow, and does not find
@@ -811,6 +963,14 @@ move exist on only some remotes, so they aren't used either.
     most, by the engine: from the start, so the check of the server's version
     comes first each time. rclone's own tries would go over whatever another
     PC has put there meanwhile.
+  - A WebDAV server is asked for a move once, too. rclone asks again by itself
+    when the answer is lost, and a server written in Go (rclone's own,
+    Caddy's) clears the new name for that before it finds the old one gone:
+    the file or folder was lost there, and then here. How often rclone asks
+    belongs to an opened remote, so moves go through the remote opened a
+    second time (`remote,description=once,override.low_level_retries=1:`), or
+    the one it wraps (crypt, alias). rclone knows `override.` since 1.71; an
+    older one goes on asking again.
   - What fails for any reason but an unreachable server is sent again
     (`UploadRetries`), as Nextcloud does it: after 25 s, then five times as
     long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
@@ -820,10 +980,21 @@ move exist on only some remotes, so they aren't used either.
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is not tried again
     before the next start, and stays listed as failed. A rename or a delete
-    that fails is told and not tried again: the file is then there under both
-    names, or comes back. A file another program holds open is asked of the
-    disk at each run, and sent once it opens. In memory only: the service
-    looks for everything not sent when it starts.
+    that fails is sent again the same way, after the same waits; until it
+    goes, what is at or under its names waits too (an upload into a folder
+    whose rename failed would make the old folder again on the server), and so
+    does a rename or delete of what is above a path held. Their waits are
+    their own: a delete of a file whose upload waits isn't held by that wait.
+    One the server forbids (403) is told and not tried again, as Nextcloud
+    does: asked again it would not change, and what is under it would wait
+    for good. The server keeps its item, and so does this PC: a deleted one
+    comes back with the next listing, and a renamed one gets its old name
+    back here at once. If it cannot (another item has that name by now, or a
+    program has it open), a file that is all on this PC is sent under its
+    new name as a file of its own; a folder, or a file not downloaded, waits
+    and is tried again as after any other failure. A file another program
+    holds open is asked of the disk at each run, and sent once it opens. In memory only:
+    the service looks for everything not sent when it starts.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
     the version that was there before it included (rclone/rclone#3274). A
     test expects it, and fails with an rclone that does it no more.

@@ -456,7 +456,7 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
-        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; OtherCalls = 0; Errors = 0
+        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; ConfigReads = 0; OtherCalls = 0; Errors = 0
     }
     $lines = New-Object System.Collections.Generic.List[string]
 
@@ -478,6 +478,8 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
             # name that is never there; it is not a lookup of a file.
             '^operations/stat$' { if ($parameters.Contains('.opencfdrive-check')) { $activity.ServerChecks++ } else { $activity.Lookups++ } }
             '^operations/hashsumfile$' { $activity.LocalHashes++ }
+            # rclone reads its own config file for it; the server is not asked.
+            '^config/get$' { $activity.ConfigReads++ }
             default { $activity.OtherCalls++ }
         }
         if ($parameters.Length -gt 160) { $parameters = $parameters.Substring(0, 160) + "..." }
@@ -499,9 +501,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 }
 
 function Format-Activity($Counts) {
-    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, other {9}, err {10}" -f `
+    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, config {9}, other {10}, err {11}" -f `
         $Counts.Uploads, $Counts.DownloadBytes, $Counts.ServerRenames, $Counts.ServerDeletes, $Counts.ServerFolders,
-        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.OtherCalls, $Counts.Errors
+        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.ConfigReads, $Counts.OtherCalls, $Counts.Errors
 }
 
 # Throws if the client did more than the scenario's budget allows. Listings
@@ -517,6 +519,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
         if ($key -in @("Uploads", "Lookups")) { $allowed += $Activity.Resends }
         # Each upload's hash is compared with the server's.
         if ($key -eq "LocalHashes" -and (Test-ServerHasHashes)) { $allowed += $Activity.Counts.Uploads }
+        # A move looks up what kind of remote it is for.
+        if ($key -eq "ConfigReads") { $allowed += $Activity.Counts.ServerRenames }
         if ($Activity.Counts[$key] -gt $allowed) { $over += "$key $($Activity.Counts[$key]) > $allowed" }
     }
     if ($over.Count -gt 0) {
@@ -1212,8 +1216,9 @@ function Get-E2EScenarios {
             Write-Local "docs/c02.txt" "c02"
             Assert-RemoteText "docs/c02.txt" "c02"
         }
-        # Each new folder is created on the server first, as Nextcloud does (MKCOL).
-        New-E2EScenario "C03" "client adds nested folders with a file" -Budget @{ Uploads = 1; Lookups = 2; ServerFolders = 2 } {
+        # Each new folder is created on the server first, as Nextcloud does
+        # (MKCOL), each looked up first: two lookups for the folders, two for the file.
+        New-E2EScenario "C03" "client adds nested folders with a file" -Budget @{ Uploads = 1; Lookups = 4; ServerFolders = 2 } {
             New-Item -ItemType Directory -Path (Get-LocalPath "c03-dir/sub") -Force | Out-Null
             Write-Local "c03-dir/sub/c03.txt" "c03"
             Assert-RemoteText "c03-dir/sub/c03.txt" "c03"
@@ -1293,7 +1298,7 @@ function Get-E2EScenarios {
             $expected = Get-Sha256Hex $bytes
             Wait-Remote { (Get-Sha256Hex (Get-RemoteBytes "c16.bin")) -eq $expected } "The server's c16.bin does not match the local bytes."
         }
-        New-E2EScenario "C17" "client adds 40 files at once" -Budget @{ Uploads = 40; Lookups = 80; ServerFolders = 1 } {
+        New-E2EScenario "C17" "client adds 40 files at once" -Budget @{ Uploads = 40; Lookups = 81; ServerFolders = 1 } {
             New-Item -ItemType Directory -Path (Get-LocalPath "c17-many") -Force | Out-Null
             1..40 | ForEach-Object { Write-Local "c17-many/f$_.txt" "c17-$_" }
             Wait-Remote { @(Get-RemoteListing | Where-Object { $_ -like "c17-many/*.txt" }).Count -eq 40 } "The server does not have all 40 files of c17-many."
@@ -1339,8 +1344,9 @@ function Get-E2EScenarios {
             Assert-RemoteText $copy "conflict-local-edit"
         }
         # A rename must not look like a server change to the check before an
-        # upload, or the edit after it would be discarded.
-        New-E2EScenario "C19" "client renames a file, then edits it: the edit is uploaded" -Budget @{ ServerRenames = 1; Uploads = 1; Lookups = 2; DownloadBytes = 14 } {
+        # upload, or the edit after it would be discarded. A rename looks at
+        # its new name on the server first (rclone moves over what is there).
+        New-E2EScenario "C19" "client renames a file, then edits it: the edit is uploaded" -Budget @{ ServerRenames = 1; Uploads = 1; Lookups = 3; DownloadBytes = 14 } {
             Rename-Item -LiteralPath (Get-LocalPath "client/rename-edit.txt") -NewName "renamed-edit.txt"
             Assert-RemoteText "client/renamed-edit.txt" "rename-edit-v1"
             [System.IO.File]::AppendAllText((Get-LocalPath "client/renamed-edit.txt"), "-edited")
@@ -1379,7 +1385,7 @@ function Get-E2EScenarios {
             if (Test-RemoteItem "c22-New folder") { throw "The folder's first name reached the server." }
         }
         # Moved in from outside, a folder is reported alone, without what it holds.
-        New-E2EScenario "C23" "client moves a folder with files and a subfolder in from outside the drive" -Budget @{ Uploads = 2; Lookups = 4; ServerFolders = 2 } {
+        New-E2EScenario "C23" "client moves a folder with files and a subfolder in from outside the drive" -Budget @{ Uploads = 2; Lookups = 6; ServerFolders = 2 } {
             $outside = Get-OutsidePath "c23-moved-in"
             New-Item -ItemType Directory -Path (Join-Path $outside "sub") -Force | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $outside "a.txt"), "c23-a")
@@ -1391,7 +1397,7 @@ function Get-E2EScenarios {
         # Offline the way a lost network is (see S18). A sync run finds the
         # server gone, then a delete and a rename made here are kept, in the
         # order made, and sent once it answers; nothing comes back meanwhile.
-        New-E2EScenario "C24" "offline: the client deletes and renames files; both reach the server once it answers" -Budget @{ ServerDeletes = 1; ServerRenames = 1; DownloadBytes = 14; Lookups = 1 } -CloudOnly -PausesServer {
+        New-E2EScenario "C24" "offline: the client deletes and renames files; both reach the server once it answers" -Budget @{ ServerDeletes = 1; ServerRenames = 1; DownloadBytes = 14; Lookups = 2 } -CloudOnly -PausesServer {
             Wait-Local "client" { (Test-Local "client/offline-delete.txt") -and (Test-Local "client/offline-rename.txt") } "The offline fixtures did not appear locally."
             Suspend-E2EBackend
             try {
@@ -1428,7 +1434,7 @@ function Get-E2EScenarios {
             & attrib.exe -U $path | Out-Null
             Assert-Local "client/free-after-upload.txt" "free-after-upload-v1-edited"
         }
-        New-E2EScenario "C26" "client creates a folder, an empty folder and a file with Arabic names, and renames the file" -Budget @{ Uploads = 1; Lookups = 2; ServerFolders = 2; ServerRenames = 1 } {
+        New-E2EScenario "C26" "client creates a folder, an empty folder and a file with Arabic names, and renames the file" -Budget @{ Uploads = 1; Lookups = 5; ServerFolders = 2; ServerRenames = 1 } {
             $folder = "c26-" + (Get-ArabicName 0x0645, 0x062C, 0x0644, 0x062F)          # "folder"
             $empty = Get-ArabicName 0x0641, 0x0627, 0x0631, 0x063A                      # "empty"
             $file = (Get-ArabicName 0x062A, 0x0642, 0x0631, 0x064A, 0x0631) + ".txt"     # "report"
@@ -1550,7 +1556,7 @@ function Get-E2EScenarios {
                 $pulse.State -eq "Syncing" -and $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Waiting -eq 0 -and $pulse.Activity.Downloading -eq 0
             } "The service still reports activity after c33.txt reached the server." | Out-Null
         }
-        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 4; ServerFolders = 1 } -CloudOnly {
+        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 5; ServerFolders = 1 } -CloudOnly {
             New-Item -ItemType Directory -Path (Get-LocalPath "c34-folder") | Out-Null
             Write-Local "c34-folder\first.txt" "first"
             Assert-RemoteText "c34-folder/first.txt" "first"
@@ -1568,7 +1574,7 @@ function Get-E2EScenarios {
         # use". Now the file is sent once, under its first name, and renamed on
         # the server after, as Nextcloud does: the server ends up with the new
         # name only.
-        New-E2EScenario "C35" "client makes a new file and renames it while its first upload is on its way (Explorer's New)" -Budget @{ Uploads = 1; Lookups = 2; ServerRenames = 1 } -SlowsServer {
+        New-E2EScenario "C35" "client makes a new file and renames it while its first upload is on its way (Explorer's New)" -Budget @{ Uploads = 1; Lookups = 3; ServerRenames = 1 } -SlowsServer {
             Suspend-E2EUpload "c35-New Text Document.txt"
             try {
                 Write-Local "c35-New Text Document.txt" ""

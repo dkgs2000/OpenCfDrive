@@ -32,6 +32,9 @@ public sealed class RcloneDaemon : IAsyncDisposable
         [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1)];
     private const long MaxLogBytes = 10 * 1024 * 1024;
 
+    /// <summary>How long rclone gets to quit by itself: it takes 1.5 s at least, and the app ends a service that takes 15 s to stop.</summary>
+    private static readonly TimeSpan QuitTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string? _configPath;
     private readonly Action<string>? _log;
     private readonly JobObject _job = new();
@@ -257,6 +260,38 @@ public sealed class RcloneDaemon : IAsyncDisposable
 
     private static string NewPassword() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
 
+    /// <summary>
+    /// Asks rclone to quit (<c>core/quit</c>) and waits until it has, for a
+    /// few seconds. In the middle of an upload it then deletes the temporary
+    /// file it was sending to; killed, it would leave that on the server, for
+    /// every device to see.
+    /// </summary>
+    private async Task AskToQuitAsync(Process process)
+    {
+        if (State != RcloneDaemonState.Running || process.HasExited)
+        {
+            return;
+        }
+
+        using var enough = new CancellationTokenSource(QuitTimeout);
+        try
+        {
+            using var http = Endpoint.CreateHttpClient(QuitTimeout);
+            using var response = await http.PostAsync(
+                $"{Endpoint.BaseUrl}/core/quit",
+                new StringContent("{}", Encoding.UTF8, "application/json"),
+                enough.Token).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
+            {
+                await process.WaitForExitAsync(enough.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            // It does not answer, or takes too long: it is killed.
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         await _disposed.CancelAsync().ConfigureAwait(false);
@@ -264,6 +299,7 @@ public sealed class RcloneDaemon : IAsyncDisposable
         {
             try
             {
+                await AskToQuitAsync(process).ConfigureAwait(false);
                 if (!process.HasExited)
                 {
                     process.Kill(entireProcessTree: true);

@@ -152,7 +152,7 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         var file = Path.Combine(drive.PathOf("docs"), "both.txt");
 
         var copied = drive.Next("Uploaded 'docs/both (conflicted copy");
-        var downloaded = drive.Next("Always keep on this device: downloaded 'docs/both.txt'");
+        var downloaded = drive.Next("Server changed 'docs/both.txt' (12 bytes); the new version is on this PC");
         RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/both.txt", "the server's"u8.ToArray());
         File.WriteAllText(file, "this PC's");
         await copied.WaitAsync(Timeout);

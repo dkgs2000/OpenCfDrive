@@ -83,6 +83,82 @@ public class SqliteMetadataStoreTests
         Assert.Null(store.GetByRemotePath("c.txt")!.SyncedLocalState);
     }
 
+    /// <summary>
+    /// A move is recorded once the server has made it over nothing: a row
+    /// still at the new name is stale, and gives way (before, the unique
+    /// path refused the move, and the placeholder kept an identity with no row).
+    /// </summary>
+    [Fact]
+    public void ARename_OntoANameWithAStaleRow_TakesItsPlace()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        store.UpsertFile("a.txt", @"C:\drive\a.txt", "a.txt", 0, true, false, 1, null, inSync: true);
+        store.UpsertFile("b.txt", @"C:\drive\b.txt", "b.txt", 0, true, false, 2, null, inSync: true);
+        store.UpsertFile("d/x.txt", @"C:\drive\d\x.txt", "d/x.txt", 0, true, false, 3, null, inSync: true);
+        store.UpsertFile("e/y.txt", @"C:\drive\e\y.txt", "e/y.txt", 0, true, false, 4, null, inSync: true);
+
+        Assert.True(store.RenameRemotePath("a.txt", "b.txt", @"C:\drive\b.txt", "b.txt"));
+        Assert.Null(store.GetByRemotePath("a.txt"));
+        Assert.Equal(1, store.GetByRemotePath("b.txt")!.Size);
+        Assert.Equal("b.txt", store.GetByFileIdentity("b.txt")!.RemotePath);
+
+        store.RenameTree("d", "e", @"C:\drive\e");
+        Assert.Equal(["e/x.txt"], store.GetTree("e").Select(r => r.RemotePath).ToArray());
+        Assert.Empty(store.GetTree("d"));
+
+        // The same move recorded again (its answer was lost, and the next
+        // try found it made): nothing to move, and nothing goes.
+        Assert.True(store.RenameRemotePath("a.txt", "b.txt", @"C:\drive\b.txt", "b.txt"));
+        Assert.Equal(1, store.GetByRemotePath("b.txt")!.Size);
+        store.RenameTree("d", "e", @"C:\drive\e");
+        Assert.Equal(["e/x.txt"], store.GetTree("e").Select(r => r.RemotePath).ToArray());
+    }
+
+    /// <summary>
+    /// Two files of the server whose names differ only in case are one path to
+    /// Windows. A lookup finds the one that has exactly this name, and else
+    /// the other.
+    /// </summary>
+    [Fact]
+    public void ALookupByLocalPath_PrefersTheExactName()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        store.UpsertFile("README.txt", @"C:\drive\README.txt", "README.txt", 0, true, false, 1, null);
+        store.UpsertFile("readme.txt", @"C:\drive\readme.txt", "readme.txt", 0, true, false, 2, null);
+
+        Assert.Equal("readme.txt", store.GetByLocalPath(@"C:\drive\readme.txt")!.RemotePath);
+        Assert.Equal("README.txt", store.GetByLocalPath(@"C:\drive\README.txt")!.RemotePath);
+        store.DeleteByRemotePath("readme.txt");
+        Assert.Equal("README.txt", store.GetByLocalPath(@"C:\drive\readme.txt")!.RemotePath);
+    }
+
+    /// <summary>
+    /// A folder moved aside here under its conflict name, then moved there on
+    /// the server: its rows' local paths follow their remote paths, whatever
+    /// they held in between. They were cut at the length of the old name.
+    /// </summary>
+    [Fact]
+    public void AFolderRenamedTwice_HasTheLocalPathsOfItsLastName()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        var drive = @"C:\drive";
+        store.UpsertFile("Docs/", Path.Combine(drive, "Docs"), "Docs/", 0, true, true, 0, null);
+        store.UpsertFile("Docs/sub/", Path.Combine(drive, "Docs", "sub"), "Docs/sub/", 0, true, true, 0, null);
+        store.UpsertFile("Docs/sub/a.txt", Path.Combine(drive, "Docs", "sub", "a.txt"), "Docs/sub/a.txt", 0, true, false, 1, null);
+
+        store.RenameTree("Docs", "Docs", Path.Combine(drive, "Documents"));
+        const string aside = "Documents (conflicted copy 2026-12-21 120000)";
+        store.RenameTree("Docs", aside, Path.Combine(drive, aside));
+
+        Assert.Equal(
+            [Path.Combine(drive, aside), Path.Combine(drive, aside, "sub"), Path.Combine(drive, aside, "sub", "a.txt")],
+            store.GetTree(aside).OrderBy(r => r.RemotePath, StringComparer.Ordinal).Select(r => r.LocalPath));
+        Assert.Empty(store.GetTree("Docs"));
+    }
+
     [Fact]
     public void PendingChanges_AreKeptInOrder_OnceEach_AcrossReopening()
     {
@@ -129,7 +205,7 @@ public class SqliteMetadataStoreTests
         Assert.True(store.WasListed("docs"));
 
         // Renamed here: the mark moves with it.
-        store.RenameTree("docs", "papers", @"C:\drive\docs", @"C:\drive\papers");
+        store.RenameTree("docs", "papers", @"C:\drive\papers");
         Assert.True(store.WasListed("papers"));
         Assert.False(store.WasListed("docs"));
     }

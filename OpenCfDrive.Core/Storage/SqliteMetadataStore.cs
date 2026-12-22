@@ -103,6 +103,10 @@ public sealed class SqliteMetadataStore
         indexes.CommandText = @"
             CREATE INDEX IF NOT EXISTS idx_files_remote_path ON Files(RemotePath);
             CREATE INDEX IF NOT EXISTS idx_files_local_path ON Files(LocalPath);
+            -- Local paths are looked up ignoring case, as Windows names them: this
+            -- index serves that (the one above cannot), else each lookup reads
+            -- every row, and a scan of the drive takes minutes.
+            CREATE INDEX IF NOT EXISTS idx_files_local_path_nocase ON Files(LocalPath COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_files_file_identity ON Files(FileIdentity);
             CREATE INDEX IF NOT EXISTS idx_files_file_id ON Files(FileId);
         ";
@@ -300,11 +304,15 @@ public sealed class SqliteMetadataStore
         return reader.Read() ? FileRecord.FromReader(reader) : null;
     }
 
+    /// <summary>
+    /// The item at a local path, in whatever case (Windows ignores it): the
+    /// one of exactly this name first, as a server can have two.
+    /// </summary>
     public FileRecord? GetByLocalPath(string localPath)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE LocalPath = @localPath COLLATE NOCASE LIMIT 1;";
+        command.CommandText = "SELECT * FROM Files WHERE LocalPath = @localPath COLLATE NOCASE ORDER BY LocalPath = @localPath COLLATE BINARY DESC LIMIT 1;";
         command.Parameters.AddWithValue("@localPath", localPath);
         using var reader = command.ExecuteReader();
         return reader.Read() ? FileRecord.FromReader(reader) : null;
@@ -505,28 +513,45 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// Re-keys a directory and everything below it after a rename/move: remote
-    /// paths, identities (which equal the remote paths) and local paths.
+    /// paths, identities (which equal the remote paths) and local paths. A
+    /// local path is made from the new remote path below the folder, not from
+    /// the local path the row had: that may already point elsewhere (a folder
+    /// moved aside under a conflict name, then moved on the server).
     /// </summary>
-    public int RenameTree(string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
+    public int RenameTree(string oldDirectory, string newDirectory, string newLocalDirectory)
     {
         var oldPrefix = oldDirectory.TrimEnd('/') + "/";
         var newPrefix = newDirectory.TrimEnd('/') + "/";
-        var oldLocal = oldLocalDirectory.TrimEnd('\\');
-        var newLocal = newLocalDirectory.TrimEnd('\\');
+        var newLocal = Path.TrimEndingDirectorySeparator(newLocalDirectory);
 
+        // Rows left at the new name describe what the server no longer has
+        // there: it had nothing when the folder was moved over it. Only
+        // while there is something to move: a move recorded already keeps
+        // its rows.
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
+            DELETE FROM Files
+             WHERE substr(RemotePath, 1, length(@newPrefix)) = @newPrefix
+               AND substr(RemotePath, 1, length(@oldPrefix)) <> @oldPrefix
+               AND EXISTS (SELECT 1 FROM Files WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix);
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
                    FileIdentity = @newPrefix || substr(FileIdentity, length(@oldPrefix) + 1),
-                   LocalPath = @newLocal || substr(LocalPath, length(@oldLocal) + 1)
+                   LocalPath = CASE
+                       WHEN length(RemotePath) = length(@oldPrefix) THEN @newLocal
+                       ELSE @newLocal || @separator || replace(rtrim(substr(RemotePath, length(@oldPrefix) + 1), '/'), '/', @separator)
+                   END
              WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix;";
         command.Parameters.AddWithValue("@oldPrefix", oldPrefix);
         command.Parameters.AddWithValue("@newPrefix", newPrefix);
-        command.Parameters.AddWithValue("@oldLocal", oldLocal);
         command.Parameters.AddWithValue("@newLocal", newLocal);
-        return command.ExecuteNonQuery();
+        command.Parameters.AddWithValue("@separator", Path.DirectorySeparatorChar.ToString());
+        var renamed = command.ExecuteNonQuery();
+        transaction.Commit();
+        return renamed;
     }
 
     /// <summary>Removes a directory row and every row below it.</summary>
@@ -551,12 +576,22 @@ public sealed class SqliteMetadataStore
         return command.ExecuteNonQuery() > 0;
     }
 
-    /// <summary>Re-keys a tracked item after a local rename/move.</summary>
+    /// <summary>
+    /// Re-keys a tracked item after a local rename/move. A row left at the
+    /// new name describes what the server no longer has there (it had
+    /// nothing when the item was moved over it), and goes; unless there is
+    /// nothing to move (a move recorded already keeps its row).
+    /// </summary>
     public bool RenameRemotePath(string oldRemotePath, string newRemotePath, string newLocalPath, string newFileIdentity)
     {
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
+            DELETE FROM Files
+             WHERE RemotePath = @newRemotePath AND @newRemotePath <> @oldRemotePath
+               AND EXISTS (SELECT 1 FROM Files WHERE RemotePath = @oldRemotePath);
             UPDATE Files
                SET RemotePath = @newRemotePath,
                    LocalPath = @newLocalPath,
@@ -566,7 +601,9 @@ public sealed class SqliteMetadataStore
         command.Parameters.AddWithValue("@newRemotePath", newRemotePath);
         command.Parameters.AddWithValue("@newLocalPath", newLocalPath);
         command.Parameters.AddWithValue("@newFileIdentity", newFileIdentity);
-        return command.ExecuteNonQuery() > 0;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return GetByRemotePath(newRemotePath) is not null;
     }
 
     /// <summary>How many files and folders the drive tracks.</summary>
