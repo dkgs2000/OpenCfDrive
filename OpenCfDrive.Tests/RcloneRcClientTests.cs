@@ -398,6 +398,39 @@ public sealed class RcloneRcClientTests
         }
     }
 
+    /// <summary>
+    /// A check asks whether the server is there. One that does not allow the
+    /// name asked for (403) is; taken for one that is gone, its drive would
+    /// stay offline for good. What rclone says of each, seen with v1.76.1.
+    /// </summary>
+    [Theory]
+    [InlineData("read metadata failed: 403 Forbidden", true)] // WebDAV
+    [InlineData("operation error S3: HeadObject, https response error StatusCode: 403, RequestID: , HostID: , api error Forbidden: Forbidden", true)]
+    [InlineData("response error: {Access Denied} A process has requested access to an object but has not been granted those access rights.", true)] // SMB (its library's words, not seen)
+    [InlineData("read metadata failed: error code: 1033: 530 ", false)] // Cloudflare, for a server that is down
+    [InlineData("read metadata failed: error code: 502: 502 Bad Gateway", false)]
+    [InlineData("operation error S3: HeadObject, https response error StatusCode: 530, RequestID: , HostID: , api error UnknownError: UnknownError", false)]
+    [InlineData("read metadata failed: 401 Unauthorized", false)]
+    public async Task ACheck_IsAnswered_AlsoByAServerThatDoesNotAllowIt(string error, bool answered)
+    {
+        using var listener = new HttpListener();
+        var url = $"http://127.0.0.1:{RcloneTestEnvironment.GetFreePort()}/";
+        listener.Prefixes.Add(url);
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync();
+            context.Response.StatusCode = 500;
+            await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes($$$"""{"error":"{{{error}}}","status":500}"""));
+            context.Response.Close();
+        });
+
+        using var rc = new RcloneRcClient(url);
+        var check = Record.ExceptionAsync(() => rc.CheckServerAsync("e2e:"));
+        var failure = await check.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(answered, failure is null);
+    }
+
     /// <summary>A local folder is left as it is.</summary>
     [Theory]
     [InlineData(@"C:\Users\someone\OpenCfDrive")]

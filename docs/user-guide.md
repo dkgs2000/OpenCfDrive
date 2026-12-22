@@ -290,7 +290,11 @@ already downloaded.
 ## Offline
 
 When the server can't be reached, the drive goes offline and the app shows
-**Offline**. While it's offline:
+**Offline**. One notification says so, however many files and folders were
+waiting for the server. The same goes for a server that is down behind a proxy
+or a tunnel (such as Cloudflare's) that still answers with an error, and for a
+server that refuses everything, for example after its password changed. While
+it's offline:
 
 - folders show what is already on this computer;
 - files you downloaded open as usual, and files that were never downloaded

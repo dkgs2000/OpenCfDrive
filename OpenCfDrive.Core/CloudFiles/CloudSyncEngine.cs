@@ -1666,7 +1666,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
-            _server.Failed(ex.Message);
+            // The step that met it took the drive offline then (StepAsync).
             ReportKeptOffline(LocalChangePlanner.Plan(_changes.Pending(), this, DateTimeOffset.UtcNow));
         }
         finally
@@ -1743,6 +1743,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private ServerChanges? _guarded;
 
     /// <summary>
+    /// Runs something that asks the server. If it fails because the server is
+    /// down, it fails as that (<see cref="ServerConnection.AskAsync{T}"/>),
+    /// also where a tunnel or a proxy answers in the server's place.
+    /// </summary>
+    private Task<T> AskServerAsync<T>(Func<Task<T>> request, CancellationToken cancellationToken) =>
+        _server is { } server ? server.AskAsync(request, cancellationToken) : request();
+
+    private Task AskServerAsync(Func<Task> request, CancellationToken cancellationToken) =>
+        AskServerAsync(
+            async () =>
+            {
+                await request().ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken);
+
+    /// <summary>
     /// One step of the plan. Its changes are done with once it has run, or
     /// failed for any reason but an unreachable server; a move or delete that
     /// failed keeps them, and is tried again after its wait. A failure is
@@ -1758,7 +1775,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var done = true;
         try
         {
-            await step().ConfigureAwait(false);
+            // Offline since the run began: no more is asked of the server.
+            if (_server is { IsOnline: false } offline)
+            {
+                throw new ServerUnreachableException(offline.OfflineReason ?? "offline");
+            }
+
+            await AskServerAsync(step, _stopping.Token).ConfigureAwait(false);
             if (sent is not null)
             {
                 _retries.Forget(sent);
@@ -1786,7 +1809,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _log?.Invoke($"'{RelativeOf(sent)}' is open in another program; it is sent once that closes it.");
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && !(_server is not null && ServerConnection.IsUnreachable(ex)))
+        catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
+        {
+            // Now, not when the run ends: its other uploads can take long, and
+            // the server may be back by then. (One that a check found out has
+            // taken the drive offline already.)
+            if (ex is not ServerUnreachableException && !_stopping.IsCancellationRequested)
+            {
+                _server.Failed(ex.Message);
+            }
+
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // A rename or delete the server does not allow is given up: asked
             // again, it would hold what is under it for good. The server
@@ -3099,7 +3134,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             var total = 0L;
-            await _keptVersions.DownloadAsync(
+            await AskServerAsync(() => _keptVersions.DownloadAsync(
                 remotePath,
                 version,
                 localPath,
@@ -3120,7 +3155,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         throw new IOException("What came is not what the server lists: as many bytes, but others.");
                     }
                 },
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken), cancellationToken).ConfigureAwait(false);
             _transfers.Done(transfer);
             _server?.Succeeded();
         }
@@ -3695,8 +3730,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // One lookup of the file, not a listing of its whole folder.
             _rc ??= new RcloneRcClient(_rclone);
-            var item = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+            var rc = _rc;
+            var item = await AskServerAsync(() => rc.StatAsync(_remote, relative, Listing(), cancellationToken), cancellationToken).ConfigureAwait(false);
             return (true, item is { IsDirectory: false } ? item : null);
+        }
+        catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            // Told once, as the drive going offline.
+            _server.Failed(ex.Message);
+            _log?.Invoke($"Could not read server metadata for '{relative}': {ex.Message}");
+            return (false, null);
         }
         catch (Exception ex)
         {
@@ -4322,13 +4365,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // One file must not stop the rest. One that failed keeps its row,
         // and the folder's delete is tried again; one the server does not let
-        // go (403) stays there, and comes back with its folder.
+        // go (403) stays there, and comes back with its folder. The first that
+        // fails has the server checked: if that is down, none is asked for
+        // after it.
         Exception? failed = null, forbidden = null;
         foreach (var row in _store.GetTree(relativeDirectory).Where(r => !r.IsDirectory))
         {
+            Task DeleteAsync() => DeleteRemoteFileAsync(row.RemotePath, row);
             try
             {
-                await DeleteRemoteFileAsync(row.RemotePath, row).ConfigureAwait(false);
+                await (failed is null && forbidden is null ? AskServerAsync(DeleteAsync, _stopping.Token) : DeleteAsync()).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
             {

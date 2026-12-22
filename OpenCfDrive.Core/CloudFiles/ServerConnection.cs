@@ -1,4 +1,5 @@
 using System.Net.NetworkInformation;
+using OpenCfDrive.Core.Services;
 
 namespace OpenCfDrive.Core.CloudFiles;
 
@@ -14,7 +15,9 @@ namespace OpenCfDrive.Core.CloudFiles;
 ///
 /// A request that is only slow, such as the listing of a big folder, is not
 /// taken for a server that is gone (<see cref="RunAsync{T}"/>): like
-/// Nextcloud's ConnectionValidator, a small check of its own tells.
+/// Nextcloud's ConnectionValidator, a small check of its own tells. It tells
+/// too of a request that failed without saying whether the server is there
+/// (<see cref="WhyFailedAsync"/>).
 /// </summary>
 public sealed class ServerConnection : IDisposable
 {
@@ -45,7 +48,7 @@ public sealed class ServerConnection : IDisposable
     private int _failedChecks;
     private string? _offlineReason;
 
-    /// <summary>The check that a slow request started while online, shared by all that wait on it.</summary>
+    /// <summary>The check that a slow or failed request started while online, shared by all that wait on it.</summary>
     private Task<string?>? _onlineCheck;
 
     /// <param name="check">A small request to the server; throws when it cannot be reached.</param>
@@ -186,7 +189,7 @@ public sealed class ServerConnection : IDisposable
     /// request is cancelled (<see cref="ServerUnreachableException"/>). An
     /// answer: the request is waited for, up to <paramref name="limit"/> from
     /// its start (<see cref="TooSlowException"/> past it, and the drive stays
-    /// online).
+    /// online). A request that fails is told as <see cref="WhyFailedAsync"/> says.
     /// </summary>
     /// <param name="what">What the request is, for the log.</param>
     public async Task<T> RunAsync<T>(
@@ -215,7 +218,7 @@ public sealed class ServerConnection : IDisposable
                 }
             }
 
-            return await running.ConfigureAwait(false);
+            return await AskAsync(() => running, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -232,6 +235,56 @@ public sealed class ServerConnection : IDisposable
         }
     }
 
+    /// <summary>
+    /// Runs something that asks the server; if that fails, it fails for the
+    /// reason <see cref="WhyFailedAsync"/> finds.
+    /// </summary>
+    public async Task<T> AskAsync<T>(Func<Task<T>> request, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await request().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (LeavesOpen(ex))
+        {
+            if (await WhyFailedAsync(ex, cancellationToken).ConfigureAwait(false) is ServerUnreachableException gone)
+            {
+                throw gone;
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Why a request failed. A server that is down is not always silent: a
+    /// tunnel or a proxy in front of it answers in its place (Cloudflare: 530,
+    /// "error code: 1033"; others: 502), and rclone passes that on as it does
+    /// any answer it cannot use. Taken for a failure of what was asked for,
+    /// every folder and file is a problem of its own while the server is down.
+    /// So the server is checked then, as it is for a slow request. The check
+    /// fails too: the drive goes offline, and that is why
+    /// (<see cref="ServerUnreachableException"/>). The server answers it: the
+    /// failure is of that one request, and stands. (Nextcloud's client means
+    /// to do the same: see the 503 in its classifyError.)
+    /// </summary>
+    public async Task<Exception> WhyFailedAsync(Exception failure, CancellationToken cancellationToken = default) =>
+        LeavesOpen(failure) &&
+        await CheckWhileOnlineAsync().WaitAsync(cancellationToken).ConfigureAwait(false) is { } reason
+            ? new ServerUnreachableException(reason, failure)
+            : failure;
+
+    /// <summary>
+    /// Whether a failure leaves open if the server is there: rclone answered
+    /// that it could not do it, or its answer broke off. A 404 does too:
+    /// rclone's file server gives it for any file it could not open, whatever
+    /// the reason. Not one that says so itself (<see cref="IsUnreachable"/>),
+    /// or a failure of this PC.
+    /// </summary>
+    private static bool LeavesOpen(Exception ex) =>
+        !IsUnreachable(ex) &&
+        ex is RcloneFailedException or HttpIOException or HttpRequestException;
+
     /// <summary>Whether <paramref name="task"/> ends within <paramref name="wait"/>; throws if the caller cancels.</summary>
     private async Task<bool> AnswersWithinAsync(Task task, TimeSpan wait, CancellationToken cancellationToken)
     {
@@ -244,7 +297,7 @@ public sealed class ServerConnection : IDisposable
     }
 
     /// <summary>
-    /// Checks the server while online, for a request that is slow: one check
+    /// Checks the server while online, for a request that is slow or failed: one check
     /// at a time, shared by all that ask meanwhile. No answer puts the drive
     /// offline. Returns why it could not be reached, or null when it answered.
     /// </summary>
@@ -340,8 +393,10 @@ public sealed class ServerConnection : IDisposable
     }
 }
 
-/// <summary>A request that got no answer, nor did a check of the server: it cannot be reached.</summary>
-public sealed class ServerUnreachableException(string reason) : Exception(reason);
+/// <summary>A request that got no answer, or failed, and so did a check of the server: it cannot be reached.</summary>
+/// <param name="reason">What the check met.</param>
+/// <param name="failure">The request's own failure, if it had one.</param>
+public sealed class ServerUnreachableException(string reason, Exception? failure = null) : Exception(reason, failure);
 
 /// <summary>
 /// A request that got no answer within its limit, though the server answers a

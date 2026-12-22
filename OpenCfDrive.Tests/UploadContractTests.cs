@@ -1973,7 +1973,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     internal static void Run(string arguments) => Assert.Equal(0, TryRun(arguments));
 
     /// <summary>Through another process, as <see cref="Run"/>, which may fail: its exit code.</summary>
-    private static int TryRun(string arguments)
+    internal static int TryRun(string arguments)
     {
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { CreateNoWindow = true, UseShellExecute = false })!;
         process.WaitForExit();
@@ -1981,7 +1981,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>Through another process, as <see cref="TryRun"/>: its exit code and what it wrote.</summary>
-    private static (int Exit, string Said) RunAndRead(string arguments)
+    internal static (int Exit, string Said) RunAndRead(string arguments)
     {
         using var process = Process.Start(new ProcessStartInfo("cmd.exe", arguments)
         {
@@ -2033,6 +2033,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
+
+        /// <summary>Every message, problems too.</summary>
+        public ConcurrentQueue<string> Logged { get; } = new();
 
         /// <summary>The folders Explorer was told changed.</summary>
         public ConcurrentQueue<string> Told { get; } = new();
@@ -2098,6 +2101,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         private void Log(string message)
         {
+            Logged.Enqueue(message);
             foreach (var (source, text) in _awaited)
             {
                 if (message.Contains(text, StringComparison.Ordinal) && _awaited.TryRemove(source, out _))

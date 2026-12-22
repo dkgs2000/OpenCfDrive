@@ -83,6 +83,33 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>It answers again; what was asked meanwhile is lost.</summary>
     public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
 
+    private int _down;
+    private volatile string _downSays = TunnelError;
+
+    /// <summary>Cloudflare's words for a server that its tunnel does not reach.</summary>
+    public const string TunnelError = "error code: 1033";
+    private readonly ConcurrentQueue<string> _lookupsWhileDown = new();
+
+    /// <summary>
+    /// The server is down, and something in front of it (a tunnel, a proxy)
+    /// answers every request with this, until <see cref="ComeBack"/>.
+    /// Cloudflare's 530 is one that rclone does not ask again.
+    /// </summary>
+    /// <param name="says">What it answers; rclone passes that on in its error.</param>
+    public void GoDown(int status = 530, string says = TunnelError)
+    {
+        _downSays = says;
+        Volatile.Write(ref _down, status);
+    }
+
+    public void ComeBack() => Volatile.Write(ref _down, 0);
+
+    /// <summary>How often a file or folder was asked for while the server was down (a folder's path ends in '/').</summary>
+    public int LookupsWhileDown(string path) => _lookupsWhileDown.Count(p => p == path);
+
+    /// <summary>The folder ("/docs/") that the server does not list: 403 Forbidden; null for none.</summary>
+    public string? RefusesListingOf { get; set; }
+
     /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
 
@@ -146,6 +173,26 @@ internal sealed class TamperingServer : IDisposable
         }
 
         Interlocked.Exchange(ref _hold, next)?.TrySetResult();
+    }
+
+    private readonly ConcurrentDictionary<string, (TaskCompletionSource Held, TaskCompletionSource Release)> _heldUploads = new(StringComparer.Ordinal);
+
+    /// <summary>The uploads of one file ("big.txt", also under rclone's temporary name) are not read until <see cref="ReleaseUploadOf"/>.</summary>
+    /// <returns>Completes when one is held.</returns>
+    public Task HoldUploadOf(string name)
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _heldUploads[name] = (held, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        return held.Task;
+    }
+
+    /// <summary>It goes on, or is answered for if the server is down by now.</summary>
+    public void ReleaseUploadOf(string name)
+    {
+        if (_heldUploads.TryRemove(name, out var upload))
+        {
+            upload.Release.TrySetResult();
+        }
     }
 
     /// <summary>The files downloaded (GET), in order.</summary>
@@ -221,10 +268,25 @@ internal sealed class TamperingServer : IDisposable
 
         var request = context.Request;
         var path = Uri.UnescapeDataString(request.Url!.AbsolutePath);
+        if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+        {
+            return;
+        }
+
         var body = new MemoryStream();
         if (request.HttpMethod == "PUT")
         {
             Uploads.Enqueue(path);
+            if (_heldUploads.FirstOrDefault(held => path.Contains(held.Key, StringComparison.Ordinal)).Value is { Held: { } reached, Release: { } release })
+            {
+                reached.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+                if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+
             var buffer = new byte[64 * 1024];
             var half = Math.Max(1, request.ContentLength64 / 2);
             var lose = Interlocked.Decrement(ref _loseConnections) >= 0;
@@ -301,6 +363,14 @@ internal sealed class TamperingServer : IDisposable
                 _lookups.Enqueue(path);
             }
 
+            if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && path == RefusesListingOf)
+            {
+                context.Response.StatusCode = 403;
+                context.Response.StatusDescription = "Forbidden";
+                context.Response.Close();
+                return;
+            }
+
             var refusedLookup = request.HttpMethod == "PROPFIND" && Volatile.Read(ref _refuseLookups) == 3;
             if (refusedLookup || request.HttpMethod == Refuses)
             {
@@ -328,6 +398,10 @@ internal sealed class TamperingServer : IDisposable
                 {
                     DownloadHeld.TrySetResult();
                     await hold.Task.ConfigureAwait(false);
+                    if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -429,6 +503,29 @@ internal sealed class TamperingServer : IDisposable
         context.Response.Close();
     }
 
+    /// <summary>While the server is down: its tunnel's answer.</summary>
+    private async Task<bool> IsAnsweredForAsync(HttpListenerContext context, string path)
+    {
+        var status = Volatile.Read(ref _down);
+        if (status == 0)
+        {
+            return false;
+        }
+
+        if (context.Request.HttpMethod == "PROPFIND")
+        {
+            _lookupsWhileDown.Enqueue(path);
+        }
+
+        await context.Request.InputStream.CopyToAsync(Stream.Null).ConfigureAwait(false);
+        var says = System.Text.Encoding.UTF8.GetBytes(_downSays);
+        context.Response.StatusCode = status;
+        context.Response.ContentLength64 = says.Length;
+        await context.Response.OutputStream.WriteAsync(says).ConfigureAwait(false);
+        context.Response.Close();
+        return true;
+    }
+
     private async Task PutReplacementAsync(HttpListenerRequest request)
     {
         if (Interlocked.Exchange(ref _replacement, null) is not { } replacement)
@@ -446,6 +543,11 @@ internal sealed class TamperingServer : IDisposable
     public void Dispose()
     {
         Release();
+        foreach (var name in _heldUploads.Keys)
+        {
+            ReleaseUploadOf(name);
+        }
+
         ReleaseDownloads();
         ReleaseListing();
         _listener.Close();

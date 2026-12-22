@@ -240,6 +240,80 @@ public sealed class ServerConnectionTests : IDisposable
         Assert.True(request.Token.IsCancellationRequested);
     }
 
+    /// <summary>What rclone says when a tunnel answers for a server that is down: nothing in it says so.</summary>
+    private static HttpRequestException Refused(string error = "read metadata failed: error code: 1033: 530 ") =>
+        new($"operations/list failed (500): {{\"error\":\"{error}\"}}", null, System.Net.HttpStatusCode.InternalServerError);
+
+    [Fact]
+    public async Task AFailedAnswer_WhereTheCheckFailsToo_GoesOffline()
+    {
+        var offline = NextChangeAsync();
+        var run = _server.RunAsync(_ => Task.FromException<int>(Refused()), Limit, "the test's listing");
+        (await NextCheckAsync()).SetException(Refused());
+
+        var failure = await Assert.ThrowsAsync<ServerUnreachableException>(() => run.WaitAsync(Timeout));
+        Assert.True(ServerConnection.IsUnreachable(failure));
+        Assert.False(await offline);
+        Assert.Contains("530", _server.OfflineReason);
+    }
+
+    [Fact]
+    public async Task AFailedAnswer_WhereTheServerAnswersACheck_IsOfThatRequestAlone()
+    {
+        var refused = Refused("423 Locked");
+        var run = _server.RunAsync(_ => Task.FromException<int>(refused), Limit, "the test's listing");
+        (await NextCheckAsync()).SetResult();
+
+        Assert.Same(refused, await Assert.ThrowsAsync<HttpRequestException>(() => run.WaitAsync(Timeout)));
+        Assert.True(_server.IsOnline);
+    }
+
+    /// <summary>One check for all that fail at once, and one change to tell.</summary>
+    [Fact]
+    public async Task SeveralThatFailAtOnce_GoOfflineOnce()
+    {
+        var changes = 0;
+        _server.Changed += _ => Interlocked.Increment(ref changes);
+        var runs = Enumerable.Range(0, 5)
+            .Select(_ => _server.RunAsync(_ => Task.FromException<int>(Refused()), Limit, "the test's listing"))
+            .ToList();
+        (await NextCheckAsync()).SetException(Refused());
+
+        foreach (var run in runs)
+        {
+            await Assert.ThrowsAsync<ServerUnreachableException>(() => run.WaitAsync(Timeout));
+        }
+
+        Assert.Equal(1, changes);
+        Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero), "The server was checked more than once.");
+    }
+
+    /// <summary>
+    /// rclone's file server answers 404 for any file it could not open, also
+    /// when the server is down: only a check tells which it is.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ANotFound_IsBelievedOnlyOfAServerThatAnswers(bool answers)
+    {
+        var missing = new HttpRequestException("Not Found", null, System.Net.HttpStatusCode.NotFound);
+        var asked = _server.AskAsync(() => Task.FromException<int>(missing));
+        var check = await NextCheckAsync();
+        if (answers)
+        {
+            check.SetResult();
+            Assert.Same(missing, await Assert.ThrowsAsync<HttpRequestException>(() => asked.WaitAsync(Timeout)));
+        }
+        else
+        {
+            check.SetException(Refused());
+            await Assert.ThrowsAsync<ServerUnreachableException>(() => asked.WaitAsync(Timeout));
+        }
+
+        Assert.Equal(answers, _server.IsOnline);
+    }
+
     [Fact]
     public async Task ASlowAnswer_PastItsLimit_IsGivenUp_AndTheDriveStaysOnline()
     {
