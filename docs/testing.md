@@ -28,6 +28,10 @@ build output or in a parent folder (the repository root, for instance), else on
 `PATH`. A test that needs rclone or the Cloud Files API is skipped, with the
 reason, when it's missing.
 
+`ServerDownContractTests` covers a server that is down while a tunnel or proxy
+in front of it still answers with an error: folders, uploads, deletes and
+downloads that fail then put the drive offline once, with no problem per item.
+
 The contract tests register throwaway drives under
 `%TEMP%\opencfdrive-<test>\<id>` and remove them at the end. A test run that
 crashed leaves its drives registered, and Windows now and then keeps one it was

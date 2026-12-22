@@ -263,8 +263,10 @@ public sealed partial class RcloneRcClient : IDisposable
     /// one name in the drive's top folder. With filesOnly, rclone's
     /// operations/stat asks for that name alone and never lists a folder (a
     /// PROPFIND of depth 0 on WebDAV, a HEAD on S3), so it stays small however
-    /// big the folder is. Whether the name is there does not matter. Throws
-    /// when the server cannot be reached.
+    /// big the folder is. Whether the name is there does not matter, nor
+    /// whether the server allows it to be asked for (403): it is there then
+    /// too, and taken for gone it would stay so for good. Throws when the
+    /// server cannot be reached, or answers with any other failure.
     /// </summary>
     public async Task CheckServerAsync(string remotePath, CancellationToken cancellationToken = default)
     {
@@ -280,8 +282,18 @@ public sealed partial class RcloneRcClient : IDisposable
         };
 
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureSuccessAsync("operations/stat", response, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (CloudFiles.UploadRetries.IsForbidden(ex.Message) || ex.Message.Contains(S3Forbidden, StringComparison.Ordinal))
+        {
+            // The server is there.
+        }
     }
+
+    /// <summary>S3's 403 to a HEAD, which has no body to say AccessDenied in.</summary>
+    private const string S3Forbidden = "StatusCode: 403,";
 
     /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
     private static CloudItem? ParseItem(JsonElement entry, string? hashType)
@@ -899,7 +911,7 @@ public sealed partial class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+            throw new RcloneFailedException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
         }
     }
 
@@ -917,7 +929,7 @@ public sealed partial class RcloneRcClient : IDisposable
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
+            throw new RcloneFailedException($"{command} failed ({(int)response.StatusCode}): {ErrorOf(body)}");
         }
     }
 
@@ -955,9 +967,12 @@ public sealed partial class RcloneRcClient : IDisposable
 public sealed class LocalFileGoneException(string message, string fileName, Exception inner)
     : FileNotFoundException(message, fileName, inner);
 
+/// <summary>A change that rclone answered it could not make on the server.</summary>
+public class RcloneFailedException(string message) : InvalidOperationException(message);
+
 /// <summary>An upload that rclone could not make.</summary>
 /// <param name="answered">The server answered, and did not take it; else it was lost on its way.</param>
-public sealed class UploadFailedException(string message, bool answered) : InvalidOperationException(message)
+public sealed class UploadFailedException(string message, bool answered) : RcloneFailedException(message)
 {
     public bool Answered { get; } = answered;
 }

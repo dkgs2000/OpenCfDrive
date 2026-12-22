@@ -425,7 +425,15 @@ public sealed class SyncRootConnection : IDisposable
             }
             catch (Exception ex)
             {
-                DownloadFailed?.Invoke(guardKey, ex);
+                // rclone's file server says only that it failed, also when
+                // the server is down.
+                var why = _server?.WhyFailedAsync(ex).GetAwaiter().GetResult() ?? ex;
+                DownloadFailed?.Invoke(guardKey, why);
+                if (!ReferenceEquals(why, ex))
+                {
+                    throw why;
+                }
+
                 throw;
             }
             finally

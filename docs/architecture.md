@@ -204,9 +204,26 @@ The invariants below spell out how.
   folder meanwhile waits for the same listing, never a second one. Past
   5 min the listing is given up, a problem says so, and the folder is listed
   when it is next opened; the drive stays online.
+- **A failed request can be a server that is down**
+  (`ServerConnection.WhyFailedAsync`). A tunnel or a proxy in front of a server
+  that is down answers in its place: Cloudflare with 530 ("error code: 1033"),
+  others with 502. rclone passes that on as any failed request, in words that
+  differ by backend, so there is no list of them here. Instead a listing, an
+  upload, a delete, a rename or a download that fails without saying whether
+  the server is there has the server checked, by the same small request as for
+  a slow listing, one for all that fail at once. If the check fails too, the
+  drive goes offline and the run stops: the user is told once, not once per
+  folder and file. If the server answers it, the failure is that item's own.
+  A 403 is an answer: a server that does not allow the name asked for is
+  there. Not checked: what already says that the server is gone, an item the
+  server does not have (404), and a failure of this PC. Nextcloud's client
+  ends a run when the top folder can't be listed or the network fails, and
+  goes on after a server error in another folder; its `classifyError` notes
+  that a 503 should have the server checked instead, as here.
 - **Offline is a state, as in Nextcloud and OneDrive.** A request that cannot
-  reach the server (no answer, nor to a check; no connection to rclone; or
-  rclone's own network error) puts the drive offline (`ServerConnection`).
+  reach the server (no answer, or a failure, and a check that fails too; no
+  connection to rclone; or rclone's own network error) puts the drive offline
+  (`ServerConnection`).
   Until the server answers again, a folder never opened shows what is local
   at once instead of waiting for the server, an online-only file fails to
   open at once, as in Nextcloud, and nothing made here is lost: the runs send
