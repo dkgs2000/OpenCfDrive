@@ -160,6 +160,15 @@ The invariants below spell out how.
     folder, it waits ten times as long as that took, up to 30 min. A look does
     not change how long the folder waits once its window is closed. An
     online-only folder is not marked while a window shows it.
+  - It is looked at once more when the last upload to it in a run is over, sent
+    or failed, as if it was refreshed then. The upload itself looks up only its
+    own file, and a look while it was under way can have shown what is gone
+    with it: rclone's temporary file (`name.xxxxxxxx.partial`), where it sends
+    a file under one and renames it at the end. One listing per folder and run,
+    and none for a folder no window shows. Where a listing takes so long that
+    the folder waits for its turn (above), the first such look comes at once
+    (it may have been the upload that made the last one slow), and the next no
+    sooner than that wait.
   - Looks are one at a time, the folder asked for last first, between the steps
     of a sync run and beside its uploads (which can take hours), but never
     beside another listing, or while the run sends renames, deletes or new
@@ -200,7 +209,8 @@ The invariants below spell out how.
   told the folder changed (`ShellNotify`, `SHCNE_UPDATEDIR`): placeholders
   made outside a request from Windows raise no change it sees, so a window
   open on the folder would keep showing it empty. The background sync tells
-  it the same way of the files the server adds. A request for the
+  it the same way of the files the server adds, and once what the server
+  deleted or changed in a folder is applied there. A request for the
   folder meanwhile waits for the same listing, never a second one. Past
   5 min the listing is given up, a problem says so, and the folder is listed
   when it is next opened; the drive stays online.
@@ -475,7 +485,12 @@ The invariants below spell out how.
   A plain local file is
   converted to a placeholder first. Only a file whose own upload or rename is
   still on its way is left for the next listing, because this listing may
-  predate it. Deletes that come from the server are not sent back to it.
+  predate it. What a listing does not have is left too if this PC sent, made
+  or renamed it less than 30 s before: not every server lists a file from the
+  moment it has it, and the look once the uploads to an open folder are over
+  comes right after them. The folder is listed again an interval later, and
+  what was really deleted goes then.
+  Deletes that come from the server are not sent back to it.
 - **Placeholder updates need the Win32 handle.** `CfOpenFileWithOplock` returns a
   protected handle that `CfUpdatePlaceholder` and friends reject with `E_HANDLE`.
   `CloudPlaceholderService.WithWin32Handle` references it and passes
@@ -546,7 +561,9 @@ The invariants below spell out how.
   `PARTIAL` the write went in with nothing downloaded.
 - **After an upload, one lookup.** The store keeps the server's own size and
   time, which most remotes stamp themselves, so the client reads them back with
-  `operations/stat` on that one file, not a listing of its folder.
+  `operations/stat` on that one file, not a listing of its folder. Only a
+  folder a window shows is listed as well, once its last upload is over (see
+  `ShownFolders` above).
 - **One remote listing per directory per second.** Enumerations by the provider
   process itself never raise the callback.
 - **On-demand population is enabled on the root and every new directory**
@@ -884,7 +901,8 @@ move exist on only some remotes, so they aren't used either.
   less often, so a change there can take up to 30 min to show (the price of a
   server that cannot say cheaply that nothing changed).
   In a folder that is open in Explorer they show within 30 s whatever it
-  holds, and as it is opened or refreshed with F5.
+  holds, as it is opened or refreshed with F5, and once the uploads to it are
+  over.
   A purely online-only folder picks up server changes when it is next opened
   after the relist age (the poll interval; `OPENCFDRIVE_RELIST_SECONDS`
   overrides it): a sync run then marks it, and its next opening, by any
