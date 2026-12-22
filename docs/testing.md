@@ -311,6 +311,9 @@ drive, after which the server is expected to match:
   it holds nothing local, and never counts as not listed again (S35); failed
   listings fall back to what is on disk, and an unopened folder is listed when
   Explorer opens it
+- a program that lists an opened folder has it looked at on the server, without
+  a sync run (S44). `FolderReadsTests` has what matters most about it: programs
+  that list, change, rename and delete folders notice nothing
 - a folder with subfolders, opened before, deleted as Explorer deletes (the
   shell's file operation, which does other than `Remove-Item`): gone here and
   on the server, and it stays gone (C36, cloud mode). `FolderDeleteContractTests`

@@ -1088,6 +1088,19 @@ function Get-E2EScenarios {
             Assert-Local "s35-dir/f.txt" "s35-version-two"
         }
 
+        # A program lists the folder (this script does), and no sync run is
+        # asked for: the runs of the interval are a day apart, so only the
+        # reading can have brought what is new. The program gets what is here,
+        # so it is found by one of its next lists.
+        New-E2EScenario "S44" "a program that lists an opened folder has it looked at on the server: what is new there shows up without a sync run" -Budget @{} -CloudOnly {
+            Set-RemoteFile "s44-dir/a.txt" "a"
+            Wait-Local "" { Test-Local "s44-dir" } "s44-dir did not appear locally."
+            Wait-Local "s44-dir" { Test-Local "s44-dir/a.txt" } "s44-dir\a.txt did not appear locally."
+            Sync-Remote
+            Set-RemoteFile "s44-dir/new.txt" "new"
+            Wait-Local "s44-dir" { Test-Local "s44-dir/new.txt" } "Listing s44-dir did not have it looked at on the server."
+        }
+
         # A folder holding a downloaded file is kept current, but not asked
         # about at every scheduled run once its listing has come back the
         # same: on a server without folder ETags that would be a request per

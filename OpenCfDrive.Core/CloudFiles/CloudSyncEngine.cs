@@ -233,6 +233,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly ShownFolders? _shown;
 
+    /// <summary>Tells <see cref="_shown"/> of the folders programs read; null when the engine was given none.</summary>
+    private readonly FolderReads? _reads;
+
     /// <summary>
     /// Held by each background listing until what it found is applied, and by
     /// a sync run while it sends renames, deletes and new folders: a listing
@@ -313,6 +316,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Disposed with the engine.
     /// </param>
     /// <param name="windowsTime">The clock those looks go by (tests).</param>
+    /// <param name="reads">
+    /// Tells when a program reads a folder, which is then looked at as well;
+    /// null for not. Only with <paramref name="windows"/>. Disposed with the engine.
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -324,11 +331,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string? driveName = null,
         Action<string>? itemChanged = null,
         IFolderWindows? windows = null,
-        TimeProvider? windowsTime = null)
+        TimeProvider? windowsTime = null,
+        FolderReads? reads = null)
     {
         _shown = windows is null
             ? null
             : new ShownFolders(windows, ShownDirectoryOf, LookAtShownAsync, SyncScheduler.ConfiguredInterval(), log, windowsTime);
+        if (_shown is not null && reads is not null)
+        {
+            _reads = reads;
+            _reads.Read += _shown.Read;
+        }
+
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
         _driveName = driveName;
@@ -343,7 +357,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
         // Plain files in mock mode are outside a sync root, where the shell
         // has no state column to fill.
-        _itemStates = new ItemStates(log, enabled: !forceSimulation);
+        _itemStates = new ItemStates(log, enabled: !forceSimulation, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
 
         // The metadata DB and its SQLite side files are engine state, never
@@ -1402,6 +1416,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Until Explorer shows every sync state set so far, which opens the files one by one; for tests.</summary>
     internal Task WhenItemStatesShownAsync(TimeSpan timeout) => _itemStates.WhenIdleAsync(timeout);
 
+    /// <summary>What Explorer shows for each file (tests).</summary>
+    internal ItemStates ItemStates => _itemStates;
+
     /// <summary>How many folders the background sync keeps current (as of its last run).</summary>
     public int FoldersKeptCurrent => _keptCurrent.Item1.Count + _keptCurrent.Item2.Count;
 
@@ -2180,6 +2197,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
 
+        // Not the top folder: the watch has it open, and every run lists it.
+        _reads?.Follow(listed.Where(directory => directory.Length > 0).Select(LocalPathOf));
+
         // A folder the server no longer had is not listed any more once the
         // folder above removed it here: forgotten, so one of that name that
         // comes back and goes again is not said to be a problem at once.
@@ -2448,9 +2468,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A look at a folder a window shows (see <see cref="ShownFolders"/>). One
-    /// Windows has not had listed yet, or is to list again when it is read, is
-    /// left to that: the window reads it.
+    /// A look at a folder a window shows or a program reads (see
+    /// <see cref="ShownFolders"/>). One Windows has not had listed yet, or is to
+    /// list again when it is read, is left to that: it is read.
     /// </summary>
     private Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken) =>
         LookAtNowAsync(directory, leaveToWindows: true, cancellationToken);
@@ -5088,7 +5108,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _wholeDriveDue = false;
         try
         {
-            DiscoverLocalChanges();
+            using (_reads?.LetGo())
+            {
+                DiscoverLocalChanges();
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -5511,6 +5534,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _scheduler?.Dispose();
         _scheduler = null;
 
+        _reads?.Dispose();
         if (_shown is not null)
         {
             await _shown.DisposeAsync().ConfigureAwait(false);

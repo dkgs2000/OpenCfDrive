@@ -2031,6 +2031,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>The windows open on its folders; none unless a test gives them.</summary>
         public TestWindows? Windows { get; init; }
 
+        /// <summary>What tells it of the folders programs read; nothing unless a test gives it. Needs <see cref="Windows"/>.</summary>
+        public FolderReads? Reads { get; init; }
+
         /// <summary>What the user would be told.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
 
@@ -2049,7 +2052,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         public async Task StartAsync(Task? started = null)
         {
             Directory.CreateDirectory(_folder);
-            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time);
+            Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time, reads: Reads);
             Engine.ProblemReported += message =>
             {
                 Problems.Enqueue(message);

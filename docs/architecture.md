@@ -203,7 +203,47 @@ The invariants below spell out how.
     from another thread; and nothing of a sync, nor stopping the service, waits
     for Explorer. While it hangs, the folders known keep their turn, and no new
     ones are found. Where it is not there, no folder counts as shown. Other
-    programs' windows (a file dialog, another file manager) are not known.
+    programs' windows (a file dialog, another file manager) are not known; that
+    they read the folder is (next).
+- **A folder any program reads is looked at too** (`FolderReads`), once each
+  time, at most every 10 s. The program gets what is on this PC, at once, and
+  Explorer is told when the look finds more. Cloud Files has no callback for it
+  (`FETCH_PLACEHOLDERS` comes only for a folder not listed yet), but an oplock
+  tells: each folder opened before is held open in a way that conflicts with
+  listing it, with a read and handle oplock, and Windows asks the holder to let
+  go when a program wants to list it.
+  - The program waits until it is let go. So a thread that does nothing else
+    lets go first of all; what follows is done on others. Measured: 0.4 ms a
+    folder, and two handles for each.
+  - Two handles, as with one there is a moment between opening the folder and
+    getting the oplock in which a program is refused ("being used by another
+    process"): one that lists a folder all the time was, one time in six. The
+    oplock is taken on a handle that keeps no one from anything, and only then
+    is the folder opened again, by the one that conflicts, with
+    `FILE_COMPLETE_IF_OPLOCKED` so that it does not wait for the first. None in
+    100,000 was refused since.
+  - Windows sets no limit to the wait. If the service ends or crashes, Windows
+    lets go for it. If it is frozen, nobody does, and Windows freezes desktop
+    programs in Modern Standby, some seconds after the screen went off. So
+    nothing is held while the screen is off (`DisplayState`); then only the
+    windows and the background sync have folders looked at. A service that is
+    suspended by hand (a debugger, Resource Monitor) does block programs that
+    list the folders, until it goes on or is ended.
+  - Which program reads is not told, so Explorer reading the subfolders of the
+    folder it shows, a virus scanner or a backup have folders looked at as well.
+    Those come one at a time, after the folders windows show, and a folder just
+    listed is not listed again.
+  - A folder that is read is held again after 10 s. One in which something
+    changes is let go as well, which is no read, and held again after a second.
+    One that is open in a program (a window on it, a command prompt in it)
+    cannot be held, and is tried again every 10 s. The top folder never can:
+    the file watcher has it open; every run lists it.
+  - What the drive itself lists is not to count. A sync run and a look go by the
+    store and by file, and list no folder that is held. The hourly look at the
+    whole drive does, and has all of them let go meanwhile; so does writing the
+    state Explorer shows for a file, for which the shell lists the folder it is
+    in: that one is let go. What is left is rare (a folder the user sets to
+    "Always keep", one the server deleted) and costs one look for each folder.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened
@@ -954,8 +994,9 @@ move exist on only some remotes, so they aren't used either.
   In a folder that is open in Explorer they show within 30 s whatever it
   holds, as it is opened or refreshed with F5, and once the uploads to it are
   over.
-  Another program that reads a folder (a file dialog, a script) gets what the
-  background sync last found. Requests from
+  Another program that reads a folder (a file dialog, a script) gets what is on
+  this PC, and has the folder looked at: what changed is there a moment later,
+  but such a program shows it only when it reads the folder again. Requests from
   Windows Search for a folder listed before are answered from disk, so the
   indexer never brings the per-folder listings back; but for one that has lost
   something it was listed with, which would look empty then. Folders never opened are
