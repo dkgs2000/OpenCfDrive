@@ -1,0 +1,240 @@
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Tests.TestSupport;
+using Xunit.Abstractions;
+using static OpenCfDrive.Tests.UploadContractTests;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>
+/// A server that is down while something in front of it still answers, as a
+/// tunnel or a proxy does (Cloudflare: 530, "error code: 1033"). rclone passes
+/// that on as any failed request, so nothing in it says that the server is
+/// gone. The drive goes offline all the same, which the user is told once,
+/// however much of what it was doing fails.
+/// </summary>
+public sealed class ServerDownContractTests(ITestOutputHelper output)
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    private const FileAttributes Pinned = (FileAttributes)0x00080000;
+
+    private const string WentOffline = "working offline until it answers";
+
+    private static readonly string[] Folders = ["one", "two", "three", "four", "five", "six"];
+
+    /// <summary>
+    /// The incident: each folder kept current was a problem of its own, and
+    /// the run went on to the next.
+    /// </summary>
+    [SkippableFact]
+    public async Task FoldersThatCannotBeListed_PutTheDriveOffline_AndNoneIsAProblem()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        Assert.False(drive.Engine.IsOnline, "The drive is online, and its server is down.");
+        Assert.Empty(drive.Problems);
+        Assert.Single(drive.Logged, line => line.Contains(WentOffline, StringComparison.Ordinal));
+
+        // The run stopped at the first: the top folder.
+        Assert.All(Folders, folder => Assert.Equal(0, server.LookupsWhileDown($"/{folder}/")));
+
+        // Back again, what changed on the server meanwhile comes in.
+        await StillDownAsync(drive);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "two/new.txt", "new"u8.ToArray());
+        server.ComeBack();
+        var added = drive.Next("Server added in 'two'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await added.WaitAsync(Timeout);
+        Assert.True(drive.Engine.IsOnline, "The drive is offline, and its server is back.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>The server is there, and refuses one folder: that is told, and the others are looked at.</summary>
+    [SkippableFact]
+    public async Task OneFolderThatCannotBeListed_IsAProblem_AndTheDriveStaysOnline()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+
+        server.RefusesListingOf = "/three/";
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "six/new.txt", "new"u8.ToArray());
+        var added = drive.Next("Server added in 'six'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await added.WaitAsync(Timeout);
+
+        Assert.True(drive.Engine.IsOnline, "The drive went offline for one folder.");
+        Assert.Contains("could not list 'three'", Assert.Single(drive.Problems));
+    }
+
+    /// <summary>What is made here meanwhile waits, as offline: it did not fail.</summary>
+    [SkippableFact]
+    public async Task FilesThatCannotBeSent_WaitForTheServer_AndNoneIsAProblem()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+
+        server.GoDown();
+        var offline = drive.Next(WentOffline);
+        var names = new[] { "a.txt", "b.txt", "c.txt", "d.txt", "e.txt" };
+        foreach (var name in names)
+        {
+            File.WriteAllText(drive.PathOf(name), $"in {name}");
+        }
+
+        await offline.WaitAsync(Timeout);
+        await StillDownAsync(drive);
+        Assert.Empty(drive.Problems);
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Single(drive.Logged, line => line.Contains(WentOffline, StringComparison.Ordinal));
+
+        server.ComeBack();
+        var sent = names.Select(name => drive.Next($"Uploaded '{name}'")).ToList();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await Task.WhenAll(sent).WaitAsync(Timeout);
+        Assert.All(names, name => Assert.Equal($"in {name}", RcloneTestEnvironment.GetFile(env.WebDavUrl, name)));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A folder deleted here goes file by file: the first that cannot be asked
+    /// for tells that the server is down, and the others are not asked for.
+    /// </summary>
+    [SkippableFact]
+    public async Task ADeletedFolder_IsNotAskedForFileByFile_AndGoesOnceTheServerIsBack()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        var names = Enumerable.Range(1, 6).Select(i => $"file{i}.txt").ToList();
+        foreach (var name in names)
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, $"gone/{name}", "old"u8.ToArray());
+        }
+
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c dir /b \"{drive.PathOf("gone")}\"");
+        await drive.RestAsync();
+
+        server.GoDown();
+        var offline = drive.Next(WentOffline);
+        Run($"/c rmdir /s /q \"{drive.PathOf("gone")}\"");
+        await offline.WaitAsync(Timeout);
+        await StillDownAsync(drive);
+        Assert.Empty(drive.Problems);
+        Assert.InRange(names.Sum(name => server.LookupsWhileDown($"/gone/{name}")), 0, 1);
+
+        server.ComeBack();
+        var deleted = drive.Next("Deleted remote folder");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await deleted.WaitAsync(Timeout);
+        Assert.All(names, name => Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, $"gone/{name}")));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>An online-only file that is opened: it cannot be, and the drive is offline.</summary>
+    [SkippableFact]
+    public async Task AFileThatCannotBeDownloaded_PutsTheDriveOffline_AndIsNoProblem()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "one/online-only.txt", "there"u8.ToArray());
+        await using var drive = await StartDriveAsync(env, server);
+
+        server.GoDown();
+        var offline = drive.Next(WentOffline);
+        var file = Path.Combine(drive.PathOf("one"), "online-only.txt");
+        Assert.NotEqual(0, TryRun($"/c type \"{file}\" > nul 2> nul"));
+        await offline.WaitAsync(Timeout);
+        Assert.Empty(drive.Problems);
+        Assert.DoesNotContain((await drive.Engine.GetTransfersAsync()).Recent, transfer => transfer.State == TransferState.Failed);
+
+        await StillDownAsync(drive);
+        server.ComeBack();
+        var online = drive.Next("working online");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await online.WaitAsync(Timeout);
+        Assert.Equal(0, TryRun($"/c type \"{file}\" > nul"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>The server goes down between the listing that finds a kept file's new version and its download.</summary>
+    [SkippableFact]
+    public async Task AKeptFilesNewVersion_ThatCannotBeDownloaded_ComesOnceTheServerIsBack()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = Path.Combine(drive.PathOf("one"), "here.txt");
+        File.SetAttributes(file, File.GetAttributes(file) | Pinned);
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "one/here.txt", "the second version"u8.ToArray());
+        server.HoldDownloads();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await server.DownloadHeld.Task.WaitAsync(Timeout);
+        server.GoDown();
+        var offline = drive.Next(WentOffline);
+        server.ReleaseDownloads();
+        await offline.WaitAsync(Timeout);
+        Assert.Empty(drive.Problems);
+
+        await StillDownAsync(drive);
+        server.ComeBack();
+        var applied = drive.Next("the new version is on this PC");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await applied.WaitAsync(Timeout);
+        Assert.Equal("the second version", File.ReadAllText(file));
+        Assert.Empty(drive.Problems);
+    }
+
+    private static void SkipIfUnavailable()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+    }
+
+    /// <summary>A drive whose folders each hold a downloaded file, so that every full run lists them all.</summary>
+    private async Task<Drive> StartDriveAsync(RcloneTestEnvironment env, TamperingServer server)
+    {
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        foreach (var folder in Folders)
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, $"{folder}/here.txt", "here"u8.ToArray());
+        }
+
+        var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        foreach (var folder in Folders)
+        {
+            Run($"/c type \"{Path.Combine(drive.PathOf(folder), "here.txt")}\" > nul");
+        }
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Empty(drive.Problems);
+        return drive;
+    }
+
+    /// <summary>
+    /// A run while the drive is offline, and the end of the check it starts:
+    /// the next run then starts a check of its own.
+    /// </summary>
+    private static async Task StillDownAsync(Drive drive)
+    {
+        var checkedAgain = drive.Next("The server still cannot be reached");
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        await checkedAgain.WaitAsync(Timeout);
+    }
+}

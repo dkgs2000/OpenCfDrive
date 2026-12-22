@@ -83,6 +83,24 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>It answers again; what was asked meanwhile is lost.</summary>
     public void Answer() => Interlocked.Exchange(ref _silent, null)?.TrySetResult();
 
+    private int _down;
+    private readonly ConcurrentQueue<string> _lookupsWhileDown = new();
+
+    /// <summary>
+    /// The server is down, and something in front of it (a tunnel, a proxy)
+    /// answers every request with this, until <see cref="ComeBack"/>.
+    /// Cloudflare's 530 is one that rclone does not ask again.
+    /// </summary>
+    public void GoDown(int status = 530) => Volatile.Write(ref _down, status);
+
+    public void ComeBack() => Volatile.Write(ref _down, 0);
+
+    /// <summary>How often a file or folder was asked for while the server was down (a folder's path ends in '/').</summary>
+    public int LookupsWhileDown(string path) => _lookupsWhileDown.Count(p => p == path);
+
+    /// <summary>The folder ("/docs/") that the server does not list: 403 Forbidden; null for none.</summary>
+    public string? RefusesListingOf { get; set; }
+
     /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
 
@@ -212,6 +230,11 @@ internal sealed class TamperingServer : IDisposable
 
         var request = context.Request;
         var path = Uri.UnescapeDataString(request.Url!.AbsolutePath);
+        if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+        {
+            return;
+        }
+
         var body = new MemoryStream();
         if (request.HttpMethod == "PUT")
         {
@@ -292,6 +315,14 @@ internal sealed class TamperingServer : IDisposable
                 _lookups.Enqueue(path);
             }
 
+            if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && path == RefusesListingOf)
+            {
+                context.Response.StatusCode = 403;
+                context.Response.StatusDescription = "Forbidden";
+                context.Response.Close();
+                return;
+            }
+
             var refusedLookup = request.HttpMethod == "PROPFIND" && Volatile.Read(ref _refuseLookups) == 3;
             if (refusedLookup || request.HttpMethod == Refuses)
             {
@@ -319,6 +350,10 @@ internal sealed class TamperingServer : IDisposable
                 {
                     DownloadHeld.TrySetResult();
                     await hold.Task.ConfigureAwait(false);
+                    if (await IsAnsweredForAsync(context, path).ConfigureAwait(false))
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -410,6 +445,29 @@ internal sealed class TamperingServer : IDisposable
         }
 
         context.Response.Close();
+    }
+
+    /// <summary>While the server is down: its tunnel's answer, in Cloudflare's words.</summary>
+    private async Task<bool> IsAnsweredForAsync(HttpListenerContext context, string path)
+    {
+        var status = Volatile.Read(ref _down);
+        if (status == 0)
+        {
+            return false;
+        }
+
+        if (context.Request.HttpMethod == "PROPFIND")
+        {
+            _lookupsWhileDown.Enqueue(path);
+        }
+
+        await context.Request.InputStream.CopyToAsync(Stream.Null).ConfigureAwait(false);
+        var says = "error code: 1033"u8.ToArray();
+        context.Response.StatusCode = status;
+        context.Response.ContentLength64 = says.Length;
+        await context.Response.OutputStream.WriteAsync(says).ConfigureAwait(false);
+        context.Response.Close();
+        return true;
     }
 
     private async Task PutReplacementAsync(HttpListenerRequest request)
