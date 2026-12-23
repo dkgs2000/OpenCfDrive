@@ -940,8 +940,8 @@ upload (below): a folder moved file by file can take long, and broken off by a t
 half way.
 
 A failed rename that could not be undone here holds back what is at or under
-the names it went through for that run: an upload into a folder whose rename failed would
-recreate the old folder on the server.
+the names it went through for that run: an upload into a folder whose rename
+failed would recreate the old folder on the server.
 
 ### Putting the server's version in place
 
@@ -1190,15 +1190,16 @@ move exist on only some remotes, so they aren't used either.
   - A rename or a delete that fails while the server is there is told, and not
     tried again. The server keeps its item, and so does this PC: a deleted one
     comes back with the next listing, and a renamed one gets its old name back
-    here at once. If it cannot (another item has that name by now, or a program
-    has it open), a file that is all on this PC is sent under its new name as a
-    file of its own. A folder, or a file not downloaded, which this PC may not
-    have all of, waits instead, and so does one that more was done after (the
-    folder it was moved out of deleted, say: put back, it would be deleted with
-    that). Such a rename is sent again after the same waits
-    as an upload. Until it goes, what is at or under its names waits too (an
-    upload into the folder would make the old one again on the server), and so
-    does a rename or delete of what is above a path held.
+    here at once. That can't be done when another item has that name by now,
+    when a program has it open, or when what was done since would hit it there
+    (`LocalChanges.AreInTheWayOfUndoing`): a file moved out of a folder that was
+    deleted next would be deleted with it. Then a file that is all on this PC is
+    sent under its new name as a file of its own. A folder, or a file not
+    downloaded, which this PC may not have all of, waits instead: its rename is
+    sent again after the same waits as an upload. Until it goes, what is at or
+    under its names waits too (an upload into the folder would make the old one
+    again on the server), and so does a rename or delete of what is above a path
+    held.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
     the version that was there before it included (rclone/rclone#3274). A
     test expects it, and fails with an rclone that does it no more.

@@ -4297,23 +4297,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A move that failed on the server is undone here: the item goes back to
     /// the name the server keeps it under. When that cannot be done (another
     /// item has the name here by now, its folder is gone, a program has it
-    /// open), a file that is all on this PC goes its own way, sent as a new
-    /// one. False for anything else, which this PC may not have all of: it
-    /// waits, and is tried again. So does one that more was done to since
-    /// (its old folder deleted, something deleted in it under its new name):
-    /// that was done where the item is now, and would hit what is put back.
+    /// open, or what was done since would hit it there: its old folder was
+    /// deleted, say), a file that is all on this PC goes its own way, sent as
+    /// a new one. False for anything else, which this PC may not have all of:
+    /// it waits, and is tried again.
     /// </summary>
     private bool UndoMoveHere(PlannedMove move, string oldRelative, bool isDirectory)
     {
         var (here, back) = (move.NewLocalPath, move.OldLocalPath);
-        if (_changes.IsAnotherPending(move.From, here, back))
-        {
-            return false;
-        }
-
         _conflicts.Renamed(here, back); // Windows does not report the service's own
         try
         {
+            if (_changes.AreInTheWayOfUndoing(move.From, here, back))
+            {
+                throw new IOException("More was done there since.");
+            }
+
             if (isDirectory)
             {
                 Directory.Move(here, back);

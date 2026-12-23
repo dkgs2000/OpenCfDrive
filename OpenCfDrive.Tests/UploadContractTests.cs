@@ -712,15 +712,25 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// What was done after a rename the server then refuses was done to the
-    /// item where it is now. So the rename is not undone here: a file moved
-    /// out of a folder that was deleted next would be deleted with it, and
-    /// what was deleted in a renamed folder would come back. All of it waits.
+    /// A rename the server refuses, with more done after it. Nothing is lost
+    /// and nothing is stuck: undone here, unless that would put the item in the
+    /// way of what was done since. Then a file is sent as a new one, and
+    /// a folder waits with it until the server takes the rename.
     /// </summary>
+    /// <param name="commands">Done offline, with docs\note.txt, docs\other.txt and docs\sub\a.txt in the drive.</param>
+    /// <param name="refused">The files with the server refusing, here and there, by then.</param>
+    /// <param name="taken">And once it takes the rename.</param>
     [SkippableTheory]
-    [InlineData(@"move docs\note.txt . & rd /s /q docs & md docs", "docs/note.txt", "note.txt", "docs/other.txt")]
-    [InlineData(@"ren docs papers & del papers\other.txt", "docs/", "papers/note.txt", "papers/other.txt")]
-    public async Task ARefusedRename_ThatMoreWasDoneAfter_WaitsWithIt(string commands, string renamed, string kept, string deleted)
+    // Put back into docs, the file would be deleted with it; so would the folder.
+    [InlineData(@"move docs\note.txt . & rd /s /q docs & md docs", "note.txt", "note.txt")]
+    [InlineData(@"move docs\sub . & rd /s /q docs & md docs", null, "sub/a.txt")]
+    // Saved with a backup of the old one.
+    [InlineData(@"echo new> docs\new.tmp & ren docs\note.txt note.bak & ren docs\new.tmp note.txt",
+        "docs/note.bak docs/note.txt docs/other.txt docs/sub/a.txt", "docs/note.bak docs/note.txt docs/other.txt docs/sub/a.txt")]
+    // What was deleted in the folder comes back, as after any delete that failed.
+    [InlineData(@"ren docs papers & del papers\other.txt", "docs/note.txt docs/other.txt docs/sub/a.txt", "docs/note.txt docs/other.txt docs/sub/a.txt")]
+    [InlineData(@"ren docs papers & ren papers\other.txt more.txt", null, "papers/more.txt papers/note.txt papers/sub/a.txt")]
+    public async Task ARefusedRename_WithMoreDoneAfter_LosesNothing(string commands, string? refused, string taken)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -729,10 +739,10 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await AddRemoteAsync(env.RcUrl, "probe", server.Url);
         await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
         await drive.StartAsync();
-        var sent = Task.WhenAll(drive.Next("Uploaded 'docs/note.txt'"), drive.Next("Uploaded 'docs/other.txt'"));
-        Directory.CreateDirectory(drive.PathOf("docs"));
-        File.WriteAllText(drive.PathOf(@"docs\note.txt"), "first");
-        File.WriteAllText(drive.PathOf(@"docs\other.txt"), "other");
+        string[] files = ["docs/note.txt", "docs/other.txt", "docs/sub/a.txt"];
+        var sent = Task.WhenAll(files.Select(file => drive.Next($"Uploaded '{file}'")));
+        Directory.CreateDirectory(drive.PathOf("docs/sub"));
+        Array.ForEach(files, file => File.WriteAllText(drive.PathOf(file), file));
         await sent.WaitAsync(Timeout);
         await drive.RestAsync();
 
@@ -744,25 +754,37 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Run($"/c cd /d \"{drive.Root}\" & {commands}");
         server.RefusalStatus = 409;
         server.Refuses = "MOVE";
-        var failed = drive.Next($"Rename propagation failed for '{renamed}'");
+        var failed = drive.Next("Rename propagation failed for");
         server.ComeBack();
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await failed.WaitAsync(Timeout);
-        await drive.RestAsync();
-        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/note.txt"));
-        Assert.Equal("first", File.ReadAllText(drive.PathOf(kept)));
-        Assert.False(File.Exists(drive.PathOf(deleted)));
+        await SettleAsync();
+        if (refused is not null)
+        {
+            Assert.Equal((refused, refused), (Here(), OnServer()));
+        }
 
         server.Refuses = null;
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, kept));
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/note.txt"));
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/other.txt"));
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, deleted));
-        Assert.Equal("first", File.ReadAllText(drive.PathOf(kept)));
-        Assert.False(File.Exists(drive.PathOf(deleted)));
+        await SettleAsync();
+        Assert.Equal((taken, taken), (Here(), OnServer()));
         Assert.Equal(0, drive.Engine.Activity.Failing);
+
+        async Task SettleAsync()
+        {
+            await drive.RestAsync();
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await drive.RestAsync();
+        }
+
+        // The names, once every file was read whole.
+        string Here() => NamesIn(drive.Root, File.ReadAllText);
+        string OnServer() => NamesIn(Path.Combine(env.TempRoot, "server-data"), File.ReadAllText);
+        string NamesIn(string root, Func<string, string> read) => string.Join(' ', Directory
+            .EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Where(file => read(file).Length > 0)
+            .Select(file => Path.GetRelativePath(root, file).Replace('\\', '/'))
+            .Order(StringComparer.Ordinal));
     }
 
     /// <summary>

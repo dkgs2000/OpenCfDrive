@@ -215,18 +215,21 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     }
 
     /// <summary>
-    /// A delete or rename other than these is waiting for the server, of
-    /// something at, above or under one of the paths.
+    /// Another change waiting for the server is in the way of undoing a move:
+    /// the place it goes back to, or a folder above that, was deleted, moved or
+    /// taken since, or something was renamed in the moved folder, or moved into it.
     /// </summary>
-    public bool IsAnotherPending(IEnumerable<LocalChange> than, params string[] localPaths)
+    /// <param name="move">The changes that are the move.</param>
+    /// <param name="here">Where the item is now.</param>
+    /// <param name="back">Where it was.</param>
+    public bool AreInTheWayOfUndoing(IEnumerable<LocalChange> move, string here, string back)
     {
-        var these = than.Select(c => c.Seq).ToHashSet();
-        bool Meets(string? changed) => changed is not null &&
-                                       localPaths.Any(path => IsAtOrUnder(path, changed) || IsAtOrUnder(changed, path));
+        var these = move.Select(c => c.Seq).ToHashSet();
         lock (_gate)
         {
             return _changes.Any(c => c.Kind != LocalChangeKind.Changed && !these.Contains(c.Seq) &&
-                                     (Meets(c.LocalPath) || Meets(c.NewLocalPath)));
+                                     (IsAtOrUnder(back, c.LocalPath) ||
+                                      (c.NewLocalPath is { } to && (IsAtOrUnder(back, to) || IsUnder(to, here) || IsUnder(c.LocalPath, here)))));
         }
     }
 
