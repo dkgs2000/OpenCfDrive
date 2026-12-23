@@ -107,7 +107,8 @@ internal sealed partial class MainForm
         drive.AddRow(Theme.FieldCaption("Folder"), _folderBox, browse);
         drive.SameWidthButtons();
         drive.AddIndented(Theme.Hint(
-            "Where the drive appears in Explorer. Moving it, or choosing another remote, needs a new or empty folder; " +
+            "Where the drive appears in Explorer: a normal folder on this PC, not one inside OneDrive or another synced folder. " +
+            "Moving it, or choosing another remote, needs a new or empty folder; " +
             "the old one stays as an ordinary folder with the files already downloaded."));
         drive.AddRow(Theme.FieldCaption("Name"), _nameBox, null);
         drive.AddIndented(Theme.Hint("The drive's name in Explorer's navigation pane. Leave it empty for the default shown in the box."));
