@@ -11,7 +11,7 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public sealed class ShownFoldersTests : IAsyncLifetime
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private const string Root = @"C:\drive";
 

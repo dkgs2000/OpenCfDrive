@@ -4144,8 +4144,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // next sync run; the run reads the drive and decides.
         _watcher.Created += (_, e) =>
         {
-            _pinMarks.Came(e.FullPath);
             RecordChanged(e.FullPath);
+            _pinMarks.Came(e.FullPath);
         };
         _watcher.Changed += (_, e) =>
         {
@@ -4164,8 +4164,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
         _watcher.Renamed += (_, e) =>
         {
-            _pinMarks.Came(e.FullPath);
             RecordWatcherRename(e.OldFullPath, e.FullPath);
+            _pinMarks.Came(e.FullPath);
         };
 
         // More changes at once than its buffer holds (an archive unpacked, a

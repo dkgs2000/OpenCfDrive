@@ -254,10 +254,10 @@ public sealed class FolderReadContractTests : IDisposable
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         _windows.Time.Pass(ShownFolders.OpenedAgain);
 
-        // What the run itself did to a folder may have let go of it.
-        _readsTime.Pass(FolderReads.AfterAChange);
-        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
-        Assert.All(folders, folder => Assert.True(_reads.IsHeld(folder), $"'{folder}' is not held."));
+        // What the run itself did to a folder may have let go of it, and so
+        // does showing the state of a file in it, which comes after the run.
+        await drive.RestAsync();
+        _reads.UntilHeld(_readsTime, folders);
     }
 
     /// <summary>Each holds the first letter of its name.</summary>

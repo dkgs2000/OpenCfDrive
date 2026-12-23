@@ -116,9 +116,11 @@ public sealed class LocalDeleteTests : IDisposable
         {
             LocalDelete.Folder(At("repo"));
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Without administrator rights .NET deletes the link, but says that it could not.
+            // .NET deletes the link, but says that it could not: it takes it
+            // for a volume's mount point first, which it is not (and which is
+            // an administrator's to remove).
             LocalDelete.Folder(At("repo"));
         }
 
