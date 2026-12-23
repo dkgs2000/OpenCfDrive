@@ -28,7 +28,7 @@ internal static class LocalDelete
         {
             foreach (var item in marked)
             {
-                if (CloudPlaceholderService.AttributesOf(item) is { } attributes && attributes.HasFlag(FileAttributes.ReadOnly) && path.Length == 0)
+                if (CloudPlaceholderService.AttributesOf(item) is { } attributes && attributes.HasFlag(FileAttributes.ReadOnly))
                 {
                     System.IO.File.SetAttributes(item, attributes & ~FileAttributes.ReadOnly);
                     cleared.Add((item, attributes));
