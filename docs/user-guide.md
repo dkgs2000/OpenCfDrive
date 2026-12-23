@@ -285,8 +285,9 @@ already downloaded.
   leave 1 GB of your disk free: a file that doesn't fit is downloaded once there
   is room, and the app tells you so. On a folder, both
   apply to everything inside, and keeping a folder also downloads what is added
-  to it on the server. Freeing up space on a file with an edit that hasn't been
-  uploaded yet uploads the edit first, so it isn't lost.
+  to it on the server. Freeing up space is done once: a file you open later stays
+  on this PC again. A file with an edit that hasn't been uploaded yet, or that is
+  in use, isn't freed.
 
 ## Offline
 

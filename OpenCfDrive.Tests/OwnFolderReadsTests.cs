@@ -14,7 +14,9 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public sealed class OwnFolderReadsTests : IAsyncLifetime
 {
-    private const FileAttributes Marks = CloudSyncEngine.PinnedAttribute | CloudSyncEngine.UnpinnedAttribute;
+    private const FileAttributes Keep = CloudSyncEngine.PinnedAttribute;
+    private const FileAttributes Free = CloudSyncEngine.UnpinnedAttribute;
+    private const FileAttributes Marks = Keep | Free;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
     private readonly string _folder = Directory.CreateTempSubdirectory("opencfdrive-own-reads-").FullName;
@@ -25,9 +27,6 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     private ManualTime _time = null!;
     private FolderReads _reads = null!;
     private CloudSyncEngine? _engine;
-
-    /// <summary>What a test does at a message of the engine, which waits for it.</summary>
-    private Action<string>? _atMessage;
 
     public OwnFolderReadsTests()
     {
@@ -79,7 +78,7 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
         {
             var last = $"last{Guid.NewGuid():N}";
             Directory.CreateDirectory(At(last));
-            await MarkAndWaitAsync(last, PinMark.Free);
+            await MarkAndWaitAsync(last, Free);
             await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
             _engine = null;
             await engine.DisposeAsync();
@@ -88,7 +87,6 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
 
     private void Log(string message)
     {
-        _atMessage?.Invoke(message);
         _logged.Enqueue(message);
         foreach (var (source, text) in _awaited)
         {
@@ -100,16 +98,11 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     }
 
     /// <summary>Marks a folder as Explorer or <c>attrib</c> does.</summary>
-    private void Mark(string folder, PinMark mark) =>
-        File.SetAttributes(At(folder), (File.GetAttributes(At(folder)) & ~Marks) | mark switch
-        {
-            PinMark.Keep => CloudSyncEngine.PinnedAttribute,
-            PinMark.Free => CloudSyncEngine.UnpinnedAttribute,
-            _ => 0,
-        });
+    private void Mark(string folder, FileAttributes mark) =>
+        File.SetAttributes(At(folder), (File.GetAttributes(At(folder)) & ~Marks) | mark);
 
     /// <summary>...and waits until that is acted on: all that was done in the drive before it was seen by then.</summary>
-    private async Task MarkAndWaitAsync(string folder, PinMark mark)
+    private async Task MarkAndWaitAsync(string folder, FileAttributes mark)
     {
         var acted = ActedOn(folder);
         Mark(folder, mark);
@@ -158,9 +151,9 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(PinMark.Keep)]
-    [InlineData(PinMark.Free)]
-    public async Task AFolderThatIsMarked_IsGoneThroughOnce_AndWhatChangesInItLaterIsNoRequest(PinMark mark)
+    [InlineData(Keep)]
+    [InlineData(Free)]
+    public async Task AFolderThatIsMarked_IsGoneThroughOnce_AndWhatChangesInItLaterIsNoRequest(FileAttributes mark)
     {
         File.WriteAllText(At(@"docs\sub\deep\file.txt"), "file");
         Start();
@@ -176,134 +169,31 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
         NothingWasTold();
 
         // Asked for again, it is done again.
-        await MarkAndWaitAsync("docs", mark == PinMark.Keep ? PinMark.Free : PinMark.Keep);
+        await MarkAndWaitAsync("docs", mark == Keep ? Free : Keep);
         await MarkAndWaitAsync("docs", mark);
         Assert.Equal(3, TimesActedOn("docs"));
     }
 
-    /// <summary>A mark from before the last stop is no request; one set while the service was stopped is.</summary>
-    [Fact]
-    public async Task AfterARestart_OnlyAMarkSetMeanwhile_IsActedOn()
-    {
-        Start();
-        await MarkAndWaitAsync("docs", PinMark.Free);
-        await MarkAndWaitAsync("other", PinMark.Free);
-        await StopAsync();
-        _logged.Clear();
-
-        Mark("other", PinMark.Keep);
-        Start();
-        ChangeSomethingIn("docs");
-        var acted = ActedOn("other");
-        ChangeSomethingIn("other");
-        await acted.WaitAsync(Timeout);
-        Assert.Equal(0, TimesActedOn("docs"));
-    }
-
     /// <summary>
-    /// The service stops when the first file of a folder was freed: the others
-    /// are at the first change in the folder after the next start. (A file that
-    /// was not sent, as a plain one, is freed once it is, by its own mark.)
+    /// "Free up space" is over once it was acted on: the folder has the mark no
+    /// more, so none that is made in it or moved there gets it from Windows, and
+    /// it can be asked for again. Its files that the server does not have stay.
     /// </summary>
     [Fact]
-    public async Task AMarkTheServiceStoppedOn_IsActedOnAgain_UntilItIsThrough()
+    public async Task AFolderThatWasFreed_IsAsAnyOther()
     {
-        string[] files = [At(@"docs\a.txt"), At(@"docs\sub\b.txt"), At(@"docs\sub\deep\c.txt")];
-        foreach (var file in files)
-        {
-            File.WriteAllText(file, "file");
-        }
-
-        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var stopped = new ManualResetEventSlim();
-        _atMessage = message =>
-        {
-            if (message.Contains("has changes that are not on the server yet", StringComparison.Ordinal))
-            {
-                first.TrySetResult();
-                stopped.Wait(Timeout);
-            }
-        };
-        var engine = Start();
-        Mark("docs", PinMark.Free);
-        await first.Task.WaitAsync(Timeout);
-        _engine = null;
-        await engine.DisposeAsync();
-        stopped.Set();
-        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
-        Assert.Single(files, HasOwnMark);
-
-        _atMessage = null;
-        engine = Start();
-        var acted = ActedOn("docs");
-        ChangeSomethingIn("docs");
-        await acted.WaitAsync(Timeout);
-        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
-        Assert.All(files, file => Assert.True(HasOwnMark(file), $"'{file}' was left out."));
-
-        // All through now: no request after the next start.
-        await StopAsync();
-        _logged.Clear();
-        Start();
-        ChangeSomethingIn("docs");
-        await MarkAndWaitAsync("other", PinMark.Free);
-        Assert.Equal(0, TimesActedOn("docs"));
-    }
-
-    /// <summary>Windows gives a folder the mark of the one it is made in or moved to: that is no request, and its files get none.</summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFolderThatIsNewInAMarkedOne_IsNotActedOn_UntilItIsMarkedItself(bool moved)
-    {
-        Start();
-        await MarkAndWaitAsync("docs", PinMark.Free);
-        if (moved)
-        {
-            Directory.Move(At("other"), At(@"docs\new"));
-        }
-        else
-        {
-            Directory.CreateDirectory(At(@"docs\new"));
-        }
-
-        Assert.True(HasOwnMark(At(@"docs\new")), "Windows did not give it the mark.");
-        var file = At(@"docs\new\file.txt");
+        var file = At(@"docs\sub\file.txt");
         File.WriteAllText(file, "file");
-        ChangeSomethingIn(@"docs\new");
-        Directory.CreateDirectory(At("next"));
-        await MarkAndWaitAsync("next", PinMark.Free); // at once: maybe before it is seen that it was made
-        Assert.Equal(0, TimesActedOn("docs/new"));
-        Assert.False(HasOwnMark(file));
+        var engine = Start();
+        await MarkAndWaitAsync("docs", Free);
+        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Directory.CreateDirectory(At(@"docs\new"));
+        Directory.Move(At("other"), At(@"docs\moved"));
+        Assert.DoesNotContain(new[] { At("docs"), At(@"docs\new"), At(@"docs\moved"), file }, HasOwnMark);
+        Assert.Equal("file", File.ReadAllText(file));
 
-        await MarkAndWaitAsync("docs/new", PinMark.Keep);
-        await MarkAndWaitAsync("docs/new", PinMark.Free);
-        Assert.Equal(2, TimesActedOn("docs/new"));
-    }
-
-    /// <summary>A new folder has not the mark of the one that had its name before: marked as that was, it is gone through.</summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ANewFolderUnderTheNameOfAMarkedOne_IsActedOn(bool renamed)
-    {
-        Start();
-        await MarkAndWaitAsync("other", PinMark.Free);
-        if (renamed)
-        {
-            Directory.Move(At("other"), At("aside"));
-            Directory.CreateDirectory(At("made"));
-            Directory.Move(At("made"), At("other"));
-        }
-        else
-        {
-            Directory.Delete(At("other"));
-            Directory.CreateDirectory(At("other"));
-        }
-
-        await MarkAndWaitAsync("docs", PinMark.Free); // what was done before is seen by then
-        await MarkAndWaitAsync("other", PinMark.Free);
-        Assert.Equal(2, TimesActedOn("other"));
+        await MarkAndWaitAsync("docs", Free);
+        Assert.Equal(2, TimesActedOn("docs"));
     }
 
     /// <summary>
