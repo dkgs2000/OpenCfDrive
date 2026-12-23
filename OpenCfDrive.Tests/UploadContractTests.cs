@@ -538,12 +538,14 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A delete that the server does not allow (403) is told and not tried
-    /// again: asking again would not change that. The file is not lost: the
-    /// server keeps it, and it comes back here.
+    /// A delete that the server does not do (403: not allowed; 409: a lock,
+    /// say) is told, and not tried again. The file is not lost: the server
+    /// keeps it, and it comes back here.
     /// </summary>
-    [SkippableFact]
-    public async Task ADeleteTheServerRefuses_IsTold_AndTheFileComesBack()
+    [SkippableTheory]
+    [InlineData(403)]
+    [InlineData(409)]
+    public async Task ADeleteTheServerRefuses_IsTold_AndTheFileComesBack(int answer)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -556,6 +558,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await sent.WaitAsync(Timeout);
 
+        server.RefusalStatus = answer;
         server.Refuses = "DELETE";
         var failed = drive.Next("Delete propagation failed for 'note.txt'");
         Run($"/c del \"{drive.PathOf("note.txt")}\"");
@@ -620,50 +623,6 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Run($"/c del \"{drive.PathOf("note.txt")}\"");
         await deleted.WaitAsync(Timeout);
         Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
-    }
-
-    /// <summary>
-    /// A delete that fails (here a 409; a lock, a server error) is told once,
-    /// and tried again until the server takes it. Meanwhile the server keeps the file, and it does
-    /// not come back here: the delete is still to be sent.
-    /// </summary>
-    [SkippableFact]
-    public async Task ADeleteThatFails_IsTold_AndTriedAgain()
-    {
-        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
-        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
-        using var env = RcloneTestEnvironment.Start();
-        using var server = new TamperingServer(env.WebDavUrl);
-        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
-        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
-        await drive.StartAsync();
-        var sent = drive.Next("Uploaded 'note.txt'");
-        File.WriteAllText(drive.PathOf("note.txt"), "first");
-        await sent.WaitAsync(Timeout);
-
-        server.RefusalStatus = 409;
-        server.Refuses = "DELETE";
-        var failed = drive.Next("Delete propagation failed for 'note.txt'");
-        Run($"/c del \"{drive.PathOf("note.txt")}\"");
-        await failed.WaitAsync(Timeout);
-        Assert.Single(drive.Problems);
-        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
-
-        // Refused again: logged, not told again, and nothing comes back here.
-        var again = drive.Next("Delete propagation failed for 'note.txt', again");
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await again.WaitAsync(Timeout);
-        Assert.Single(drive.Problems);
-        Assert.False(File.Exists(drive.PathOf("note.txt")));
-
-        server.Refuses = null;
-        var deleted = drive.Next("Deleted remote 'probe:note.txt'");
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await deleted.WaitAsync(Timeout);
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
-        Assert.Empty(Directory.GetFiles(drive.Root));
-        Assert.Equal(0, drive.Engine.Activity.Failing);
     }
 
     /// <summary>

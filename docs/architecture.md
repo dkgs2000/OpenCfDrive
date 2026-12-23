@@ -506,14 +506,12 @@ The invariants below spell out how.
   change it too; and S3 and the like have none. Nextcloud's server has a tag for
   it that changes with all that is below. Only listing the whole folder first
   would tell, which is not done: a folder deleted is a folder deleted.
-  A folder the server still has once it has answered is tried once more after
-  25 s (the connection may have broken, or the server still be at it), and then
-  given up, as it would take along what others put there since: that is told,
-  and it comes back here. Whether it is still there is looked up, whatever the
-  answer was: Apache answers 207,
-  which rclone takes for done, and where rclone deletes file by file (SFTP,
-  FTP, SMB) it does not say why one stayed. A file renamed and then
-  deleted is deleted under its old name, the one the server has.
+  A delete, of a folder or a file, is asked for once. If the server is there and
+  still has the item, whatever the reason, that is told, and it comes back here;
+  asked again later, it would take along what others put there since. Whether a
+  folder is still there is looked up also when the server says it is gone: Apache
+  answers 207 when it left files behind, which rclone takes for done. A file
+  renamed and then deleted is deleted under its old name, the one the server has.
 - **A rename that changes only the case of a name goes through a name of its
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
@@ -1181,15 +1179,15 @@ move exist on only some remotes, so they aren't used either.
     user is told once for each reason. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
-    whole drive is next read, within the hour. A rename or a delete
+    whole drive is next read, within the hour. A rename
     that fails is sent again the same way, after the same waits; until it
     goes, what is at or under its names waits too (an upload into a folder
     whose rename failed would make the old folder again on the server), and so
-    does a rename or delete of what is above a path held. Their waits are
-    their own: a delete of a file whose upload waits isn't held by that wait.
-    One the server forbids (403) is told and not tried again, as Nextcloud
+    does a rename or delete of what is above a path held. Its wait is its
+    own: a delete of a file whose upload waits isn't held by that wait.
+    A rename the server forbids (403) is told and not tried again, as Nextcloud
     does: asked again it would not change, and what is under it would wait
-    for good. The server keeps its item, and so does this PC: a deleted one
+    for good. Nor is a delete that failed, for whatever reason. The server keeps its item, and so does this PC: a deleted one
     comes back with the next listing, and a renamed one gets its old name
     back here at once. If it cannot (another item has that name by now, or a
     program has it open), a file that is all on this PC is sent under its

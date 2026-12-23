@@ -176,10 +176,9 @@ public sealed class FolderDeleteContractTests : IDisposable
 
     /// <summary>
     /// The server keeps the folder, whether it says so or not (207: Apache's
-    /// answer when it could not delete all of it). That is told once. Unless
-    /// it forbids it, it is asked once more; then the folder comes back here,
-    /// and it is not deleted there later: by then it can hold what others put
-    /// in it.
+    /// answer when it could not delete all of it). That is told once, the
+    /// folder comes back here, and it is not deleted there later: by then it
+    /// can hold what others put in it.
     /// </summary>
     [SkippableTheory]
     [InlineData(403)]
@@ -200,38 +199,11 @@ public sealed class FolderDeleteContractTests : IDisposable
         Cmd($"rd /s /q \"{drive.PathOf("docs")}\"");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await told.WaitAsync(Timeout);
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         server.Refuses = null;
         await SyncTwiceAsync(drive);
 
         Assert.True(OnServer("docs/sub/b.txt"));
         Assert.Contains("docs", LocalFolders(drive));
-        Assert.Single(drive.Problems);
-    }
-
-    /// <summary>The delete fails once (the connection broke, say), and goes with the next try.</summary>
-    [SkippableFact]
-    public async Task AFolderWhoseDeleteFailsOnce_GoesWithTheNextTry()
-    {
-        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
-        using var server = new TamperingServer(Url);
-        Put("docs/a.txt", "docs/sub/b.txt");
-        await using var drive = await StartAsync(server.Url);
-        Cmd($"dir /s /b \"{drive.Root}\"");
-        await SyncTwiceAsync(drive);
-
-        server.RefusalStatus = 409;
-        server.Refuses = "DELETE";
-        var told = drive.Next("Delete propagation failed for 'docs/'");
-        Cmd($"rd /s /q \"{drive.PathOf("docs")}\"");
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await told.WaitAsync(Timeout);
-        Assert.Equal([], LocalFolders(drive));
-        server.Refuses = null;
-        await SyncTwiceAsync(drive);
-
-        Assert.False(OnServer("docs"));
-        Assert.Equal([], LocalFolders(drive));
         Assert.Single(drive.Problems);
     }
 
