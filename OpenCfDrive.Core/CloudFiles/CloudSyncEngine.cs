@@ -2809,7 +2809,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Looking through the folder and deleting it lists each one in it. Told
         // as read by a program, they would be looked at on the server, which has
         // none of them, and that would have this one deleted again.
-        using var own = _reads?.LetGoUnder(record.LocalPath);
 
         if (IsEmptyFolderTheServerCannotKeep(record))
         {
@@ -4219,7 +4218,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var mark = PinMarks.Of(attributes);
         var isFolder = (attributes & FileAttributes.Directory) != 0;
-        if ((isFolder && _pinMarks?.Changed(localPath, mark) != true) || mark == PinMark.None)
+        if ((isFolder && _pinMarks?.Changed(localPath, mark) == null) || mark == PinMark.None)
         {
             return;
         }
@@ -4282,7 +4281,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private List<string> FilesOfMarked(string localFolder, PinMark mark)
     {
-        using var own = _reads?.LetGoUnder(localFolder);
         var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
         _log?.Invoke($"{(mark == PinMark.Keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
         return files;
@@ -4355,7 +4353,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // By its own mark (MarkSent), which it has not where only its
                 // folder was marked.
                 _log?.Invoke($"Free up space: '{relative}' has changes that are not on the server yet; it is freed once they are uploaded.");
-                if ((attributes & UnpinnedAttribute) == 0)
+                if ((attributes & UnpinnedAttribute) == 0 && localPath.Length == 0)
                 {
                     File.SetAttributes(localPath, attributes | UnpinnedAttribute);
                 }
