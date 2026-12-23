@@ -160,11 +160,11 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A folder deleted here goes file by file: the first that cannot be asked
-    /// for tells that the server is down, and the others are not asked for.
+    /// A folder deleted here is asked for once, not again and again while the
+    /// server is down, and goes with what is in it once that is back.
     /// </summary>
     [SkippableFact]
-    public async Task ADeletedFolder_IsNotAskedForFileByFile_AndGoesOnceTheServerIsBack()
+    public async Task ADeletedFolder_IsAskedForOnce_AndGoesOnceTheServerIsBack()
     {
         SkipIfUnavailable();
         using var env = RcloneTestEnvironment.Start();
@@ -185,7 +185,7 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         await offline.WaitAsync(Timeout);
         await StillDownAsync(drive);
         Assert.Empty(drive.Problems);
-        Assert.InRange(names.Sum(name => server.LookupsWhileDown($"/gone/{name}")), 0, 1);
+        Assert.InRange(server.LookupsWhileDown("/gone") + names.Sum(name => server.LookupsWhileDown($"/gone/{name}")), 0, 1);
 
         server.ComeBack();
         var deleted = drive.Next("Deleted remote folder");

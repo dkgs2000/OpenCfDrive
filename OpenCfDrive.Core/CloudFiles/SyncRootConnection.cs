@@ -17,6 +17,9 @@ public sealed class SyncRootConnection : IDisposable
 {
     private const int StatusSuccess = 0;
     private const int StatusUnsuccessful = unchecked((int)0xC0000001);
+
+    /// <summary>STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE: "The cloud operation was unsuccessful because network is unavailable".</summary>
+    private const int StatusNetworkUnavailable = unchecked((int)0xC000CF11);
     /// <summary>
     /// Bytes per TRANSFER_DATA call, and the most a hydration holds in memory.
     /// A multiple of 4 KiB, which every chunk but the last of a range must be.
@@ -944,10 +947,20 @@ public sealed class SyncRootConnection : IDisposable
             // Offline, or a listing that failed: a folder that was listed
             // before is marked populated again and shows what is already on
             // disk. What it keeps (downloaded files included) stays, and a new
-            // file can still be made in it. A folder never listed, or that has
-            // lost something since, shows what is local and stays unlisted, so
-            // opening it once the server answers lists it.
+            // file can still be made in it. One that has lost something since
+            // shows what is local and stays unlisted, so opening it once the
+            // server answers lists it. One with nothing here, never opened,
+            // is an error, as on a network drive, whatever kept it from being
+            // listed: shown empty, a program that moves it to another disk
+            // makes an empty copy and deletes this one, and with it all that
+            // is in it on the server.
             var populated = listed || fromDisk || IsListedRecently(directory);
+            if (!populated && !Directory.EnumerateFileSystemEntries(localDirectory).Any())
+            {
+                TransferPlaceholders(info, [], StatusNetworkUnavailable, populated: false);
+                return;
+            }
+
             TransferPlaceholders(info, entries, StatusSuccess, populated);
             // Only a slow one: Windows asks again at once for a folder left
             // unlisted, so quick ones come by the hundred.
@@ -986,10 +999,10 @@ public sealed class SyncRootConnection : IDisposable
     /// At most one remote listing per directory per reuse window. Callbacks
     /// inside the window return nothing new: whatever the last listing found
     /// was already transferred. A listing that fails also returns nothing, so
-    /// the shell shows the local entries (empty if there are none) instead of
-    /// an error; if the server could not be reached, the drive goes offline,
-    /// and until it answers again every listing shows what is local at once
-    /// (see ServerConnection). One still not done after ListingLimit returns
+    /// the shell shows the local entries, or an error if there are none and
+    /// the folder was never listed; if the server could not be reached, the
+    /// drive goes offline, and until it answers again every listing shows what
+    /// is local at once (see ServerConnection). One still not done after ListingLimit returns
     /// nothing too, and goes on: it fills the folder when it ends, and a
     /// request meanwhile waits for it instead of starting another.
     /// One the lister declines also returns nothing, and leaves the next
@@ -1043,7 +1056,7 @@ public sealed class SyncRootConnection : IDisposable
 
                         _log?.Invoke(
                             $"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: still being listed after " +
-                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC; the folder fills in when the listing ends.");
+                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC, or an error if that is nothing; the folder fills in when the listing ends.");
                         return ([], false, null, IsWholeOnDisk(directory));
                     case RunningListing.Outcome.HandedOut:
                         return ([], false, "handed out as it ended", IsWholeOnDisk(directory));

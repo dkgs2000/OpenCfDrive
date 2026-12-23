@@ -273,8 +273,11 @@ The invariants below spell out how.
     which Windows reports as a change there. So the one above goes first.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
-  what is already local, so nothing local is deleted; a folder never opened
-  shows empty and stays unlisted, so it is listed once the server answers.
+  what is already local, so nothing local is deleted. A folder with nothing
+  here, never opened, is an error (0x80070184, no network), as on a network
+  drive, and stays unlisted, so it is listed once the server answers. Not
+  shown empty: a program that moves it to another disk would make an empty
+  copy and delete this one, and the server's with it.
 - **A slow server is not one that is gone** (`ServerConnection.RunAsync`;
   issue #33, a folder of 10,000 files that opened empty). A listing with no
   answer after 10 s has the server checked, as Nextcloud's
@@ -287,8 +290,9 @@ The invariants below spell out how.
   An answer: the listing is waited for, up to 5 min from its start
   (Nextcloud's network timeout), in the background sync and for a folder
   Windows opens alike. Windows' request waits 50 s of that (Windows gives up
-  at 60 s); past it the folder shows what is local for now, and the listing
-  goes on: when it ends, what it found is handed out as placeholders and the
+  at 60 s); past it the folder shows what is local for now (an error, if it
+  was never opened and has nothing here), and the listing goes on: when it
+  ends, what it found is handed out as placeholders and the
   folder is marked fully populated, so it opens with them. Explorer is then
   told the folder changed (`ShellNotify`, `SHCNE_UPDATEDIR`): placeholders
   made outside a request from Windows raise no change it sees, so a window
@@ -321,9 +325,9 @@ The invariants below spell out how.
   reach the server (no answer, or a failure, and a check that fails too; no
   connection to rclone; or rclone's own network error) puts the drive offline
   (`ServerConnection`).
-  Until the server answers again, a folder never opened shows what is local
-  at once instead of waiting for the server, an online-only file fails to
-  open at once, as in Nextcloud, and nothing made here is lost: the runs send
+  Until the server answers again, a folder never opened and an online-only
+  file fail to open at once instead of waiting for the server, as a file does
+  in Nextcloud, and nothing made here is lost: the runs send
   nothing and every local change waits, deletes and renames in the store's
   journal (`PendingChanges`, so they survive a restart, like Nextcloud's
   journal), with the items they change left alone by listings meanwhile. The
@@ -482,18 +486,34 @@ The invariants below spell out how.
   - Two become one (a rename of what was renamed, a delete of what was
     renamed, a delete inside a folder that is deleted) only if nothing
     between them has to do with any of their names.
-  - One that fails, or waits for its next try, holds every name it went
-    through, and with them all later ones that have to do with those.
+  - A rename that fails, or waits for its next try, holds every name it went
+    through, and with them all later ones that have to do with those. A delete
+    that fails is over (it is asked for once) and holds nothing.
   - `LocalChangePlannerTests.WhateverIsDone_TheServerEndsAsTheDrive` tries it
     on thousands of random histories, with failures and runs in between: the
     server must end up as the drive, and no step may write over or delete
     what it was not meant for.
 - **A folder deleted with what is inside is one delete,** whatever was
-  reported inside it and in whichever order. The run deletes the files this
-  client knows in it, then removes the server folder only if it is empty
-  (`operations/rmdirs`), so files added on the server that this client never
-  listed survive. A file renamed and then deleted is deleted under its old
-  name, the one the server has.
+  reported inside it and in whichever order, on the server too
+  (`operations/purge`), as in Nextcloud and OneDrive. It goes with all that is
+  in it there: also what another device changed or added since, and what this
+  client never listed. Only the folder itself is looked at first: a file that
+  has its name by now stays, and so does a folder of that name with something
+  in it that this client never knew the server to have.
+  Deleted while offline, the folder goes as it is on the server by the time
+  that answers, so with what others put in it meanwhile. Its time can't tell of
+  that: on a plain server (a disk behind WebDAV or SFTP) it changes only when
+  something directly in the folder is added, removed or renamed, not when a file
+  in it is edited or something changes in a subfolder; this PC's own uploads
+  change it too; and S3 and the like have none. Nextcloud's server has a tag for
+  it that changes with all that is below. Only listing the whole folder first
+  would tell, which is not done: a folder deleted is a folder deleted.
+  A delete, of a folder or a file, is asked for once. If the server is there and
+  still has the item, whatever the reason, that is told, and it comes back here;
+  asked again later, it would take along what others put there since. Whether a
+  folder is still there is looked up also when the server says it is gone: Apache
+  answers 207 when it left files behind, which rclone takes for done. A file
+  renamed and then deleted is deleted under its old name, the one the server has.
 - **A rename that changes only the case of a name goes through a name of its
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
@@ -848,6 +868,7 @@ the path holds once it is made (`After`):
 |---|---|---|---|
 | Upload | the file | the version last seen, nothing, or the beginning of the version sent, left by a try that broke off | the version sent |
 | Delete | the file | the version last seen | nothing |
+| Delete a folder | the folder | a folder, whatever is in it | nothing |
 | Rename or move | the new name | nothing; for a file moved over another here, also the version last seen there | the version last seen, or a folder |
 | | the old name | a file or a folder (the server refuses otherwise) | nothing |
 | New folder | the folder | no file | a folder |
@@ -866,7 +887,8 @@ the path holds once it is made (`After`):
    | Conflict | What happens |
    |---|---|
    | Upload over a version not seen here | Both are kept: this PC's becomes a conflict copy, the server's takes the name ([Putting the server's version in place](#putting-the-servers-version-in-place)). |
-   | Delete of a file changed on the server | The server's version is kept and comes back. |
+   | Delete of a file changed on the server | The server's version is kept and comes back. In a folder that is deleted, it goes with the folder. |
+   | Delete of a folder where the server has a file by now | The file is kept and comes here. |
    | Rename onto a name taken on the server by something this client did not see there | The moved item takes a conflict name (`a (conflicted copy …).txt`), here and on the server. Nothing is overwritten. |
    | Rename whose source is gone from the server | The rename is recorded; the server's delete comes through the next listing. |
    | New folder where the server has a file | The local folder takes a conflict name and is sent under it. |
@@ -876,7 +898,8 @@ the path holds once it is made (`After`):
    the server's) is looked at again and sent again, twice at most. Any other
    failure is looked at once: made after all (the answer was lost), a
    conflict, or nothing changed, and then the failure stands and the step is
-   tried again later (`UploadRetries`). An unreachable server isn't looked at:
+   tried again later (`UploadRetries`), except a delete, which is told and over.
+   An unreachable server isn't looked at:
    the run stops and the drive is offline.
    For an upload, "the version sent" is the file as the upload opened it, not
    whatever is at the path by then: it can be renamed, deleted or saved over
@@ -904,11 +927,11 @@ the path holds once it is made (`After`):
    as another version. After a failure, a change made in part stays failed
    and is finished by the next try.
 
-A move has no time limit while rclone answers, as an upload (below): a folder
-moved file by file can take long, and broken off by a timeout it would be left
+A move or a folder's delete has no time limit while rclone answers, as an
+upload (below): a folder moved file by file can take long, and broken off by a timeout it would be left
 half way.
 
-A failed rename or delete holds back what is at or under the names it went
+A failed rename holds back what is at or under the names it went
 through for that run: an upload into a folder whose rename failed would
 recreate the old folder on the server.
 
@@ -1153,15 +1176,15 @@ move exist on only some remotes, so they aren't used either.
     user is told once for each reason. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
-    whole drive is next read, within the hour. A rename or a delete
+    whole drive is next read, within the hour. A rename
     that fails is sent again the same way, after the same waits; until it
     goes, what is at or under its names waits too (an upload into a folder
     whose rename failed would make the old folder again on the server), and so
-    does a rename or delete of what is above a path held. Their waits are
-    their own: a delete of a file whose upload waits isn't held by that wait.
-    One the server forbids (403) is told and not tried again, as Nextcloud
+    does a rename or delete of what is above a path held. Its wait is its
+    own: a delete of a file whose upload waits isn't held by that wait.
+    A rename the server forbids (403) is told and not tried again, as Nextcloud
     does: asked again it would not change, and what is under it would wait
-    for good. The server keeps its item, and so does this PC: a deleted one
+    for good. Nor is a delete that failed, for whatever reason. The server keeps its item, and so does this PC: a deleted one
     comes back with the next listing, and a renamed one gets its old name
     back here at once. If it cannot (another item has that name by now, or a
     program has it open), a file that is all on this PC is sent under its

@@ -248,7 +248,7 @@ Explorer does, and expects the local side to match:
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the
-  drive offline, that folder is empty, and back online (using the drive checks
+  drive offline, that folder is an error, and back online (using the drive checks
   the server) it lists the server
 - content hashes, where the server keeps them (S3 here; the WebDAV server
   keeps none, so the same scenarios check the fallback): both sides making the
@@ -260,7 +260,7 @@ Explorer does, and expects the local side to match:
 - a slow server (WebDAV and S3, through the proxy): a folder whose listing
   goes past 10 s has the server checked. It answers, so the listing is waited
   for, the folder opens with its files, and the drive stays online. Past
-  Windows' wait (50 s) the folder opens empty and the listing goes on; when
+  Windows' wait (50 s) the folder is an error and the listing goes on; when
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 

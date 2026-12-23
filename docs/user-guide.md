@@ -296,7 +296,8 @@ or a tunnel (such as Cloudflare's) that still answers with an error, and for a
 server that refuses everything, for example after its password changed. While
 it's offline:
 
-- folders show what is already on this computer;
+- folders you opened before show what is already on this computer, and one you
+  never opened gives an error, because what is in it isn't known here;
 - files you downloaded open as usual, and files that were never downloaded
   can't be opened;
 - edits, new files, new folders, deletes and renames are kept, even across a
@@ -319,6 +320,7 @@ copy changed in the meantime. In that case:
 | deleted | edited, not sent yet | Your file is kept and uploaded again. |
 | folder deleted | files inside edited, not sent yet | Those files and their folders are kept and uploaded again. Everything else in the folder is removed. |
 | changed | deleted | Your delete isn't sent, and the server's version comes back. |
+| files inside changed or added | folder deleted | The folder is deleted on the server with everything in it. |
 | a new file | a different new file at the same path | Both are kept, yours as a conflict copy. Files with the same content hash, or the same size and time, count as the same file. (On a remote that can't set file times, such as plain WebDAV, the times never match.) |
 | unchanged | a file moved or renamed over another one (**Replace the file in the destination**) | Not a conflict: the server's file is replaced too. |
 | changed, or a new file or folder at the name | a file or folder renamed or moved to that name | Both are kept. Yours takes a conflict name (`name (conflicted copy …).ext`), here and on the server, and the server's keeps the name. |
@@ -341,10 +343,10 @@ To settle it, look at both versions, and then:
 The copy is on the server too, so other devices see it, and settling it on one
 settles it on all.
 
-When the server doesn't allow a rename, a move or a delete (a folder you can
-only read there, say), the app tells you, and the item goes back to where it
-was: a renamed or moved one at once, a deleted one with the next look at the
-folder.
+When the server doesn't allow a rename or a move (a folder you can only read
+there, say), the app tells you, and the item goes back to where it was. When a
+delete fails on the server, for whatever reason, the app tells you once and
+doesn't try again: the item comes back with the next look at the folder.
 
 Where the remote keeps content hashes (S3, Google Drive, OneDrive, Dropbox, B2
 and others), OpenCfDrive uses them to tell whether a file really changed. On
@@ -442,7 +444,13 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 - **Names Windows can't use.** Other systems allow names that Windows doesn't,
   for example with a `?` or `:` in them, or a dot or space at the end. Such
   files and folders are left out of the drive, with an error that names them,
-  and stay on the server as they are. Rename them there to see them here.
+  and stay on the server as they are. Rename them there to see them here. If
+  you delete the folder they are in, they go with it.
+- **Deleting a folder** deletes everything in it on the server, also what this
+  computer never showed. If you delete it while offline, it's deleted once
+  you're back online, with everything others put in it in the meantime. On
+  Backblaze B2 that includes the old versions B2 keeps of those files. On SFTP
+  a link to another folder is followed: the files it points to are deleted too.
 - **"Being used by another process."** A program that opens a file at the
   exact moment OpenCfDrive applies a server change to it can see this error.
   Opening the file again works.

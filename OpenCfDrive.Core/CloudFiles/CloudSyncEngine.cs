@@ -1304,7 +1304,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void TouchFolderOf(string localPath)
     {
         var relative = Path.IsPathRooted(localPath) ? RelativeOf(localPath) : localPath.Replace('\\', '/');
-        if (relative.StartsWith("..", StringComparison.Ordinal))
+        if (IsOutside(relative))
         {
             return;
         }
@@ -1361,12 +1361,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// were made (a folder's delete as one), new folders (parents first), then
     /// uploads, a few at a time. Offline nothing is sent and everything waits;
     /// a server that stops answering midway stops the run, and what is left
-    /// waits for the next one. A step that fails otherwise is tried again
-    /// later, each time after a longer wait (<see cref="UploadRetries"/>). A
-    /// move or delete keeps its changes meanwhile (the journal keeps them
-    /// across a restart), and what is at or under its names waits with it:
-    /// sent before it, an upload there would go to the old place, or be
-    /// deleted by it.
+    /// waits for the next one. A delete that fails otherwise is over; another
+    /// step is tried again later, each time after a longer wait
+    /// (<see cref="UploadRetries"/>). A move keeps its changes meanwhile (the
+    /// journal keeps them across a restart), and what is at or under its names
+    /// waits with it: sent before it, an upload there would go to the old place.
     /// </summary>
     private async Task SendLocalChangesAsync(CancellationToken cancellationToken)
     {
@@ -1727,8 +1726,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// One step of the plan. Its changes are done with once it has run, or
-    /// failed for any reason but an unreachable server; a move or delete that
-    /// failed keeps them, and is tried again after its wait. A failure is
+    /// failed for any reason but an unreachable server; a move that failed
+    /// keeps them, and is tried again after its wait. A failure is
     /// shown on the file (except while offline, when it is still waiting to
     /// upload). True when it ran.
     /// </summary>
@@ -1789,11 +1788,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // A rename or delete the server does not allow is given up: asked
-            // again, it would hold what is under it for good. The server
-            // keeps its item, and so does this PC (see UndoMoveHere; a
-            // deleted one comes back). Anything else is tried again after
-            // its wait.
+            // A rename the server does not allow is given up: asked again, it
+            // would hold what is under it for good. So is any delete that
+            // failed. The server keeps its item, and so does this PC (see
+            // UndoMoveHere; a deleted one comes back). Anything else is tried
+            // again after its wait.
             var givenUp = ex is GivenUpException;
 
             // Told once; a later try that fails the same way is only logged.
@@ -1818,7 +1817,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             else if (waitsAt is not null)
             {
                 _stepRetries.Forget(waitsAt);
-                _log?.Invoke($"The server does not allow it: '{RelativeOf(waitsAt)}' is not tried again.");
+                _log?.Invoke($"The server keeps it: '{RelativeOf(waitsAt)}' is not tried again.");
             }
 
             done = waitsAt is null || givenUp;
@@ -2139,7 +2138,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var path in change.NewLocalPath is null ? [change.LocalPath] : new[] { change.LocalPath, change.NewLocalPath })
             {
                 var relative = RelativeOf(path);
-                if (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+                if (!IsOutside(relative))
                 {
                     // The item itself, in case it is a folder, and every folder above it.
                     AddWithParents(local, relative);
@@ -4110,7 +4109,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return (relative, record, isDirectory || record?.IsDirectory == true || _store.GetTree(relative).Count > 0);
     }
 
-    /// <summary>Deletes a file or folder on the server, and forgets it here.</summary>
+    /// <summary>
+    /// Deletes a file or folder on the server, and forgets it here. Asked for
+    /// once: a server that is there and does not do it, whatever the reason,
+    /// is not asked again. That is told, and the item comes back here. (One
+    /// that is not there was not asked: the delete waits for it.)
+    /// </summary>
     private async Task HandleRemoteDeleteAsync(PlannedDelete delete)
     {
         var (relative, record, isDirectory) = OnServer(delete.LocalPath, delete.IsDirectory);
@@ -4119,20 +4123,33 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return; // the local delete came from the server in the first place
         }
 
+        Exception? failed = null;
         try
         {
-            if (isDirectory)
-            {
-                await DeleteRemoteDirectoryAsync(relative).ConfigureAwait(false);
-            }
-            else
-            {
-                await DeleteRemoteFileAsync(relative, record).ConfigureAwait(false);
-            }
+            await AskServerAsync(
+                () => isDirectory ? DeleteRemoteDirectoryAsync(relative) : DeleteRemoteFileAsync(relative, record),
+                _stopping.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (UploadRetries.IsForbidden(ex.Message))
+        catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
         {
-            throw new GivenUpException(ex); // the server keeps it, and it comes back here
+            failed = ex;
+        }
+
+        // What the server still has comes back here with the next listing. A
+        // file's row stays then: one saved under its name meanwhile is sent
+        // over that version, and is no conflict with it.
+        if (isDirectory)
+        {
+            _store.DeleteTree(relative);
+        }
+        else if (record is not null && failed is null)
+        {
+            _store.DeleteByRemotePath(record.RemotePath);
+        }
+
+        if (failed is not null)
+        {
+            throw new GivenUpException(failed);
         }
     }
 
@@ -4141,28 +4158,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// this client last saw goes. A version the server got since (from
     /// another device), or a file at a path this client never had, stays,
     /// and comes back here with the next listing (Nextcloud restores it too,
-    /// rather than lose the change). The row goes once the server has
-    /// answered, so a delete tried again still knows what it may delete.
+    /// rather than lose the change).
     /// </summary>
     private async Task DeleteRemoteFileAsync(string relative, FileRecord? record)
     {
         var (fs, remoteFile) = ResolveRemoteFile(relative);
-        ServerChangeResult result;
-        try
-        {
-            result = await Guarded.MakeAsync(new ServerChange(
-                $"'{relative}'",
-                [new Guard(relative, Before: Expect.Row(record), After: Expect.Nothing)],
-                cancellationToken => Rc.TryDeleteFileAsync(fs, remoteFile, cancellationToken))).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (record is not null && UploadRetries.IsForbidden(ex.Message))
-        {
-            // The server does not let it go: it keeps the file, which comes
-            // back here with the next listing.
-            _store.DeleteByRemotePath(record.RemotePath);
-            throw;
-        }
-
+        var result = await Guarded.MakeAsync(new ServerChange(
+            $"'{relative}'",
+            [new Guard(relative, Before: Expect.Row(record), After: Expect.Nothing)],
+            cancellationToken => Rc.TryDeleteFileAsync(fs, remoteFile, cancellationToken))).ConfigureAwait(false);
         switch (result.Outcome)
         {
             case ServerChangeOutcome.Conflict:
@@ -4175,66 +4179,46 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _log?.Invoke($"Deleted remote '{fs}{remoteFile}'.");
                 break;
         }
-
-        if (record is not null)
-        {
-            _store.DeleteByRemotePath(record.RemotePath);
-        }
     }
 
     /// <summary>
-    /// A folder deleted locally: deletes the files this client knows under
-    /// it, each as <see cref="DeleteRemoteFileAsync"/> does, then removes the
-    /// remote folder only if it is empty. A file the server got since, or one
-    /// this client never listed, survives, together with its folder; the next
-    /// listing brings the folder back with it. A file that could not be
-    /// deleted keeps its row, and the step fails once the rest are done: it
-    /// is tried again later.
+    /// A folder deleted here is deleted on the server with all that is in it,
+    /// as Nextcloud and OneDrive do: also what another device changed or added
+    /// there since, and what this client never listed. Only the folder itself
+    /// is looked at first: a file that has its name by now is not it, and
+    /// stays. Nor is a folder of that name that this client never knew the
+    /// server to have (one made here and deleted before it was sent): that is
+    /// removed only if it is empty. (One that it has, and nobody opened here,
+    /// does go: Explorer deletes it without asking what is in it.)
+    /// Whether it is gone is looked up also when the server says so: Apache
+    /// says yes to a delete that left files behind.
     /// </summary>
     private async Task DeleteRemoteDirectoryAsync(string relativeDirectory)
     {
         var (fs, remoteDirectory) = ResolveRemoteFile(relativeDirectory);
-
-        // One file must not stop the rest. One that failed keeps its row,
-        // and the folder's delete is tried again; one the server does not let
-        // go (403) stays there, and comes back with its folder. The first that
-        // fails has the server checked: if that is down, none is asked for
-        // after it.
-        Exception? failed = null, forbidden = null;
-        foreach (var row in _store.GetTree(relativeDirectory).Where(r => !r.IsDirectory))
+        if (_store.GetTree(relativeDirectory).Count == 0)
         {
-            Task DeleteAsync() => DeleteRemoteFileAsync(row.RemotePath, row);
-            try
+            await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
+            return;
+        }
+
+        var result = await Guarded.MakeAsync(new ServerChange(
+            $"'{relativeDirectory}/'",
+            [new Guard(relativeDirectory, Before: Expect.Folder, After: Expect.Nothing)],
+            async cancellationToken =>
             {
-                await (failed is null && forbidden is null ? AskServerAsync(DeleteAsync, _stopping.Token) : DeleteAsync()).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
-            {
-                _log?.Invoke($"Deleting '{row.RemotePath}' on the server failed: {ex.Message}");
-                if (UploadRetries.IsForbidden(ex.Message))
+                await Rc.DeleteDirectoryAsync(fs, remoteDirectory, cancellationToken).ConfigureAwait(false);
+                if (await Rc.StatAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false) is { IsDirectory: true })
                 {
-                    forbidden ??= ex;
+                    throw new InvalidOperationException("The server did not delete everything in it.");
                 }
-                else
-                {
-                    failed ??= ex;
-                }
-            }
-        }
-
-        if (failed is not null)
+            })).ConfigureAwait(false);
+        _log?.Invoke(result.Outcome switch
         {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
-        }
-
-        _store.DeleteTree(relativeDirectory);
-        await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
-
-        _log?.Invoke($"Deleted remote folder '{fs}{remoteDirectory}' (only if it held nothing this client has not seen).");
-        if (forbidden is not null)
-        {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(forbidden);
-        }
+            ServerChangeOutcome.Conflict => $"'{relativeDirectory}/' was deleted here, but the server has a file of that name: it is kept and comes back.",
+            ServerChangeOutcome.AlreadyMade => $"'{relativeDirectory}/' was deleted here, and the server has nothing there already.",
+            _ => $"Deleted remote folder '{fs}{remoteDirectory}' with all that was in it.",
+        });
     }
 
     /// <summary>
@@ -4255,7 +4239,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task<bool> RenameRemoteAsync(PlannedMove move)
     {
         var newRelative = ServerPathFor(move.NewLocalPath);
-        if (newRelative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(newRelative))
+        if (IsOutside(newRelative))
         {
             await HandleRemoteDeleteAsync(new PlannedDelete(move.OldLocalPath, move.IsDirectory, move.From)).ConfigureAwait(false);
             return true;
@@ -4358,7 +4342,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
-    /// <summary>What the server does not allow and is not asked again: this PC has settled for what the server keeps.</summary>
+    /// <summary>What the server did not do and is not asked again: this PC has settled for what the server keeps.</summary>
     private sealed class GivenUpException(Exception refused) : Exception(refused.Message, refused);
 
     /// <summary>
@@ -4654,6 +4638,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     private string RelativeOf(string localPath) =>
         Path.GetRelativePath(_syncRootPath, localPath).Replace('\\', '/');
+
+    /// <summary>Whether a path made relative to the drive is not in it. A name may start with dots itself.</summary>
+    private static bool IsOutside(string relative) =>
+        relative == ".." || relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative);
 
     /// <summary>
     /// Where something the server does not have yet goes: into the folder as
