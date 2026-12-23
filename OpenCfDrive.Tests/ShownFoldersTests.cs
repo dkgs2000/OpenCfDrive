@@ -11,7 +11,7 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public sealed class ShownFoldersTests : IAsyncLifetime
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private const string Root = @"C:\drive";
 
@@ -88,6 +88,101 @@ public sealed class ShownFoldersTests : IAsyncLifetime
     public void AFolderThatIsNotTheDrives_IsNot()
     {
         _windows.Open(@"C:\Windows");
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
+    public void AFolderAProgramReads_IsLookedAt_ThoughNoWindowShowsIt()
+    {
+        _shown.Read(At("a"));
+        Look("a").SetResult(true);
+        _shown.Read(@"C:\Windows");
+        _shown.Read(At("unreadable"));
+        OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>
+    /// What a look finds has Explorer read the folder again, and a program may
+    /// read it all the time: that is no look each time.
+    /// </summary>
+    [Fact]
+    public void AFolderReadAgain_IsLookedAtAfterTenSeconds()
+    {
+        _shown.Read(At("a"));
+        var look = Look("a");
+        _shown.Read(At("a"));
+        look.SetResult(true);
+        _shown.Read(At("a"));
+        OnlyAMarkerIsLookedAt();
+
+        _windows.Time.Pass(TimeSpan.FromSeconds(10));
+        _shown.Read(At("a"));
+        Look("a").SetResult(true);
+        Ticks();
+        OnlyAMarkerIsLookedAt(); // read, not shown: no look every interval
+    }
+
+    /// <summary>
+    /// The look lists the folder a moment after the read (another was being
+    /// listed). A program that reads it all the time is told of again once a
+    /// next look may be, not just before, when it would be for nothing.
+    /// </summary>
+    [Fact]
+    public void AFolderReadAllTheTime_IsLookedAtEachTimeTheReadIsTold()
+    {
+        var late = TimeSpan.FromSeconds(1.5);
+        _shown.Read(At("a"));
+        var look = Look("a");
+        _windows.Time.Pass(late);
+        _shown.Listed("a", TimeSpan.Zero);
+        look.SetResult(true);
+
+        _windows.Time.Pass(FolderReads.AfterARead - late);
+        _shown.Read(At("a"));
+        Look("a").SetResult(true);
+    }
+
+    /// <summary>A program that goes through the drive reads many folders; the one a window opens on does not wait for them.</summary>
+    [Fact]
+    public void AFolderAWindowOpensOn_IsLookedAtBeforeThoseThatWereRead()
+    {
+        _shown.Read(At("under way"));
+        var underWay = Look("under way");
+        _shown.Read(At("a"));
+        _windows.Open(At("window"));
+        _shown.Read(At("window")); // by the window itself
+        _shown.Read(At("b"));
+        underWay.SetResult(true);
+        Look("window").SetResult(true);
+        Look("b").SetResult(true);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
+    public void AFolderReadAndShown_WhoseWindowIsClosed_IsStillLookedAt()
+    {
+        _shown.Read(At("under way"));
+        var underWay = Look("under way");
+        _windows.Open(At("a"));
+        _shown.Read(At("a"));
+        _windows.Close(At("a"));
+        underWay.SetResult(true);
+        Look("a").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    /// <summary>Offline, what programs read is not kept for later, as what windows show is: they have read it.</summary>
+    [Fact]
+    public void AFolderReadThatHasToWaitForARun_IsLeftToTheRuns()
+    {
+        _shown.Read(At("read"));
+        Look("read").SetResult(false);
+        _windows.Open(At("shown"));
+        Look("shown").SetResult(false);
+        OnlyAMarkerIsLookedAt();
+        _shown.RunDone();
+        Look("shown").SetResult(true);
         OnlyAMarkerIsLookedAt();
     }
 

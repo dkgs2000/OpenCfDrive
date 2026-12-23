@@ -38,6 +38,8 @@ public class LocalChangePlannerTests
         public string? NameOf(string localPath) =>
             Path.GetFileName(_items.Keys.FirstOrDefault(path => LocalChanges.Same(path, localPath)));
 
+        public bool Has(long fileId) => _items.Values.Any(item => item.FileId == fileId);
+
         public bool IsHydrating(string localPath) => Hydrating.Contains(localPath);
 
         public bool IsOwnWrite(string localPath) => OwnWrites.Contains(localPath);
@@ -65,6 +67,372 @@ public class LocalChangePlannerTests
         items.Length <= 1
             ? [items]
             : items.SelectMany((item, index) => Orders(items.Where((_, i) => i != index).ToArray()).Select(rest => rest.Prepend(item).ToArray()));
+
+    /// <summary>
+    /// Explorer deletes the files of a folder, then tries the folders, the
+    /// outer one first: those that still had a folder in them stay, empty.
+    /// </summary>
+    [Fact]
+    public void FoldersExplorerTriedBeforeTheFoldersInThem_AreLeftBehind_InnermostFirst()
+    {
+        var changes = InOrder(
+            Deleted("repo/a.txt", 11), Deleted("repo/sub/deep/b.txt", 12),
+            Deleted("repo/", 1), Deleted("repo/other/", 2), Deleted("repo/sub/", 3), Deleted("repo/sub/deep/", 4));
+        Assert.Equal(["repo/sub/", "repo/"], LeftBehind(changes).Select(c => c.RemotePath));
+
+        // Deleted from the inside out, as others do, none is.
+        Assert.Empty(LeftBehind(InOrder(
+            Deleted("repo/sub/b.txt", 12), Deleted("repo/sub/", 3), Deleted("repo/a.txt", 11), Deleted("repo/", 1))));
+    }
+
+    /// <summary>
+    /// What was deleted in a folder may be sent before the folder is empty: it
+    /// is known from then on. Until a file goes from it, which says it had some.
+    /// </summary>
+    [Fact]
+    public void AFolderKnownToBeLeftBehind_StaysSo_UntilAFileGoesFromIt()
+    {
+        var folder = Deleted("docs/", 1);
+        Assert.Empty(LeftBehind(InOrder(folder)));
+        Assert.Single(LeftBehind(InOrder(folder), known: true));
+        Assert.Empty(LeftBehind(InOrder(folder, Deleted("docs/a.txt", 11)), known: true));
+        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt")), known: true));
+        Assert.Empty(LeftBehind(InOrder(folder, Renamed("docs/a.txt", "a.txt"), Deleted("docs/sub/", 2))));
+    }
+
+    /// <summary>
+    /// <c>rd docs</c> is refused, <c>del docs\a.txt</c> is sent, and <c>rd docs\sub</c>
+    /// comes after that: the folder had a file when it was tried, and stays.
+    /// </summary>
+    [Fact]
+    public void AFolderThatHadAFileWhenItWasTried_IsNotLeftBehind_OnceThatIsSentEither()
+    {
+        var known = new Dictionary<long, bool>();
+        var (folder, file, sub) = (Deleted("docs/", 1), Deleted("docs/a.txt", 11), Deleted("docs/sub/", 2));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder, file), known));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder), known));
+        Assert.Empty(LocalChangePlanner.LeftBehind(InOrder(folder, sub), known));
+
+        // Nothing is kept of a delete that is done with.
+        LocalChangePlanner.LeftBehind([], known);
+        Assert.Empty(known);
+    }
+
+    /// <param name="known">What an earlier run found out about the first of them.</param>
+    private static IReadOnlyList<LocalChange> LeftBehind(List<LocalChange> changes, bool? known = null) =>
+        LocalChangePlanner.LeftBehind(changes, known is { } was ? new Dictionary<long, bool> { [1] = was } : []);
+
+    /// <summary>A program tried to remove a folder that still had files, and then deleted those: the folder itself was refused, and stays.</summary>
+    [Fact]
+    public void AFolderThatHadFilesWhenItWasTried_IsNotLeftBehind()
+    {
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/a.txt", 11))));
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/a.txt", 11), Deleted("docs/sub/", 2))));
+        Assert.Empty(LeftBehind(InOrder(Deleted("docs/", 1), Deleted("docs/sub/", 2), Deleted("docs/a.txt", 11))));
+    }
+
+    /// <summary>A first delete of the folder was refused; then Explorer deletes it. It is the last try that counts.</summary>
+    [Fact]
+    public void AFolderTriedAgain_OnceItsFilesAreGone_IsLeftBehind()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        var known = new Dictionary<long, bool>();
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        Assert.Empty(LocalChangePlanner.LeftBehind(changes.Pending(), known));
+        changes.Deleted(Local("docs/a.txt"), "docs/a.txt", 11, isDirectory: false);
+        Assert.Empty(LocalChangePlanner.LeftBehind(changes.Pending(), known));
+
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+        Assert.Equal("docs/", Assert.Single(LocalChangePlanner.LeftBehind(changes.Pending(), known)).RemotePath);
+        Assert.Equal(["docs/a.txt", "docs/", "docs/sub/"], changes.Pending().Select(c => c.RemotePath));
+
+        // Also after a restart, and nothing is left in the journal of the first try.
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        Assert.Equal(["docs/a.txt", "docs/", "docs/sub/"], restarted.Pending().Select(c => c.RemotePath));
+        Assert.Single(LocalChangePlanner.LeftBehind(restarted.Pending(), new Dictionary<long, bool>()));
+
+        restarted.Complete(restarted.Pending());
+        Assert.Empty(temp.Store.GetPendingChanges());
+    }
+
+    /// <summary>
+    /// A folder is deleted, another one is renamed to its name and deleted too:
+    /// each delete has its place, also after a restart.
+    /// </summary>
+    [Fact]
+    public void TwoFoldersDeletedUnderOneName_AreBothKept()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Renamed(Local("papers"), Local("docs"), "papers/", null, 2);
+        changes.Deleted(Local("docs"), "docs/", 2, isDirectory: true);
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        foreach (var pending in new[] { changes.Pending(), restarted.Pending() })
+        {
+            Assert.Equal([LocalChangeKind.Deleted, LocalChangeKind.Renamed, LocalChangeKind.Deleted], pending.Select(c => c.Kind));
+            var plan = LocalChangePlanner.Plan(pending, new Drive(), DateTimeOffset.UtcNow);
+            Assert.Equal([Local("docs"), Local("papers")], plan.Steps.Cast<PlannedDelete>().Select(d => d.LocalPath));
+        }
+    }
+
+    /// <summary>
+    /// A folder is refused, something is moved out of it, and it is deleted:
+    /// on the server the move comes first too, or what was moved would go with
+    /// the folder.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhatWasMovedOutOfAFolder_BetweenTwoTriesToDeleteIt_IsMovedFirst(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Renamed(Local("docs/keep"), Local("keep"), "docs/keep/", null, 3);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+        if (restarted)
+        {
+            changes = new LocalChanges(temp.Store);
+            changes.LoadJournal();
+        }
+
+        var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("keep", fileId: 3), DateTimeOffset.UtcNow);
+        Assert.Equal(Local("docs/keep"), Assert.IsType<PlannedMove>(plan.Steps[0]).OldLocalPath);
+        Assert.Equal(Local("docs"), Assert.IsType<PlannedDelete>(plan.Steps[1]).LocalPath);
+        Assert.Equal(2, plan.Steps.Count);
+    }
+
+    /// <summary>
+    /// A delete is refused (a folder that is not empty, a file that is read
+    /// only), and the item is renamed after that: it is renamed on the server,
+    /// not deleted there. Also where the service stops in between.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void WhatWasRenamed_AfterItsDeleteWasRefused_IsNotDeleted(bool folder, bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        var slash = folder ? "/" : "";
+        changes.Deleted(Local("docs"), "docs" + slash, 1, folder);
+        changes.Renamed(Local("docs"), Local("papers"), "docs" + slash, null, 1);
+        changes = restarted ? Restarted(temp) : changes;
+
+        var drive = folder ? new Drive().Folder("papers", fileId: 1) : new Drive().File("papers", fileId: 1);
+        var plan = LocalChangePlanner.Plan(changes.Pending(), drive, DateTimeOffset.UtcNow);
+        var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
+        Assert.Equal((Local("docs"), Local("papers")), (move.OldLocalPath, move.NewLocalPath));
+        Assert.Contains("never left the drive", Assert.Single(plan.Dropped).Reason);
+    }
+
+    /// <summary>
+    /// A file was to replace another by a rename, which Windows refused (that
+    /// one is open): both are as they were, and stay so on the server.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARenameOverAnotherFile_ThatWasRefused_ChangesNeither(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+        changes = restarted ? Restarted(temp) : changes;
+
+        var drive = new Drive().File("a.txt", fileId: 1).File("b.txt", fileId: 2);
+        var plan = LocalChangePlanner.Plan(changes.Pending(), drive, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(plan.Steps);
+        Assert.Empty(plan.Uploads);
+        Assert.Equal(2, plan.Dropped.Count);
+    }
+
+    /// <summary>
+    /// ...also where the first is at neither name after a restart, as it was
+    /// renamed or deleted while the service was stopped, which nobody reports.
+    /// The other one is still there: it was not replaced, here or on the server.
+    /// </summary>
+    [Theory]
+    [InlineData("c.txt")]
+    [InlineData(null)]
+    public void ARenameOverAnotherFile_ThatWasRefused_IsNotSent_IfTheFileLeftWhileTheServiceWasStopped(string? renamedTo)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+
+        var drive = new Drive().File("b.txt", fileId: 2);
+        drive = renamedTo is null ? drive : drive.File(renamedTo, fileId: 1);
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(plan.Steps);
+        Assert.Equal(2, plan.Dropped.Count);
+    }
+
+    /// <summary>One that was made is sent, whatever became of the file since, under its new name.</summary>
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(9L)]
+    [InlineData(null)]
+    public void ARenameOverAnotherFile_BeforeTheServiceWasStopped_IsSent(long? thereNow)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+
+        var drive = thereNow is { } id ? new Drive().File("b.txt", fileId: id) : new Drive();
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow);
+        var move = Assert.Single(plan.Steps.OfType<PlannedMove>());
+        Assert.Equal((Local("a.txt"), Local("b.txt")), (move.OldLocalPath, move.NewLocalPath));
+        Assert.DoesNotContain(plan.Dropped, dropped => dropped.Changes.Any(change => change.Kind == LocalChangeKind.Renamed));
+    }
+
+    /// <summary>
+    /// A file has another's name for a while, whose delete had been refused, and
+    /// goes on to a third: that one is back at its name, but was not in the way.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARenameToANameThatWasFreeForAWhile_IsSent(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("b.txt"), Local("aside.txt"), "b.txt", null, 2);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+        changes.Renamed(Local("b.txt"), Local("c.txt"), "a.txt", null, 1);
+        changes.Renamed(Local("aside.txt"), Local("b.txt"), "b.txt", null, 2);
+        changes = restarted ? Restarted(temp) : changes;
+
+        var drive = new Drive().File("b.txt", fileId: 2).File("c.txt", fileId: 1);
+        var plan = LocalChangePlanner.Plan(changes.Pending(), drive, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        Assert.Equal(
+            [("b.txt", "aside.txt"), ("a.txt", "c.txt"), ("aside.txt", "b.txt")],
+            plan.Steps.Cast<PlannedMove>().Select(move => (Path.GetFileName(move.OldLocalPath), Path.GetFileName(move.NewLocalPath))));
+    }
+
+    /// <summary>
+    /// What is done to an item while the service is stopped, nobody reports: one
+    /// that was renamed before that, and is replaced or gone now, was renamed
+    /// all the same.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WhatWasRenamed_AndReplacedOrRemovedWhileTheServiceWasStopped_WasRenamed(bool replaced)
+    {
+        using var temp = new TempDatabase();
+        new LocalChanges(temp.Store).Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+        var drive = replaced ? new Drive().File("b.txt", fileId: 9) : new Drive();
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow);
+        var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
+        Assert.Equal((Local("a.txt"), Local("b.txt")), (move.OldLocalPath, move.NewLocalPath));
+    }
+
+    /// <summary>
+    /// A folder's delete was refused, and it was renamed while the service was
+    /// stopped, which nobody reports: it is in the drive, so it is not deleted
+    /// on the server. One that is not in the drive any more is.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFolderDeletedBeforeTheServiceWasStopped_IsNotDeleted_IfItIsInTheDrive(bool renamed)
+    {
+        using var temp = new TempDatabase();
+        new LocalChanges(temp.Store).Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        var drive = renamed ? new Drive().Folder("papers", fileId: 1) : new Drive().Folder("papers", fileId: 2);
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow);
+        Assert.Equal(renamed ? 0 : 1, plan.Deletes.Count());
+        Assert.Equal(renamed ? 1 : 0, plan.Dropped.Count);
+    }
+
+    /// <summary>Renamed, renamed back, and renamed again: each has its place, also after a restart.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RenamedBackAndForth_ItHasItsLastName(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Renamed(Local("a"), Local("b"), "a/", null, 1);
+        changes.Renamed(Local("b"), Local("a"), "a/", null, 1);
+        changes.Renamed(Local("a"), Local("b"), "a/", null, 1);
+        changes = restarted ? Restarted(temp) : changes;
+
+        var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("b", fileId: 1), DateTimeOffset.UtcNow);
+        var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
+        Assert.Equal((Local("a"), Local("b")), (move.OldLocalPath, move.NewLocalPath));
+    }
+
+    /// <summary>The service was stopped and started: only what the journal kept is known.</summary>
+    private static LocalChanges Restarted(TempDatabase temp)
+    {
+        var changes = new LocalChanges(temp.Store);
+        changes.LoadJournal();
+        return changes;
+    }
+
+    /// <summary>A file replaced by a rename is reported by that and by its own delete: it counts where it was first.</summary>
+    [Fact]
+    public void AFileReportedTwice_CountsWhereItWasFirst()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("a.txt"), "a.txt", 1, isDirectory: false);
+        changes.Renamed(Local("new.tmp"), Local("a.txt"), "new.tmp", null, 2);
+        changes.Deleted(Local("a.txt"), "a.txt", 1, isDirectory: false);
+        Assert.Equal([LocalChangeKind.Deleted, LocalChangeKind.Renamed], changes.Pending().Select(c => c.Kind));
+    }
+
+    /// <summary>
+    /// The service stops between Explorer's delete and the run that sends it.
+    /// The folder left behind is still known for the one deleted; and where it
+    /// cannot go, what was deleted in it does.
+    /// </summary>
+    [Fact]
+    public void AfterARestart_AFolderLeftBehind_IsStillFound_AndTheDeletesInItAreSent()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("docs/a.txt"), "docs/a.txt", 11, isDirectory: false);
+        changes.Deleted(Local("docs"), "docs/", 1, isDirectory: true);
+        changes.Deleted(Local("docs/sub"), "docs/sub/", 2, isDirectory: true);
+
+        var restarted = new LocalChanges(temp.Store);
+        restarted.LoadJournal();
+        Assert.Equal("docs/", Assert.Single(LocalChangePlanner.LeftBehind(restarted.Pending(), new Dictionary<long, bool>())).RemotePath);
+
+        var plan = LocalChangePlanner.Plan(restarted.Pending(), new Drive().Folder("docs", fileId: 1), DateTimeOffset.UtcNow);
+        Assert.Equal([Local("docs/a.txt"), Local("docs/sub")], plan.Deletes.Select(d => d.LocalPath));
+        Assert.Equal("docs/", Assert.Single(plan.Later).RemotePath);
+    }
+
+    private sealed class TempDatabase : IDisposable
+    {
+        private readonly string _path = Path.Combine(Path.GetTempPath(), $"opencfdrive-changes-{Guid.NewGuid():N}.db");
+
+        public TempDatabase()
+        {
+            Store = new SqliteMetadataStore(_path);
+            Store.Initialize();
+        }
+
+        public SqliteMetadataStore Store { get; }
+
+        public void Dispose() => SqliteMetadataStore.Delete(_path);
+    }
 
     [Fact]
     public void AFolderDeletedWithWhatIsInIt_IsOneDelete_InEveryOrderReported()
@@ -302,9 +670,12 @@ public class LocalChangePlannerTests
         private readonly Random _random = new(seed);
 
         // Cloud Files tells each item's file id, before the operation, which
-        // Windows can still refuse; the watcher (and the journal, after a
-        // restart) tells none, of what was done.
+        // Windows can still refuse; the watcher tells none, of what was done.
         private readonly bool _tellsIds = seed % 2 == 0;
+
+        // The service is stopped and started now and then: only what the
+        // journal kept is known then, and what the look at the drive finds.
+        private readonly Random? _restarts = seed % 3 == 0 ? new Random(-seed - 1) : null;
         private readonly SortedDictionary<string, Node> _drive = new(StringComparer.OrdinalIgnoreCase);
 
         // Windows ignores case, and the server can or not.
@@ -318,6 +689,8 @@ public class LocalChangePlannerTests
             _drive.TryGetValue(localPath, out var node) ? new LocalItem(node.IsFolder, node.Id) : null;
 
         public string? NameOf(string localPath) => Path.GetFileName(_drive.Keys.FirstOrDefault(path => LocalChanges.Same(path, localPath)));
+
+        public bool Has(long fileId) => _drive.Values.Any(node => node.Id == fileId);
 
         public bool IsHydrating(string localPath) => false;
 
@@ -336,6 +709,10 @@ public class LocalChangePlannerTests
                 for (var i = _random.Next(1, 7); i > 0; i--)
                 {
                     Change();
+                    if (_restarts?.Next(4) == 0)
+                    {
+                        Restart();
+                    }
                 }
 
                 Run(failures: _random.Next(2) * 0.4);
@@ -473,8 +850,25 @@ public class LocalChangePlannerTests
             return taken;
         }
 
+        private void Restart()
+        {
+            var written = _changes.Where(c => c.Kind == LocalChangeKind.Changed && _drive.ContainsKey(c.LocalPath)).ToList();
+            var journal = _changes.Where(c => c.Kind != LocalChangeKind.Changed).Select(c => c with { BeforeStart = true }).ToList();
+            _changes.Clear();
+            _changes.AddRange(journal);
+            _done.Add("restart");
+            written.ForEach(Report);
+        }
+
         private void Delete(string path)
         {
+            // Windows refuses some: a folder that is not empty, a file that is read only.
+            if (_tellsIds && _restarts?.Next(3) == 0)
+            {
+                Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "refused", _drive[path].Id, _drive[path].IsFolder));
+                return;
+            }
+
             var reports = TreeOf(_drive, path)
                 .Select(p => new LocalChange(0, LocalChangeKind.Deleted, p, null, "deleted", _tellsIds ? _drive[p].Id : 0, _drive[p].IsFolder))
                 .OrderBy(_ => _random.Next())

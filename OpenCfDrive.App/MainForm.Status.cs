@@ -268,7 +268,7 @@ internal sealed partial class MainForm
     /// <summary>
     /// "1,240 folders kept current; 37 to check in the next minute", or "-"
     /// while the service isn't running or has not looked at the server yet.
-    /// The folders are those holding something on this PC; one that does not
+    /// The folders are those opened on this PC before; one that does not
     /// change on the server is checked less and less often.
     /// </summary>
     internal static string ServerChecksText(ServiceStatus? status) => status is not { FoldersKeptCurrent: > 0 }

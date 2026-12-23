@@ -49,16 +49,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly HashSet<string> _stateFiles = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// When each listed folder was last listed from the server, by server
-    /// path. A folder that holds nothing local is not listed every run: once
-    /// it is older than the poll interval it is given on-demand population
-    /// again, and Windows lists it when it is next opened. Missing here (a
-    /// restart), every online-only folder is marked on the first pass.
-    /// </summary>
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _listedAt =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
     /// When each folder the background sync keeps current is next listed: one
     /// whose listing keeps coming back the same is asked less and less often
     /// (see <see cref="FolderPollSchedule"/>).
@@ -66,8 +56,33 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly FolderPollSchedule _pollSchedule =
         new(SyncScheduler.ConfiguredInterval(), FolderPollSchedule.ConfiguredMaxInterval());
 
-    /// <summary>The folders the last full run kept current, for <see cref="FoldersKeptCurrent"/>.</summary>
-    private volatile IReadOnlyList<string> _keptCurrent = [];
+    /// <summary>
+    /// How many folders that hold nothing local a run lists at most, unless
+    /// "sync now" was asked for: there can be thousands, and one is listed at
+    /// a time.
+    /// </summary>
+    internal const int OnlineOnlyPerRun = 10;
+
+    /// <summary>
+    /// How long a run goes on with them once another run waits: what is changed
+    /// here is sent by that one only.
+    /// </summary>
+    private static readonly TimeSpan ListedWhileARunWaits = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The folders the last full run kept current, those that hold something
+    /// local and those that hold nothing, for <see cref="FoldersKeptCurrent"/>.
+    /// </summary>
+    private volatile Tuple<IReadOnlyList<string>, IReadOnlyList<string>> _keptCurrent = new([], []);
+
+    /// <summary>"Sync now" was asked for: the next full run puts every folder that holds nothing local in <see cref="_askedFor"/>.</summary>
+    private volatile bool _allAskedFor;
+
+    /// <summary>Of those, the ones not listed yet, where a run stopped to let another have its turn.</summary>
+    private volatile IReadOnlyList<string> _askedFor = [];
+
+    /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
+    private volatile int _askedForSoFar;
 
     /// <summary>
     /// Folders whose last listing the server answered with "not found". The
@@ -136,7 +151,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// and other bucket stores): an empty folder made here cannot be on the
     /// server, so its absence there does not mean it was deleted.
     /// </summary>
-    private bool _remoteKeepsEmptyFolders = true;
+    internal bool RemoteKeepsEmptyFolders { get; set; } = true;
 
     /// <summary>What the remote keeps: its hashes and how exact its times are.</summary>
     private RemoteCapabilities _capabilities = RemoteCapabilities.Unknown;
@@ -190,6 +205,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly ShownFolders? _shown;
 
+    /// <summary>Tells <see cref="_shown"/> of the folders programs read; null when the engine was given none.</summary>
+    private readonly FolderReads? _reads;
+
     /// <summary>
     /// Held by each background listing until what it found is applied, and by
     /// a sync run while it sends renames, deletes and new folders: a listing
@@ -208,11 +226,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> _beingSent = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// How long the first run waits for Explorer to say which folders it
-    /// shows. One that hangs holds up no sync.
-    /// </summary>
-    private static readonly TimeSpan FirstWindowsWait = TimeSpan.FromSeconds(5);
+    /// <summary>Whether Explorer left behind each folder it was told to delete, as far as is known (see <see cref="FinishFolderDeletes"/>).</summary>
+    private readonly Dictionary<long, bool> _leftBehind = [];
 
     /// <summary>
     /// Held by a move on the server of something renamed here, and by a first
@@ -266,6 +281,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Disposed with the engine.
     /// </param>
     /// <param name="windowsTime">The clock those looks go by (tests).</param>
+    /// <param name="reads">
+    /// Tells when a program reads a folder, which is then looked at as well;
+    /// null for not. Only with <paramref name="windows"/>. Disposed with the engine.
+    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -276,11 +295,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string? driveName = null,
         Action<string>? itemChanged = null,
         IFolderWindows? windows = null,
-        TimeProvider? windowsTime = null)
+        TimeProvider? windowsTime = null,
+        FolderReads? reads = null)
     {
         _shown = windows is null
             ? null
             : new ShownFolders(windows, ShownDirectoryOf, LookAtShownAsync, SyncScheduler.ConfiguredInterval(), log, windowsTime);
+        if (_shown is not null && reads is not null)
+        {
+            _reads = reads;
+            _reads.Read += _shown.Read;
+        }
+
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
         _driveName = driveName;
@@ -292,7 +318,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _keptVersions = new KeptVersions(dbPath + "-new");
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
-        _itemStates = new ItemStates(log);
+        _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
 
         // The metadata DB and its SQLite side files are engine state, never
@@ -769,8 +795,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             try
             {
                 _capabilities = await _rc.GetCapabilitiesAsync(_remote, cancellationToken).ConfigureAwait(false);
-                _remoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
-                if (!_remoteKeepsEmptyFolders)
+                RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
+                if (!RemoteKeepsEmptyFolders)
                 {
                     _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
                 }
@@ -819,8 +845,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     public Task<int> PopulateAsync(CancellationToken cancellationToken = default)
     {
+        TakeListedFoldersFromDisk();
         _log?.Invoke($"{ListedDirectories().Count()} folder(s) listed on this PC; the background sync keeps them current.");
         return Task.FromResult(0);
+    }
+
+    /// <summary>
+    /// Versions up to 0.7.4 gave a folder that held nothing local on-demand
+    /// population again, to have it listed when it was next opened. Explorer
+    /// cannot delete such a folder (see <see cref="SyncRemoteAsync"/>), so one
+    /// that has on disk everything it was listed with is taken from disk again.
+    /// One that has not (registering the drive anew removes what is
+    /// online-only) is still listed when it is opened: taken from disk, what
+    /// is missing would look deleted here.
+    /// </summary>
+    private void TakeListedFoldersFromDisk()
+    {
+        var rows = _store.GetAll();
+        var marked = rows
+            .Where(row => row.IsDirectory && _placeholders.QueryState(row.LocalPath) is { IsPlaceholder: true, Partial: true })
+            .Select(row => row.RemotePath.TrimEnd('/'))
+            .Where(_store.WasListed)
+            .ToHashSet(StringComparer.Ordinal);
+        if (marked.Count == 0)
+        {
+            return;
+        }
+
+        marked.ExceptWith(rows
+            .Where(row => marked.Contains(FolderPollSchedule.ParentOf(row.RemotePath)) && CloudPlaceholderService.AttributesOf(row.LocalPath) is null)
+            .Select(row => FolderPollSchedule.ParentOf(row.RemotePath))
+            .ToList());
+        var taken = marked.Count(directory => _placeholders.DisableOnDemandPopulation(LocalPathOf(directory)));
+        _log?.Invoke($"{taken} folder(s) listed before were to be listed again when opened; the background sync keeps them current instead.");
     }
 
     /// <summary>
@@ -1090,6 +1147,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 LocalWriteUtc: time.LocalWriteUtc,
                 Hash: item.IsDirectory ? null : item.Hash));
 
+            if (item.IsDirectory)
+            {
+                _connection?.ForgetListing(relative);
+                if (isKnown)
+                {
+                    _store.MarkNotListed(relative);
+                }
+            }
+
             _providerWrites[landingDirectory is null ? localPath : Path.Combine(landingDirectory, Path.GetFileName(relative))] = now;
             entries.Add(new PlaceholderEntry(
                 RelativeName: Path.GetFileName(relative),
@@ -1122,16 +1188,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             fingerprint,
             changed: changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r)));
 
-        // A folder listed from the server is not marked for population again
-        // until the interval has passed (see SyncRemoteAsync). A folder
-        // renamed here was listed where the server still had it; the folder
-        // its entries landed in is the one Windows will next open.
-        _listedAt[relativeDirectory] = listedAt;
         _shown?.Listed(relativeDirectory, DateTimeOffset.UtcNow - listedAt);
-        if (landingDirectory is not null)
-        {
-            _listedAt[RelativeOf(landingDirectory)] = listedAt;
-        }
 
         // Also kept in the store, which an empty folder has no other row in:
         // one listed before is answered from disk when it cannot be listed.
@@ -1217,40 +1274,42 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 ReportProblem($"Looking for changes made while OpenCfDrive was not running failed: {ex.Message}");
             }
 
-            try
+            // Explorer may hang, and holds up no sync.
+            if (_shown is { } shown)
             {
-                // Before the first run, which would have Windows list an
-                // online-only folder the next time it is read: one a window
-                // shows is kept current instead.
-                if (_shown is not null && !Task.Run(_shown.Find).Wait(FirstWindowsWait))
-                {
-                    _log?.Invoke("Explorer has not said which folders it shows yet; the sync starts without.");
-                }
+                _ = Task.Run(shown.Find);
             }
-            catch (Exception ex)
-            {
-                _log?.Invoke($"Explorer could not be asked which folders it shows; the sync starts without: {ex.Message}");
-            }
-            finally
-            {
-                // Whatever happened above, the drive syncs.
-                _scheduler?.Start();
-            }
+
+            // Whatever happened above, the drive syncs.
+            _scheduler?.Start();
         });
     }
 
     /// <summary>
     /// Syncs now (the app's or a script's "sync now"): the local changes, then
     /// a look at the server, at every folder it keeps current however long
-    /// each was to wait. Completes once that run has finished.
+    /// each was to wait. Completes once all of them were looked at, which
+    /// takes several runs where changes are made here meanwhile (<see cref="ListedWhileARunWaits"/>).
     /// </summary>
-    public Task SyncNowAsync()
+    public async Task SyncNowAsync()
     {
         _pollSchedule.MakeAllDue();
         _retries.MakeAllDue();
         _stepRetries.MakeAllDue();
         _keptRetries.MakeAllDue();
-        return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
+        if (_scheduler is not { } scheduler)
+        {
+            return;
+        }
+
+        _allAskedFor = true;
+        int before;
+        do
+        {
+            before = _askedForSoFar;
+            await scheduler.SyncNowAsync().ConfigureAwait(false);
+        }
+        while (_askedFor.Count > 0 && _askedForSoFar != before);
     }
 
     /// <summary>
@@ -1262,11 +1321,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Until Explorer shows every sync state set so far, which opens the files one by one; for tests.</summary>
     internal Task WhenItemStatesShownAsync(TimeSpan timeout) => _itemStates.WhenIdleAsync(timeout);
 
+    /// <summary>What Explorer shows for each file (tests).</summary>
+    internal ItemStates ItemStates => _itemStates;
+
     /// <summary>How many folders the background sync keeps current (as of its last run).</summary>
-    public int FoldersKeptCurrent => _keptCurrent.Count;
+    public int FoldersKeptCurrent => _keptCurrent.Item1.Count + _keptCurrent.Item2.Count;
 
     /// <summary>How many of those it lists within <paramref name="within"/> from now.</summary>
-    public int FoldersDueWithin(TimeSpan within) => _pollSchedule.CountDueWithin(_keptCurrent, within);
+    public int FoldersDueWithin(TimeSpan within)
+    {
+        var (local, onlineOnly) = _keptCurrent;
+        var runs = (int)Math.Min(1000, Math.Ceiling(within / _pollSchedule.Interval));
+        return _pollSchedule.CountDueWithin(local, within) +
+               Math.Min(_pollSchedule.CountDueWithin(onlineOnly, within), runs * OnlineOnlyPerRun);
+    }
 
     /// <summary>
     /// The folders that hold what was changed or downloaded here are in use:
@@ -1298,6 +1366,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         LookAtWholeDriveIfDue(full);
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
+        _pinMarks?.KeepTheRest(); // folders made here have their rows now
         if (_server is not { IsOnline: false })
         {
             _shown?.RunDone(); // offline, the folders wait on
@@ -1340,7 +1409,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        var plan = LocalChangePlanner.Plan(_changes.Pending(), this, DateTimeOffset.UtcNow);
+        var pending = _changes.Pending();
+        FinishFolderDeletes(pending);
+        var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow);
         foreach (var dropped in plan.Dropped)
         {
             if (dropped.Reason is not null)
@@ -1572,6 +1643,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             noListing?.Dispose();
             _beingSent.Clear(); // those that did not get their turn
             SetSending(0);
+        }
+    }
+
+    /// <summary>
+    /// Removes the empty folders Explorer left behind of those the user
+    /// deleted (<see cref="LocalChangePlanner.LeftBehind"/>), so that they go
+    /// here and, as the folder is gone then, on the server. Only the folder
+    /// that was reported (by its file id), and only an empty one: Windows
+    /// refuses the others. One Windows has not had listed only looks empty
+    /// from here, and stays.
+    /// </summary>
+    private void FinishFolderDeletes(IReadOnlyList<LocalChange> pending)
+    {
+        // One still being deleted now is looked at again by the next run.
+        foreach (var folder in LocalChangePlanner.LeftBehind(pending, _leftBehind))
+        {
+            if (_placeholders.QueryState(folder.LocalPath) is not { IsPlaceholder: true, Partial: false } state || state.FileId != folder.FileId)
+            {
+                continue;
+            }
+
+            try
+            {
+                LocalDelete.EmptyFolder(folder.LocalPath);
+                _log?.Invoke($"'{folder.RemotePath}' was deleted here, but Windows left the empty folder: removed it.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Not empty, or in use: it stays for now.
+            }
         }
     }
 
@@ -1888,6 +1989,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     string? ILocalSide.NameOf(string localPath) => LocalFileVersion.NameAt(localPath);
 
+    bool ILocalSide.Has(long fileId) => LocalFileVersion.FindIn(_syncRootPath, fileId) is not null;
+
     bool ILocalSide.IsHydrating(string localPath) => _connection?.IsHydratingUnder(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);
@@ -1911,6 +2014,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void RecordNotifiedRename(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId)
     {
+        _pinMarks?.Renamed(oldLocalPath, newLocalPath);
         if (!LocalChanges.Same(oldLocalPath, newLocalPath) && File.Exists(newLocalPath))
         {
             // By its own name, which can have another case.
@@ -1924,9 +2028,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// One background sync run, the counterpart of a Nextcloud sync run's
-    /// remote discovery for the folders this PC has listed. A folder that
-    /// holds something local (the root, a pinned folder, a downloaded, kept or
-    /// edited file) is kept current: listed, parents first, one at a time,
+    /// remote discovery for the folders this PC has listed. Each is kept
+    /// current: listed, parents first, one at a time,
     /// never recursively, and what changed on the server is applied: new items
     /// appear, changed files take the new version (keeping a local edit as a
     /// conflict copy), and deleted ones go. Not every one at every run: the
@@ -1934,11 +2037,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// one ETag), so a folder whose listing keeps coming back the same is
     /// listed less and less often, and at every run again once it changes or
     /// is used here (<see cref="FolderPollSchedule"/>). "Sync now" and coming
-    /// back online list them all. A folder that holds nothing local
-    /// is online-only: it is not listed; once it is older than the poll
-    /// interval it is given on-demand population again, and Windows lists it
-    /// from the server when it is next opened. Folders never opened are left
-    /// to be listed when they are. A folder a window shows is looked at on its
+    /// back online list them all. Folders that hold something local (the root,
+    /// a pinned folder, a downloaded, kept or edited file) come first; of those
+    /// that hold nothing, a run takes the few that waited longest
+    /// (<see cref="OnlineOnlyPerRun"/>), or all after "sync now". Folders never opened are left
+    /// to be listed when they are; one that was is never given on-demand
+    /// population again, as a folder with contents that Windows takes for not
+    /// listed cannot be deleted in Explorer: it is not looked into, does not
+    /// go, and nothing says so. A folder a window shows is looked at on its
     /// own, whatever it holds (<see cref="ShownFolders"/>). Offline, nothing is
     /// asked; the connection check runs instead.
     /// </summary>
@@ -1952,11 +2058,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // The run sent the local changes before this, so no listing takes
         // what they change for the server's current state.
-        var relistAge = SyncScheduler.ConfiguredRelistAge();
         var local = LocalDirectories(out var keptNotHere);
         var listed = ListedDirectories().ToList();
         var keptCurrent = listed.Where(directory => local.Contains(directory) || IsPinnedFolder(directory)).ToList();
-        _keptCurrent = keptCurrent;
+        var onlineOnly = listed.Except(keptCurrent, StringComparer.Ordinal).ToList();
+        _keptCurrent = new(keptCurrent, onlineOnly);
         _keptVersions.DropUnless(path => _store.GetByRemotePath(path) is { } row && IsKept(row.LocalPath));
         foreach (var path in _keptFailures.Keys.Concat(_editsAside.Keys).Where(path => !IsKept(path)))
         {
@@ -1964,6 +2070,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
+
+        // Not the top folder: the watch has it open, and every run lists it.
+        _reads?.Follow(listed.Where(directory => directory.Length > 0).Select(LocalPathOf));
 
         // A folder the server no longer had is not listed any more once the
         // folder above removed it here: forgotten, so one of that name that
@@ -1977,6 +2086,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // waits longer each time (see FolderPollSchedule).
         if (!await _pollSchedule.RunAsync(keptCurrent, RefreshInTurnAsync, cancellationToken).ConfigureAwait(false))
         {
+            _askedFor = []; // back online, all are due anyway
             return;
         }
 
@@ -1985,24 +2095,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Nextcloud's runs downloads its kept files that are online-only.
         keptNotHere.ForEach(DownloadIfKept);
 
-        foreach (var directory in listed.Except(keptCurrent, StringComparer.Ordinal))
+        if (_allAskedFor)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            // Asked for again before all were listed: it goes on from there,
+            // or on a large drive the last ones would never have their turn.
+            _allAskedFor = false;
+            var left = _askedFor.ToHashSet(StringComparer.Ordinal);
+            _askedFor = [.. onlineOnly.Where(left.Contains), .. onlineOnly.Where(directory => !left.Contains(directory))];
+        }
 
-            // Online-only: nothing here would be lost by asking the server
-            // only when it is opened. Leave it fully populated until it is
-            // older than the relist age, then let the next opening list it.
-            // One a window shows is open already, and looked at as it is.
-            if ((_listedAt.TryGetValue(directory, out var listedAt) &&
-                 DateTimeOffset.UtcNow - listedAt < relistAge) ||
-                _shown?.ContainsFolder(LocalPathOf(directory)) == true)
-            {
-                continue;
-            }
+        var asked = _askedFor;
+        var taken = 0;
+        var since = System.Diagnostics.Stopwatch.StartNew();
+        var reached = await _pollSchedule.CheckAsync(
+            asked.Count > 0 ? InTurn(asked).Where(_pollSchedule.IsDue) : InTurn(_pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun)),
+            RefreshInTurnAsync,
+            cancellationToken).ConfigureAwait(false);
+        if (asked.Count > 0)
+        {
+            _askedFor = reached ? asked.Skip(taken).ToList() : [];
+            _askedForSoFar += taken;
+        }
 
-            if (_placeholders.EnableOnDemandPopulation(LocalPathOf(directory)))
+        IEnumerable<string> InTurn(IReadOnlyList<string> directories)
+        {
+            foreach (var directory in directories)
             {
-                _log?.Invoke($"'{RelativeOf(LocalPathOf(directory))}' holds nothing local; it is listed from the server when it is next opened.");
+                if (since.Elapsed > ListedWhileARunWaits && _scheduler is { IsRunWaiting: true })
+                {
+                    yield break;
+                }
+
+                taken++;
+                yield return directory;
             }
         }
     }
@@ -2196,9 +2321,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A look at a folder a window shows (see <see cref="ShownFolders"/>). One
-    /// Windows has not had listed yet, or is to list again when it is read, is
-    /// left to that: the window reads it.
+    /// A look at a folder a window shows or a program reads (see
+    /// <see cref="ShownFolders"/>). One Windows has not had listed yet, or is to
+    /// list again when it is read, is left to that: it is read.
     /// </summary>
     private Task<bool> LookAtShownAsync(string directory, CancellationToken cancellationToken) =>
         LookAtNowAsync(directory, leaveToWindows: true, cancellationToken);
@@ -2245,11 +2370,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// placeholder describes, and failed (see <see cref="ServerFileChangedException"/>):
     /// the folder it is in is listed now, so its placeholder takes that
     /// version and the file opens with it next time. Its turn could be far
-    /// off: a folder holding nothing local is listed only when it is next
-    /// opened, and a program that opens the file by its path does not open
-    /// the folder. So, unlike a look at a folder a window shows, one Windows
-    /// is to list when it is next read is listed too. One look per folder at
-    /// a time.
+    /// off (<see cref="FolderPollSchedule"/>). Unlike a look at a folder a
+    /// window shows, one Windows has not had listed is listed too: a program
+    /// that opens the file by its path does not open the folder. One look per
+    /// folder at a time.
     /// </summary>
     private void LookAgainAtFolderOf(string remotePath)
     {
@@ -2506,7 +2630,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (File.Exists(record.LocalPath))
             {
-                File.Delete(record.LocalPath);
+                LocalDelete.File(record.LocalPath);
             }
 
             _store.DeleteByRemotePath(record.RemotePath);
@@ -2514,8 +2638,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Typically open in another program. The row stays, so the next
-            // listing of this directory tries again.
+            // Open in another program. The row stays, so the next listing of
+            // this directory tries again.
             _serverDeletes.TryRemove(record.RemotePath, out _);
             ReportProblem($"Server deleted '{record.RemotePath}', but the local file could not be removed: {ex.Message}");
         }
@@ -2525,12 +2649,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A remote without empty folders never lists one: an empty folder here
     /// that is absent there was not deleted.
     /// </summary>
-    private bool IsEmptyFolderTheServerCannotKeep(FileRecord record)
+    internal bool IsEmptyFolderTheServerCannotKeep(FileRecord record)
     {
+        if (!record.IsDirectory || RemoteKeepsEmptyFolders)
+        {
+            return false;
+        }
+
+        // At every listing of the folder above it, this one would be told as
+        // read by a program, and listed as well.
+        using var own = _reads?.LetGoOf(record.LocalPath);
         try
         {
-            return record.IsDirectory && !_remoteKeepsEmptyFolders && Directory.Exists(record.LocalPath) &&
-                   !Directory.EnumerateFileSystemEntries(record.LocalPath).Any();
+            return Directory.Exists(record.LocalPath) && !Directory.EnumerateFileSystemEntries(record.LocalPath).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -2545,9 +2676,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the rest goes. The client's own upload or rename still on its way is
     /// waited for, and what was sent only now may not be listed yet.
     /// </summary>
-    private void ApplyServerDirectoryDelete(FileRecord record, DateTimeOffset listedAt)
+    internal void ApplyServerDirectoryDelete(FileRecord record, DateTimeOffset listedAt)
     {
         var prefix = record.RemotePath.TrimEnd('/') + "/";
+
+        // Looking through the folder and deleting it lists each one in it. Told
+        // as read by a program, they would be looked at on the server, which has
+        // none of them, and that would have this one deleted again. The folder
+        // above too: .NET looks the one to delete up in it.
+        using var above = _reads?.LetGoOf(Path.GetDirectoryName(record.LocalPath)!);
+        using var own = _reads?.LetGoUnder(record.LocalPath);
 
         if (IsEmptyFolderTheServerCannotKeep(record))
         {
@@ -2611,7 +2749,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (Directory.Exists(record.LocalPath))
             {
-                Directory.Delete(record.LocalPath, recursive: true);
+                LocalDelete.Folder(record.LocalPath);
             }
 
             _store.DeleteTree(prefix);
@@ -2645,7 +2783,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
             try
             {
-                File.Delete(file);
+                LocalDelete.File(file);
                 _store.DeleteByRemotePath(remotePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2665,7 +2803,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
                 try
                 {
-                    Directory.Delete(directory);
+                    LocalDelete.EmptyFolder(directory);
                     _store.DeleteByRemotePath(remotePath);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -3682,6 +3820,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        _pinMarks = new PinMarks(_store);
         _watcher = new FileSystemWatcher(_syncRootPath)
         {
             IncludeSubdirectories = true,
@@ -3696,7 +3835,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Like Nextcloud's folder watcher, it only marks what changed for the
         // next sync run; the run reads the drive and decides.
-        _watcher.Created += (_, e) => RecordChanged(e.FullPath);
+        _watcher.Created += (_, e) =>
+        {
+            RecordChanged(e.FullPath);
+            _pinMarks.Came(e.FullPath, inFolder: true);
+        };
         _watcher.Changed += (_, e) =>
         {
             QueuePinChange(e.FullPath);
@@ -3712,7 +3855,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Cloud Files reports deletes and renames of placeholders itself; the
         // watcher covers items that are not placeholders yet.
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
-        _watcher.Renamed += (_, e) => RecordWatcherRename(e.OldFullPath, e.FullPath);
+        _watcher.Renamed += (_, e) =>
+        {
+            RecordWatcherRename(e.OldFullPath, e.FullPath);
+            _pinMarks.Came(e.FullPath, inFolder: false);
+        };
 
         // More changes at once than its buffer holds (an archive unpacked, a
         // build): what that burst did is lost. The next run reads the whole
@@ -3739,8 +3886,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _log?.Invoke($"Watching '{_syncRootPath}' for local changes.");
     }
 
-    private const FileAttributes PinnedAttribute = (FileAttributes)0x00080000;
-    private const FileAttributes UnpinnedAttribute = (FileAttributes)0x00100000;
+    internal const FileAttributes PinnedAttribute = (FileAttributes)0x00080000;
+    internal const FileAttributes UnpinnedAttribute = (FileAttributes)0x00100000;
     private const FileAttributes RecallOnDataAccessAttribute = (FileAttributes)0x00400000;
 
     /// <summary>
@@ -3749,7 +3896,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Storage Sense frees space the same way. The platform only records the
     /// request: the provider downloads (hydrates) or drops (dehydrates) the
     /// local copy. Both are idempotent, so the watcher events our own
-    /// hydrate/dehydrate raise end here as no-ops.
+    /// hydrate/dehydrate raise end here as no-ops. A folder is gone through
+    /// only when its mark is another than before (<see cref="PinMarks"/>), and
+    /// again after a restart if the service was stopped before it was through. A
+    /// file that comes to a kept folder later is not here for that: the next
+    /// full run downloads it.
     /// </summary>
     private void QueuePinChange(string localPath)
     {
@@ -3768,24 +3919,40 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        var pinned = (attributes & PinnedAttribute) != 0;
-        var unpinned = (attributes & UnpinnedAttribute) != 0;
-        if (pinned == unpinned)
+        var mark = PinMarks.Of(attributes);
+        var isFolder = (attributes & FileAttributes.Directory) != 0;
+        if ((isFolder && _pinMarks?.Changed(localPath, mark) != true) || mark == PinMark.None)
         {
             return;
         }
 
-        _ = Task.Run(async () =>
+        var request = Task.Run(async () =>
         {
+            List<string> files;
             try
             {
-                var files = (attributes & FileAttributes.Directory) != 0
-                    ? Directory.EnumerateFiles(localPath, "*", SearchOption.AllDirectories)
-                    : [localPath];
+                files = isFolder ? FilesOfMarked(localPath, mark) : [localPath];
+            }
+            catch (Exception ex)
+            {
+                // Not acted on, so not seen: the next change in it tries again.
+                _pinMarks?.Changed(localPath, PinMark.None);
+                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                return;
+            }
 
-                foreach (var file in files)
+            // One that fails keeps none of the others: a folder is not gone
+            // through again.
+            foreach (var file in files)
+            {
+                if (_stopping.IsCancellationRequested)
                 {
-                    if (!pinned)
+                    return;
+                }
+
+                try
+                {
+                    if (mark == PinMark.Free)
                     {
                         ApplyPinState(file, keepLocal: false);
                     }
@@ -3794,17 +3961,50 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         ForgetKeptFailure(file);
                     }
                 }
+                catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+                {
+                    return; // The service stops; its next start finds what is not here yet.
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Deleted or renamed meanwhile.
+                }
+                catch (Exception ex)
+                {
+                    ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
+                }
             }
-            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+
+            if (isFolder)
             {
-                // The service stops; its next start finds what is not here yet.
-            }
-            catch (Exception ex)
-            {
-                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                _pinMarks?.ActedOn(localPath, mark);
             }
         });
+        _pinRequests[request] = 0;
+        request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
     }
+
+    /// <summary>The marks being acted on.</summary>
+    private readonly ConcurrentDictionary<Task, byte> _pinRequests = new();
+
+    /// <summary>Until all marks seen so far were acted on, or the engine was stopped before that; for tests.</summary>
+    internal Task WhenMarksAreActedOnAsync() => Task.WhenAll(_pinRequests.Keys);
+
+    /// <summary>
+    /// The files in a folder that was marked, at any depth. All of them before
+    /// the first is downloaded, which can take long: meanwhile no folder in
+    /// there is held, as looking through them is no program's read.
+    /// </summary>
+    private List<string> FilesOfMarked(string localFolder, PinMark mark)
+    {
+        using var own = _reads?.LetGoUnder(localFolder);
+        var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
+        _log?.Invoke($"{(mark == PinMark.Keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
+        return files;
+    }
+
+    /// <summary>The marks folders were last seen with; from <see cref="StartWatcher"/> on.</summary>
+    private PinMarks? _pinMarks;
 
     /// <summary>
     /// One pin or unpin at a time per file: the second of two requests (the
@@ -3867,7 +4067,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // only what in-sync tells, which is not every edit.
             if (HasUnsyncedLocalChanges(localPath))
             {
+                // By its own mark (MarkSent), which it has not where only its
+                // folder was marked.
                 _log?.Invoke($"Free up space: '{relative}' has changes that are not on the server yet; it is freed once they are uploaded.");
+                if ((attributes & UnpinnedAttribute) == 0)
+                {
+                    File.SetAttributes(localPath, attributes | UnpinnedAttribute);
+                }
+
                 _changes.Changed(localPath);
                 return null;
             }
@@ -4624,7 +4831,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _wholeDriveDue = false;
         try
         {
-            DiscoverLocalChanges();
+            using (_reads?.LetGo())
+            {
+                DiscoverLocalChanges();
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -5034,6 +5244,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _scheduler?.Dispose();
         _scheduler = null;
 
+        _reads?.Dispose();
         if (_shown is not null)
         {
             await _shown.DisposeAsync().ConfigureAwait(false);

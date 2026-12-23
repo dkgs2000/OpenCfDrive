@@ -27,13 +27,6 @@ public sealed class SyncScheduler : IDisposable
     public const string IntervalVariable = "OPENCFDRIVE_REMOTE_POLL_SECONDS";
 
     /// <summary>
-    /// Overrides, in seconds, how long after its last listing a folder holding
-    /// nothing local is marked to be listed on its next opening (tests). 0
-    /// marks it at every full run.
-    /// </summary>
-    public const string RelistVariable = "OPENCFDRIVE_RELIST_SECONDS";
-
-    /// <summary>
     /// The longest time a setting in seconds gives; a larger number comes out
     /// as this. Far longer than any wait that is of use, and still one a timer
     /// takes and that can be added to the clock: a number past what a TimeSpan
@@ -50,6 +43,7 @@ public sealed class SyncScheduler : IDisposable
     private Task? _worker;
     private bool _wantFull;
     private bool _wantLocal;
+    private bool _localChange;
     private TaskCompletionSource? _next;
 
     /// <param name="run">One sync run, full when its first argument is true.</param>
@@ -73,16 +67,13 @@ public sealed class SyncScheduler : IDisposable
     /// <summary>The interval from <see cref="IntervalVariable"/>, else the default.</summary>
     public static TimeSpan ConfiguredInterval() => SecondsFrom(IntervalVariable) ?? DefaultInterval;
 
-    /// <summary>The relist age from <see cref="RelistVariable"/>, else the interval.</summary>
-    public static TimeSpan ConfiguredRelistAge() => SecondsFrom(RelistVariable, zeroToo: true) ?? ConfiguredInterval();
-
     /// <summary>
     /// The time a variable gives in seconds, at most <see cref="LongestConfigured"/>;
-    /// null when it holds no number above zero (with <paramref name="zeroToo"/>, zero counts).
+    /// null when it holds no number above zero.
     /// </summary>
-    internal static TimeSpan? SecondsFrom(string variable, bool zeroToo = false) =>
+    internal static TimeSpan? SecondsFrom(string variable) =>
         double.TryParse(Environment.GetEnvironmentVariable(variable), System.Globalization.CultureInfo.InvariantCulture, out var seconds) &&
-        (seconds > 0 || (zeroToo && seconds == 0))
+        seconds > 0
             ? TimeSpan.FromSeconds(Math.Min(seconds, LongestConfigured.TotalSeconds))
             : null;
 
@@ -103,7 +94,23 @@ public sealed class SyncScheduler : IDisposable
         {
             if (!_stopping.IsCancellationRequested)
             {
+                _localChange = true;
                 _localTimer.Change(LocalChangeDelay, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A run was asked for, or a local change made, since the last run started:
+    /// a run that could go on for long lets the next one have its turn.
+    /// </summary>
+    public bool IsRunWaiting
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _wantFull || _wantLocal || _localChange;
             }
         }
     }
@@ -144,7 +151,7 @@ public sealed class SyncScheduler : IDisposable
                 }
 
                 full = _wantFull;
-                _wantFull = _wantLocal = false;
+                _wantFull = _wantLocal = _localChange = false;
                 done = _next;
                 _next = null;
                 if (full)
