@@ -27,14 +27,11 @@ public sealed record PlaceholderEntry(
 public sealed record PlaceholderBatch(string ParentRelativePath, IReadOnlyList<PlaceholderEntry> Entries);
 
 public sealed record PlaceholderState(
-    bool Exists,
     bool IsPlaceholder,
     bool InSync,
     bool Partial,
     long FileId,
-    uint RawAttributes,
-    uint ReparseTag,
-    uint RawState = 0);
+    uint RawAttributes);
 
 /// <summary>
 /// Implements Pillar 2: turn cloud metadata into real cfapi placeholders
@@ -194,8 +191,9 @@ public sealed class CloudPlaceholderService
             // MARK_IN_SYNC reflects reality: the placeholder metadata already
             // matches the remote object. Files stay dehydrated (0 bytes on
             // disk, cloud icon); their data is pulled on demand by FETCH_DATA.
-            // Directories keep on-demand population enabled so every listing
-            // is answered by FETCH_PLACEHOLDERS from the live remote.
+            // Directories keep on-demand population enabled, so the first
+            // listing of each is answered by FETCH_PLACEHOLDERS from the
+            // remote (see SyncRootConnection).
             Flags = CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
         };
 
@@ -655,7 +653,7 @@ public sealed class CloudPlaceholderService
         if (!CloudFilesCapability.Current.IsSupported ||
             (!File.Exists(localPath) && !Directory.Exists(localPath)))
         {
-            return new PlaceholderState(false, false, false, false, 0, 0, 0);
+            return new PlaceholderState(false, false, false, 0, 0);
         }
 
         GetAttributes(localPath, out var attributes, out var reparseTag);
@@ -668,14 +666,11 @@ public sealed class CloudPlaceholderService
         var fileId = GetNtfsFileId(localPath);
 
         return new PlaceholderState(
-            Exists: true,
             IsPlaceholder: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0,
             InSync: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC) != 0,
             Partial: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL) != 0,
             FileId: fileId,
-            RawAttributes: attributes,
-            ReparseTag: reparseTag,
-            RawState: (uint)state);
+            RawAttributes: attributes);
     }
 
     /// <summary>Marks a hydrated/uploaded placeholder as in sync (green check overlay).</summary>
@@ -758,32 +753,21 @@ public sealed class CloudPlaceholderService
 
     /// <summary>
     /// Evicts the local copy of a hydrated placeholder so the next read has to
-    /// go through FETCH_DATA again. Length -1 (CF_EOF) means the whole file.
-    /// Only a file in sync is freed.
+    /// go through FETCH_DATA again. Only a file in sync is freed.
     /// </summary>
     /// <param name="fileSize">
     /// Given again with it, as Nextcloud does: the next read downloads as much
     /// as the platform's own record of the size says, and a placeholder marked
     /// in sync without its new size after an edit still has the old one.
     /// </param>
-    public bool Dehydrate(string localPath, long? fileSize = null)
+    public bool Dehydrate(string localPath, long fileSize)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
             return false;
         }
 
-        if (fileSize is { } size)
-        {
-            return CfApi.Succeeded(UpdateFromRemote(localPath, size, modifiedUtc: null));
-        }
-
-        return CfApi.Succeeded(WithWin32Handle(localPath, handle => CfApi.CfDehydratePlaceholder(
-            handle,
-            0,
-            -1,
-            CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE,
-            IntPtr.Zero)));
+        return CfApi.Succeeded(UpdateFromRemote(localPath, fileSize, modifiedUtc: null));
     }
 
     /// <summary>
@@ -808,21 +792,6 @@ public sealed class CloudPlaceholderService
             -1,
             CF_HYDRATE_FLAGS.CF_HYDRATE_FLAG_NONE,
             IntPtr.Zero));
-    }
-
-    /// <summary>
-    /// Bytes actually allocated on disk. A dehydrated placeholder reports its
-    /// full logical size through <see cref="FileInfo.Length"/> but zero here.
-    /// </summary>
-    public static long GetOnDiskSize(string localPath)
-    {
-        var low = GetCompressedFileSizeW(localPath, out var high);
-        if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0)
-        {
-            return -1;
-        }
-
-        return ((long)high << 32) + low;
     }
 
     /// <summary>
@@ -1014,9 +983,6 @@ public sealed class CloudPlaceholderService
     private static extern bool GetFileInformationByHandle(
         IntPtr fileHandle,
         out BY_HANDLE_FILE_INFORMATION fileInformation);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetCompressedFileSizeW(string fileName, out uint fileSizeHigh);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool GetFileAttributesExW(

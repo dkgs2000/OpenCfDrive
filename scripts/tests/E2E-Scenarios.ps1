@@ -303,9 +303,6 @@ function Get-RcloneListings([long]$From, [string]$Under) {
     return @($text -split "`r?`n" | Where-Object { $_ -match $pattern })
 }
 
-# The sync state the shell reports for an item (System.StorageProviderCustomStates),
-# as text, so a scenario can assert a state such as "Waiting to upload" or
-# "Conflict copy" is shown or cleared. Returns "" when the shell cannot be asked.
 # A file that came from the server has nothing to send, so no sync state may
 # have been shown for it. The run that follows a change has dropped the
 # client's own writes by the time Sync-Remote answers; the service logs every
@@ -315,35 +312,6 @@ function Assert-NoStateShown([string]$Relative) {
     $name = [regex]::Escape((Get-LocalPath $Relative))
     $shown = @((Read-LogText $script:E2EServiceLog) -split "`r?`n" | Where-Object { $_ -match "Explorer state for '$name': " })
     if ($shown.Count -gt 0) { throw "$Relative came from the server, yet a sync state was shown for it: $($shown -join ' | ')" }
-}
-
-function Get-ShellState([string]$Relative) {
-    $path = Get-LocalPath $Relative
-    $parent = (Split-Path -Parent $path).Replace("'", "''")
-    $name = (Split-Path -Leaf $path).Replace("'", "''")
-    try {
-        # Query from a fresh Shell.Application process. The in-process COM
-        # object can cache the old property value while the provider's async
-        # item-property writer is updating it.
-        $command = "`$i = (New-Object -ComObject Shell.Application).Namespace('$parent').ParseName('$name'); " +
-            "`$v = `$i.ExtendedProperty('System.StorageProviderCustomStates'); " +
-            "if (`$null -eq `$v) { '' } elseif (`$v -is [byte[]]) { [Text.Encoding]::Unicode.GetString([byte[]]`$v) } elseif (`$v -is [string]) { [string]`$v } elseif (`$v -is [array]) { ((@(`$v) | ForEach-Object { if (`$null -ne `$_.Value) { [string]`$_.Value } else { [string]`$_ } }) -join ' ') } elseif (`$null -ne `$v.Value) { [string]`$v.Value } else { [string]`$v }"
-        $start = New-Object System.Diagnostics.ProcessStartInfo
-        $start.FileName = 'powershell.exe'
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.RedirectStandardOutput = $true
-        $start.RedirectStandardError = $true
-        $start.ArgumentList.Add('-NoProfile')
-        $start.ArgumentList.Add('-Command')
-        $start.ArgumentList.Add($command)
-        $process = [System.Diagnostics.Process]::Start($start)
-        $output = $process.StandardOutput.ReadToEnd()
-        $process.WaitForExit()
-        return $output.Trim()
-    } catch {
-        return ""
-    }
 }
 
 function Assert-RemoteMissing([string]$Path) {

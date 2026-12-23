@@ -473,10 +473,6 @@ function Remove-RemoteFolder([string]$Path) {
     Invoke-ServerRclone @("purge", (Join-RemoteFolder $Path)) | Out-Null
 }
 
-function New-RemoteFolder([string]$Path) {
-    Invoke-ServerRclone @("mkdir", (Join-RemoteFolder $Path)) | Out-Null
-}
-
 function Move-RemoteFile([string]$From, [string]$To) {
     Invoke-ServerRclone @("moveto", (Join-RemoteSpec $From), (Join-RemoteSpec $To)) | Out-Null
 }

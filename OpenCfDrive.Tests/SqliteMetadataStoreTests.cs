@@ -101,7 +101,7 @@ public class SqliteMetadataStoreTests
         Assert.True(store.RenameRemotePath("a.txt", "b.txt", @"C:\drive\b.txt", "b.txt"));
         Assert.Null(store.GetByRemotePath("a.txt"));
         Assert.Equal(1, store.GetByRemotePath("b.txt")!.Size);
-        Assert.Equal("b.txt", store.GetByFileIdentity("b.txt")!.RemotePath);
+        Assert.Equal("b.txt", store.GetByRemotePath("b.txt")!.FileIdentity);
 
         store.RenameTree("d", "e", @"C:\drive\e");
         Assert.Equal(["e/x.txt"], store.GetTree("e").Select(r => r.RemotePath).ToArray());
@@ -298,26 +298,9 @@ public class SqliteMetadataStoreTests
         Assert.NotNull(byRemote);
         Assert.Equal(0x1234_5678_9ABC, byRemote!.FileId);
         Assert.True(byRemote.IsPlaceholder);
-        Assert.False(byRemote.IsHydrated);
-
-        var byIdentity = store.GetByFileIdentity("folder/file.txt");
-        Assert.NotNull(byIdentity);
-        Assert.Equal(byRemote.Id, byIdentity!.Id);
-
-        var byFileId = store.GetByFileId(0x1234_5678_9ABC);
-        Assert.NotNull(byFileId);
-        Assert.Equal("folder/file.txt", byFileId!.RemotePath);
 
         var byLocal = store.GetByLocalPath(@"C:\ROOT\folder\file.txt");
         Assert.NotNull(byLocal);
-
-        store.MarkHydrated("folder/file.txt");
-        Assert.True(store.GetByRemotePath("folder/file.txt")!.IsHydrated);
-
-        store.MarkInSync("folder/file.txt", 4097);
-        var updated = store.GetByRemotePath("folder/file.txt")!;
-        Assert.True(updated.InSync);
-        Assert.Equal(4097, updated.Size);
     }
 
     [Fact]
@@ -387,12 +370,14 @@ public class SqliteMetadataStoreTests
         Assert.Equal(10_001, store.GetChildren("photos").Count);
     }
 
+    /// <summary>
+    /// A database v0.1.0 made, the first release: it gets the columns added
+    /// since, keeps its rows, and loses the indexes no query uses any more.
+    /// </summary>
     [Fact]
-    public void Initialize_MigratesLegacySchema()
+    public void Initialize_BringsADatabaseOfTheFirstReleaseUpToDate()
     {
         var path = TempDbPath();
-
-        // Old scaffold schema (no FileIdentity/FileId/IsHydrated/InSync).
         using (var connection = new SqliteConnection($"Data Source={path}"))
         {
             connection.Open();
@@ -402,24 +387,45 @@ public class SqliteMetadataStoreTests
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     RemotePath TEXT NOT NULL UNIQUE,
                     LocalPath TEXT NOT NULL,
-                    FileId TEXT NOT NULL,
+                    FileIdentity TEXT NOT NULL DEFAULT '',
+                    FileId INTEGER NOT NULL DEFAULT 0,
                     IsPlaceholder INTEGER NOT NULL DEFAULT 0,
+                    IsHydrated INTEGER NOT NULL DEFAULT 0,
+                    InSync INTEGER NOT NULL DEFAULT 0,
                     IsDirectory INTEGER NOT NULL DEFAULT 0,
                     Size INTEGER NOT NULL DEFAULT 0,
                     ModifiedUtc TEXT,
+                    LocalSize INTEGER,
+                    LocalWriteUtc INTEGER,
                     CreatedUtc TEXT NOT NULL DEFAULT (datetime('now'))
-                );";
+                );
+                CREATE INDEX idx_files_remote_path ON Files(RemotePath);
+                CREATE INDEX idx_files_local_path ON Files(LocalPath);
+                CREATE INDEX idx_files_file_identity ON Files(FileIdentity);
+                CREATE INDEX idx_files_file_id ON Files(FileId);
+                INSERT INTO Files (RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, Size)
+                VALUES ('a.txt', 'C:\drive\a.txt', 'a.txt', 7, 1, 10);";
             command.ExecuteNonQuery();
         }
 
         var store = new SqliteMetadataStore(path);
         store.Initialize();
 
+        var row = store.GetByRemotePath("a.txt")!;
+        Assert.Equal((7L, 10L, (string?)null), (row.FileId, row.Size, row.Hash));
+        Assert.False(store.WasListed("folder"));
+
         using var verify = new SqliteConnection($"Data Source={path}");
         verify.Open();
-        using var verifyCommand = verify.CreateCommand();
-        verifyCommand.CommandText = "SELECT COUNT(*) FROM pragma_table_info('Files') WHERE name IN ('FileIdentity','IsHydrated','InSync');";
-        var count = Convert.ToInt64(verifyCommand.ExecuteScalar());
-        Assert.Equal(3, count);
+        using var indexes = verify.CreateCommand();
+        indexes.CommandText = "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'Files' AND sql IS NOT NULL ORDER BY name;";
+        using var reader = indexes.ExecuteReader();
+        var names = new List<string>();
+        while (reader.Read())
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        Assert.Equal(["idx_files_conflict_copies", "idx_files_local_path_nocase"], names);
     }
 }

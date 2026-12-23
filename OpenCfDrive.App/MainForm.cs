@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Services;
-using OpenCfDrive.Core.Updates;
 
 namespace OpenCfDrive.App;
 

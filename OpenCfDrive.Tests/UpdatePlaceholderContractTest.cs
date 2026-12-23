@@ -48,7 +48,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.True(placeholders.QueryState(path).InSync, "UpdateFromRemote did not leave the file in sync.");
 
             Assert.Equal(content.Length, new FileInfo(path).Length);
-            Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+            Assert.Equal(0, GetOnDiskSize(path));
             Assert.Equal("new-content-from-server", File.ReadAllText(path));
         });
     }
@@ -185,7 +185,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             output.WriteLine($"UpdateFromRemote(discard) on an edited file -> {HResult.Describe(hr)}");
             Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
             Assert.True(placeholders.QueryState(path).InSync, "The replaced file is not in sync.");
-            Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+            Assert.Equal(0, GetOnDiskSize(path));
             Assert.Equal("new-content-from-server", File.ReadAllText(path));
         });
     }
@@ -210,7 +210,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.Equal("synced-content", File.ReadAllText(path));
             Assert.Equal(synced, SizeAndWriteTime(path));
 
-            Assert.True(placeholders.Dehydrate(path), "Freeing up space failed.");
+            Assert.True(placeholders.Dehydrate(path, content.Length), "Freeing up space failed.");
             Assert.Equal(synced, SizeAndWriteTime(path));
 
             var serverTime = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero).AddTicks(1234567);
@@ -485,7 +485,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
                 output.WriteLine($"UpdateFromRemote on a downloaded read-only file (checked first: {checkedFirst}) -> {HResult.Describe(hr)}");
                 Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
                 Assert.True(placeholders.QueryState(path).InSync, "The replaced file is not in sync.");
-                Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+                Assert.Equal(0, GetOnDiskSize(path));
                 Assert.True(IsReadOnly(path), "The file is no longer read-only.");
                 Assert.Equal("new-content-from-server", File.ReadAllText(path));
             });
@@ -544,14 +544,11 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Free up space frees a downloaded read-only file, as the engine asks
-    /// for it (with the file's size) and without it, and the file stays
-    /// read-only. Both went through a Cloud Files handle with write access.
+    /// Free up space frees a downloaded read-only file, and the file stays
+    /// read-only. It went through a Cloud Files handle with write access.
     /// </summary>
-    [SkippableTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Dehydrate_FreesADownloadedReadOnlyFile_AndKeepsItReadOnly(bool withSize)
+    [SkippableFact]
+    public void Dehydrate_FreesADownloadedReadOnlyFile_AndKeepsItReadOnly()
     {
         var content = Encoding.UTF8.GetBytes("old-content");
 
@@ -561,8 +558,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.Equal("old-content", File.ReadAllText(path));
             WhileReadOnly(path, () =>
             {
-                var freed = withSize ? placeholders.Dehydrate(path, new FileInfo(path).Length) : placeholders.Dehydrate(path);
-                Assert.True(freed, $"Freeing up space failed for a read-only file (with its size: {withSize}).");
+                Assert.True(placeholders.Dehydrate(path, new FileInfo(path).Length), "Freeing up space failed for a read-only file.");
                 Assert.False(CloudPlaceholderService.HasLocalData(path), "Freeing up space left the file on disk.");
                 Assert.True(IsReadOnly(path), "The file is no longer read-only.");
                 Assert.Equal("old-content", File.ReadAllText(path));
@@ -694,7 +690,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.ThrowsAny<IOException>(() => File.ReadAllBytes(path));
             limit = long.MaxValue;
 
-            var onDisk = CloudPlaceholderService.GetOnDiskSize(path);
+            var onDisk = GetOnDiskSize(path);
             output.WriteLine($"after a broken-off download: partial={placeholders.QueryState(path).Partial} on disk={onDisk}");
             Assert.True(placeholders.QueryState(path).Partial, "The whole file was downloaded.");
             Assert.True(onDisk > 0, "Nothing was downloaded.");
@@ -705,7 +701,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
             Assert.Equal(before, fetches());
             Assert.Equal(123, new FileInfo(path).Length);
-            Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+            Assert.Equal(0, GetOnDiskSize(path));
             Assert.True(placeholders.QueryState(path).InSync, "UpdateFromRemote did not leave the file in sync.");
         });
     }
@@ -757,7 +753,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.True(CfApi.Succeeded(hr), $"UpdateFromRemote failed with {HResult.Describe(hr)}");
             Assert.Equal(before, fetches());
             Assert.Equal(content.Length, new FileInfo(path).Length);
-            Assert.Equal(0, CloudPlaceholderService.GetOnDiskSize(path));
+            Assert.Equal(0, GetOnDiskSize(path));
             Assert.True(placeholders.QueryState(path).InSync, "UpdateFromRemote did not leave the file in sync.");
         });
     }
@@ -840,7 +836,7 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             Assert.True(placeholders.QueryState(renamed).InSync, "UpdateFileIdentity cleared in-sync.");
 
             Assert.Equal(before, fetches());
-            Assert.Equal(hydrateFirst ? content.Length : 0, CloudPlaceholderService.GetOnDiskSize(renamed));
+            Assert.Equal(hydrateFirst ? content.Length : 0, GetOnDiskSize(renamed));
         });
     }
 
@@ -935,6 +931,24 @@ public class UpdatePlaceholderContractTest(ITestOutputHelper output)
             }
         }
     }
+
+    /// <summary>
+    /// Bytes actually allocated on disk. A dehydrated placeholder reports its
+    /// full logical size through <see cref="FileInfo.Length"/> but zero here.
+    /// </summary>
+    private static long GetOnDiskSize(string localPath)
+    {
+        var low = GetCompressedFileSizeW(localPath, out var high);
+        if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0)
+        {
+            return -1;
+        }
+
+        return ((long)high << 32) + low;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetCompressedFileSizeW(string fileName, out uint fileSizeHigh);
 
     private static void Transfer(CF_CALLBACK_INFO info, IntPtr buffer, long offset, long length, int status)
     {

@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Interop;
 
 namespace OpenCfDrive.Core.CloudFiles;
@@ -64,7 +63,5 @@ public static class CloudFilesCapability
 
 public static class HResult
 {
-    public static bool Failed(int hr) => hr < 0;
-
     public static string Describe(int hr) => $"0x{hr:X8}";
 }

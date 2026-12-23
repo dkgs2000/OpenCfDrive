@@ -120,14 +120,6 @@ public sealed record NotSyncedItem(string Path, string Problem, DateTimeOffset T
 {
     /// <summary>How many the service lists; the count says how many there are.</summary>
     public const int Most = 100;
-
-    /// <summary>The file's name.</summary>
-    [System.Text.Json.Serialization.JsonIgnore]
-    public string Name => Path[(Path.LastIndexOf('/') + 1)..];
-
-    /// <summary>The folder it is in, or "" at the top.</summary>
-    [System.Text.Json.Serialization.JsonIgnore]
-    public string Folder => Path.LastIndexOf('/') is >= 0 and var slash ? Path[..slash] : "";
 }
 
 /// <summary>

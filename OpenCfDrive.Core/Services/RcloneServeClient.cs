@@ -149,8 +149,6 @@ public sealed class RcloneServeClient : IDisposable
 
     private void CountBytes(int count) => Interlocked.Add(ref _bytesFetched, count);
 
-    public void ResetBytesFetched() => Interlocked.Exchange(ref _bytesFetched, 0);
-
     public void Dispose() => _httpClient.Dispose();
 
     /// <summary>Bounded read-only view over a stream, used for exact range reads.</summary>

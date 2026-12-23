@@ -4,7 +4,6 @@ using System.Text;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Services;
-using OpenCfDrive.Core.Storage;
 using OpenCfDrive.Tests.TestSupport;
 using Xunit.Abstractions;
 

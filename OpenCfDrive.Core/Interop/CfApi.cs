@@ -11,8 +11,6 @@ namespace OpenCfDrive.Core.Interop;
 // OpenCfDrive.Tests/CfInteropLayoutTests.cs.
 internal static class CfApi
 {
-    internal const int S_OK = 0;
-
     [DllImport("cldapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     internal static extern int CfGetPlatformInfo(out CF_PLATFORM_INFO platformVersion);
 
@@ -113,14 +111,6 @@ internal static class CfApi
         uint fileIdentityLength,
         CF_CONVERT_FLAGS convertFlags,
         out long convertUsn,
-        IntPtr overlapped);
-
-    [DllImport("cldapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    internal static extern int CfDehydratePlaceholder(
-        IntPtr fileHandle,
-        long startingOffset,
-        long length,
-        CF_DEHYDRATE_FLAGS dehydrateFlags,
         IntPtr overlapped);
 
     /// <summary>A handle with no more than attribute access will do.</summary>
@@ -443,16 +433,6 @@ internal struct CF_OPERATION_TRANSFER_PLACEHOLDERS
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct CF_OPERATION_RETRIEVE_DATA
-{
-    public CF_OPERATION_RETRIEVE_DATA_FLAGS Flags;
-    public IntPtr Buffer;
-    public long Offset;
-    public long Length;
-    public long ReturnedLength;
-}
-
-[StructLayout(LayoutKind.Sequential)]
 internal struct CF_CALLBACK_REGISTRATION
 {
     public CF_CALLBACK_TYPE Type;
@@ -568,7 +548,6 @@ internal enum CF_CONNECT_FLAGS : uint
 internal enum CF_OPERATION_TYPE : uint
 {
     CF_OPERATION_TYPE_TRANSFER_DATA = 0,
-    CF_OPERATION_TYPE_RETRIEVE_DATA = 1,
     CF_OPERATION_TYPE_ACK_DATA = 2,
     CF_OPERATION_TYPE_RESTART_HYDRATION = 3,
     CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS = 4,
@@ -591,12 +570,6 @@ internal enum CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS : uint
     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION = 0x00000002,
 }
 
-[Flags]
-internal enum CF_OPERATION_RETRIEVE_DATA_FLAGS : uint
-{
-    CF_OPERATION_RETRIEVE_DATA_FLAG_NONE = 0x00000000,
-}
-
 internal enum CF_PIN_STATE
 {
     CF_PIN_STATE_UNSPECIFIED = 0,
@@ -616,13 +589,6 @@ internal enum CF_SET_PIN_FLAGS : uint
 internal enum CF_HYDRATE_FLAGS : uint
 {
     CF_HYDRATE_FLAG_NONE = 0x00000000,
-}
-
-[Flags]
-internal enum CF_DEHYDRATE_FLAGS : uint
-{
-    CF_DEHYDRATE_FLAG_NONE = 0x00000000,
-    CF_DEHYDRATE_FLAG_BACKGROUND = 0x00000001,
 }
 
 [Flags]
