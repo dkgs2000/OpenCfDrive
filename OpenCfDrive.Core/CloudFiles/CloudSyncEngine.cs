@@ -80,6 +80,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
     private volatile int _askedForSoFar;
 
+    /// <summary>The items left out for their name, which the user was told of (see <see cref="LeaveOutUnusable"/>).</summary>
+    private readonly ConcurrentDictionary<string, byte> _leftOut = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Folders whose last listing the server answered with "not found". The
     /// first time is expected (deleted or renamed there) and only logged: the
@@ -935,7 +938,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// where its entries land on disk. Their rows keep the server's paths
     /// until the move re-keys them.
     /// </param>
-    private async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
+    internal async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
         string relativeDirectory,
         CancellationToken cancellationToken,
         string? landingDirectory = null)
@@ -955,6 +958,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             items = await WithTimesWhereNeededAsync(relativeDirectory, items, known, cancellationToken).ConfigureAwait(false);
         }
+
+        items = LeaveOutUnusable(items);
         var listedPaths = new HashSet<string>(StringComparer.Ordinal);
         var changed = new List<ChangedFile>();
 
@@ -1140,6 +1145,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         return entries;
+    }
+
+    /// <summary>
+    /// Items whose name Windows can't use are left out, and stay on the server
+    /// as they are. The user is told of each once while the service runs.
+    /// </summary>
+    private List<CloudItem> LeaveOutUnusable(IReadOnlyList<CloudItem> items)
+    {
+        var usable = items.ToLookup(item => ServerNames.AreUsable(item.RelativePath));
+        foreach (var item in usable[false].Where(item => _leftOut.TryAdd(item.RelativePath, 0)))
+        {
+            ReportProblem($"Windows can't use the name of '{item.RelativePath}', so it is not shown here. It stays on the server.");
+        }
+
+        return usable[true].ToList();
     }
 
     /// <summary>

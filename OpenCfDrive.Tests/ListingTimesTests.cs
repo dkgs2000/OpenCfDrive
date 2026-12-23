@@ -54,6 +54,10 @@ public class ListingTimesTests
         Assert.False(ListingTimes.Needed(ListedFolder(), known: null, present: false));
 
     [Fact]
+    public void AFileLeftOutForItsName_IsNeverAskedForItsTime() =>
+        Assert.False(ListingTimes.Needed(new() { Path = "photos/what?.jpg", Name = "what?.jpg", Size = 5 }, known: null, present: false));
+
+    [Fact]
     public void ListedWithItsTime_ThePlaceholderShowsIt_AndItIsTheServers()
     {
         var time = ListingTimes.ForPlaceholder(Listed("md5:aa", ServerTime), known: null, ListedAt);

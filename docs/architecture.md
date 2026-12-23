@@ -92,9 +92,11 @@ The invariants below spell out how.
   gone (after unregistering and registering again, for instance). The
   exceptions are an item the user deleted, moved or renamed whose change has
   not reached the server yet, and a new local file not uploaded yet where the
-  server has one of its own (its upload keeps both). A server folder found on
-  disk as a plain folder (unregistering leaves them so) is converted back into
-  a placeholder with on-demand population, so it is listed when opened. The
+  server has one of its own (its upload keeps both). Items whose name Windows
+  can't use are left out, with an error (`LeaveOutUnusable`). A server folder
+  found on disk as a plain folder (unregistering leaves them so) is converted
+  back into a placeholder with on-demand population, so it is listed when
+  opened. The
   callback must always be completed. An unanswered request blocks the shell
   until cfapi gives up after 60 s with `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`.
   The new items' rows are written to the state database in one transaction

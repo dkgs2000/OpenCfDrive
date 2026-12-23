@@ -19,12 +19,14 @@ internal static class ListingTimes
     /// Whether the server's time of a listed item has to be asked for: that
     /// of a file without a hash, whose time is what tells a change, and that
     /// of a file here whose hash changed, which takes the server's new time.
-    /// A folder has no content to tell, and a new file is told by its hash.
+    /// A folder has no content to tell, a new file is told by its hash, and one
+    /// whose name Windows can't use is left out.
     /// </summary>
     /// <param name="known">The item's row, when this client has one.</param>
     /// <param name="present">Whether that item is on disk here (one that is not is handed out again).</param>
     public static bool Needed(CloudItem item, FileRecord? known, bool present) =>
         !item.IsDirectory &&
+        ServerNames.AreUsable(item.RelativePath) &&
         (item.Hash is null ||
          (known is not null && present && FileVersions.SameHash(known.Hash, item.Hash) != true));
 

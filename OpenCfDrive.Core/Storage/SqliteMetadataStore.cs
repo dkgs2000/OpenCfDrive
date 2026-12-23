@@ -106,6 +106,13 @@ public sealed class SqliteMetadataStore
         ";
         indexes.ExecuteNonQuery();
 
+        // Listings leave out names Windows can't use; an earlier version could
+        // still have rows for them.
+        connection.CreateFunction("usable", (string path) => ServerNames.AreUsable(path));
+        using var unusable = connection.CreateCommand();
+        unusable.CommandText = "DELETE FROM Files WHERE NOT usable(RemotePath);";
+        unusable.ExecuteNonQuery();
+
         // Config table for engine settings (no machine env needed)
         using var configTable = connection.CreateCommand();
         configTable.CommandText = @"
