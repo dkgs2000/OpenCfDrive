@@ -849,7 +849,7 @@ public sealed record FileRow(
     string? Hash = null);
 
 /// <summary>A delete or rename the user made that has not reached the server yet.</summary>
-/// <param name="FileId">A deleted folder's, 0 for anything else.</param>
+/// <param name="FileId">The item's, 0 when unknown (also of what an older version kept).</param>
 public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath, long FileId = 0);
 
 public sealed class FileRecord

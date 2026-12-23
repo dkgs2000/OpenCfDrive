@@ -325,6 +325,57 @@ public sealed class FolderDeleteContractTests : IDisposable
         Assert.Equal("docs/keep/k.txt", Cmd($"type \"{drive.PathOf(@"keep\k.txt")}\""));
     }
 
+    /// <summary>
+    /// Windows refuses to delete a folder that is not empty, or a read-only
+    /// file, after it has told of the delete. Renamed then, and the service
+    /// stopped before a run saw any of it: it is renamed on the server. Renamed
+    /// only while the service is stopped, which nobody reports, a folder stays
+    /// on the server as it was.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("docs", "rd", false)]
+    [InlineData(@"docs\a.txt", "del /q /a", false)]
+    [InlineData("docs", "rd", true)]
+    [InlineData(@"docs\a.txt", "del /q /a", true)]
+    public async Task WhatIsRenamed_AfterItsDeleteWasRefused_IsKept_AlsoAfterARestart(string item, string delete, bool whileStopped)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "docs/sub/b.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+
+        // Offline, so that no run plans the delete alone.
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        var path = drive.PathOf(item);
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        var refused = drive.Next("NOTIFY_DELETE");
+        Cmd($"{delete} \"{path}\" 2>&1");
+        await refused.WaitAsync(Timeout);
+        if (whileStopped)
+        {
+            await drive.StopAsync();
+        }
+
+        Assert.Equal("", Cmd($"ren \"{path}\" renamed 2>&1"));
+        if (!whileStopped)
+        {
+            await drive.StopAsync();
+        }
+
+        server.ComeBack();
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        var (old, now) = item == "docs" ? ("docs/a.txt", "renamed/a.txt") : ("docs/a.txt", "docs/renamed");
+        Assert.True(OnServer(item == "docs" && whileStopped ? old : now));
+        Assert.Equal(item == "docs" && whileStopped, OnServer(old));
+        Assert.Equal("docs/a.txt", Cmd($"type \"{drive.PathOf(now.Replace('/', '\\'))}\""));
+    }
+
     private string Url => _env!.WebDavUrl;
 
     private async Task<Drive> StartAsync(string? url = null)

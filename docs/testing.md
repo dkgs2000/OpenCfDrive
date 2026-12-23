@@ -315,8 +315,8 @@ drive, after which the server is expected to match:
   shell's file operation, which does other than `Remove-Item`): gone here and
   on the server, and it stays gone (C36, cloud mode). `FolderDeleteContractTests`
   has the other cases: flat, empty, never opened, with a downloaded or a
-  read-only file, `rd /s`, a refused `rd`, offline, deleted twice, and marked
-  by an earlier version
+  read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
+  earlier version, and renamed after a refused delete, with a restart in between
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)
