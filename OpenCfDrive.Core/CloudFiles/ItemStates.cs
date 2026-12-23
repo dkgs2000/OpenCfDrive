@@ -63,8 +63,11 @@ public sealed class ItemStates : IDisposable
     private TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
-    public ItemStates(Action<string>? log = null, bool enabled = true)
-        : this(new ShellItemStateWriter(), log, enabled)
+    /// <param name="log">Told each state shown, and what could not be.</param>
+    /// <param name="enabled">False: nothing is shown, only counted.</param>
+    /// <param name="listing">Called with a folder before the shell lists it, to find a file in it; what it gives is disposed once that is over.</param>
+    public ItemStates(Action<string>? log = null, bool enabled = true, Func<string, IDisposable?>? listing = null)
+        : this(new ShellItemStateWriter(listing: listing), log, enabled)
     {
     }
 
@@ -73,6 +76,7 @@ public sealed class ItemStates : IDisposable
         _writer = writer;
         _log = log;
         _enabled = enabled;
+        _idle.SetResult(); // nothing to apply yet
         _worker = Task.Run(RunAsync);
     }
 
@@ -196,9 +200,9 @@ public sealed class ItemStates : IDisposable
     /// <summary>Must be called under <see cref="_gate"/>.</summary>
     private void Request(string localPath, ItemState? state)
     {
-        // A new batch starts a new idle signal; one still being applied keeps
-        // the old one until its batch is done.
-        if (_pending.Count == 0)
+        // The first request after all were applied starts a new idle signal;
+        // one made while others are being applied is waited for with them.
+        if (_idle.Task.IsCompleted)
         {
             _idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -265,8 +269,7 @@ public sealed class ItemStates : IDisposable
                     }
                 }
 
-                // Under the lock: a request made meanwhile starts a new idle
-                // signal, which this one must not complete.
+                // Under the lock: with a request made meanwhile it is not idle yet.
                 lock (_gate)
                 {
                     if (_pending.Count == 0)
@@ -352,7 +355,8 @@ public sealed class ItemStates : IDisposable
 /// item stayed on show until a refresh (seen on a new, empty folder).
 /// </summary>
 /// <param name="itemChanged">Told the item's path once its state is written (default <see cref="ShellNotify.ItemChanged"/>).</param>
-internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null) : IItemStateWriter
+/// <param name="listing">See <see cref="ItemStates"/>: the shell lists the folder an item is in to find it, as a program would.</param>
+internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null, Func<string, IDisposable?>? listing = null) : IItemStateWriter
 {
     private readonly Action<string> _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
 
@@ -366,6 +370,7 @@ internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null) :
 
         cancellationToken.ThrowIfCancellationRequested();
 
+        using var listed = Path.GetDirectoryName(localPath) is { } folder ? listing?.Invoke(folder) : null;
         IStorageItem item = File.Exists(localPath)
             ? await StorageFile.GetFileFromPathAsync(localPath)
             : await StorageFolder.GetFolderFromPathAsync(localPath);

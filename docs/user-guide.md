@@ -180,9 +180,9 @@ choose **Theme** in Settings. Windows 10 has no dark mode for them.
   points (for example `s3 (AWS), region eu-west-1` or
   `crypt over gdrive:secret`), the space used and free, if the server
   reports it, how many items the drive tracks and how much it has downloaded,
-  and how many folders it asks the server about in the background (those
-  holding something on this computer), with how many of them are due in the
-  next minute.
+  and how many folders it asks the server about in the background (those you
+  have opened on this computer), with how many of them are due in the next
+  minute.
   It never shows passwords, keys or tokens.
 - **Recent activity:** uploads, downloads, deletes and warnings, newest first.
   Point at a line to read all of it.
@@ -265,10 +265,9 @@ already downloaded.
   them right away, or open the folder: one that is open in Explorer is checked
   as you open it, when you press F5, once your uploads to it are done, and
   every 30 seconds while it stays open.
-  An online-only folder - one whose files have not
-  been downloaded - is not re-listed every 30 seconds. Once 30 seconds have
-  passed since it was last listed, the next time you open it OpenCfDrive
-  lists it from the server, so it shows what changed there meanwhile.
+  Folders you opened before but have no downloaded files in are checked the
+  same way, ten every 30 seconds at most. With more than about 600 of them, a
+  change can take longer than 30 minutes to show.
 - **Folders you have never opened are not read** until you open them. The drive
   is never crawled.
 - **Your changes go to the server.** That includes new files, edits, deletes,
@@ -425,14 +424,17 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   uploads to it are done. What changed there appears by itself a moment later,
   as soon as the server has answered.
   While it stays open it is checked again every 30 seconds (less often on a
-  server that takes long to list it). This is for Explorer's own windows and
-  tabs: a program's "Open" or "Save as" window, or another file manager, shows
-  what the background check last found.
-- **Many opened folders do not mean many listings.** Only folders that hold
-  something local (a downloaded, kept or edited file, or a pinned folder) are
-  listed in the background, and those that do not change less and less often
-  (see above). Online-only folders are listed when you open them, and while
-  they are open, so opening many folders does not drive up per-folder polling.
+  server that takes long to list it).
+- **A folder another program opens** (an "Open" or "Save as" window, another
+  file manager, a script) is checked on the server then too. The program shows
+  what is on this PC right away; many show what changed only when you refresh
+  them or open the folder again. While the screen is off, only the background
+  check looks for changes.
+- **Many opened folders do not mean many listings.** Folders that do not change
+  are listed less and less often (see above), and of those that hold nothing on
+  this computer at most ten every 30 seconds, however many you have opened. But
+  a program that goes through the whole drive (a virus scan, a backup, a search)
+  has each folder you opened before checked on the server, one after the other.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.

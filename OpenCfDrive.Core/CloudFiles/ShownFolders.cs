@@ -5,12 +5,14 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// so what changed there turns up where it is looked at: as a folder is opened
 /// or gone to, as it is refreshed, once the uploads to it are over, and every
 /// poll interval for as long as a window shows it. The window shows what is on
-/// this PC at once, and what the look finds is added to it. A folder no window
-/// shows is left to the background sync, which looks less and less often
-/// (<see cref="FolderPollSchedule"/>).
+/// this PC at once, and what the look finds is added to it. So does a folder a
+/// program reads, once, as that says nothing of how long it is of use
+/// (<see cref="Read"/>). Any other is left to the background sync, which looks
+/// less and less often (<see cref="FolderPollSchedule"/>).
 ///
-/// One look at a time, the folder asked for last first, and none for a folder
-/// that is not shown any more once it has its turn. A server that takes long to
+/// One look at a time, the folder asked for last first, those of windows before
+/// those programs read (they can be many), and none for a folder a window does
+/// not show any more once it has its turn. A server that takes long to
 /// list a folder is not asked all the time: a folder that stays open is looked
 /// at for a tenth of the time at most.
 /// </summary>
@@ -43,8 +45,8 @@ internal sealed class ShownFolders : IAsyncDisposable
     private readonly CancellationTokenSource _stopping = new();
 
     private readonly object _gate = new();
-    private readonly List<(string Directory, DateTimeOffset At)> _asked = [];
-    private readonly List<(string Directory, DateTimeOffset At)> _waiting = [];
+    private readonly List<Asked> _asked = [];
+    private readonly List<Asked> _waiting = [];
     private readonly List<(string Directory, DateTimeOffset At)> _refreshed = [];
     private readonly Dictionary<string, (DateTimeOffset At, TimeSpan Took)> _listed = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>When each was last looked at because the uploads to it were over.</summary>
@@ -199,6 +201,18 @@ internal sealed class ShownFolders : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// A program lists this local folder (<see cref="FolderReads"/>): it is
+    /// looked at as one a window goes to, though no window may show it.
+    /// </summary>
+    public void Read(string folder)
+    {
+        if (DirectoryOf(folder) is { } directory)
+        {
+            AskShown(directory, refreshed: false, read: true);
+        }
+    }
+
     /// <summary>The server path of a folder a window shows; null where it has none, or it cannot be told now.</summary>
     private string? DirectoryOf(string folder)
     {
@@ -214,7 +228,7 @@ internal sealed class ShownFolders : IAsyncDisposable
         }
     }
 
-    private void AskShown(string directory, bool refreshed)
+    private void AskShown(string directory, bool refreshed, bool read = false)
     {
         lock (_gate)
         {
@@ -222,7 +236,7 @@ internal sealed class ShownFolders : IAsyncDisposable
             var age = _listed.TryGetValue(directory, out var last) ? now - last.At : TimeSpan.MaxValue;
             if (age >= (refreshed ? RefreshedAgain : OpenedAgain))
             {
-                Ask(directory);
+                Ask(directory, read: read);
             }
             else if (refreshed && !_stopping.IsCancellationRequested)
             {
@@ -273,15 +287,20 @@ internal sealed class ShownFolders : IAsyncDisposable
 
     private static TimeSpan Apart(TimeSpan took) => took < LongestApart / LooksApart ? took * LooksApart : LongestApart;
 
-    private void Ask(string directory, DateTimeOffset? at = null)
+    private void Ask(string directory, DateTimeOffset? at = null, bool read = false)
     {
         lock (_gate)
         {
             // One that waits for a run does not have to wait for its end: the
             // server may be back, long before a large upload is over.
             var waited = _waiting.RemoveAll(waiting => Same(waiting.Directory, directory)) > 0;
+            var before = _asked.Find(asked => Same(asked.Directory, directory));
             _asked.RemoveAll(asked => Same(asked.Directory, directory));
-            _asked.Add((directory, waited ? DateTimeOffset.MaxValue : at ?? _time.GetUtcNow()));
+            _asked.Add(new(
+                directory,
+                waited ? DateTimeOffset.MaxValue : at ?? _time.GetUtcNow(),
+                ByWindow: !read || waited || before.ByWindow,
+                ByProgram: read || before.ByProgram));
             LookSoon();
         }
     }
@@ -300,7 +319,7 @@ internal sealed class ShownFolders : IAsyncDisposable
     {
         while (true)
         {
-            (string Directory, DateTimeOffset At) next;
+            Asked next;
             lock (_gate)
             {
                 if (_asked.Count == 0 || _stopping.IsCancellationRequested)
@@ -309,8 +328,10 @@ internal sealed class ShownFolders : IAsyncDisposable
                     return;
                 }
 
-                next = _asked[^1];
-                _asked.RemoveAt(_asked.Count - 1);
+                var turn = _asked.FindLastIndex(asked => asked.ByWindow);
+                turn = turn < 0 ? _asked.Count - 1 : turn;
+                next = _asked[turn];
+                _asked.RemoveAt(turn);
                 if (_listed.TryGetValue(next.Directory, out var last) && last.At >= next.At)
                 {
                     continue; // Listed since it was asked for.
@@ -319,7 +340,8 @@ internal sealed class ShownFolders : IAsyncDisposable
 
             try
             {
-                if (!Contains(next.Directory))
+                var shown = Contains(next.Directory);
+                if (!shown && !next.ByProgram)
                 {
                     continue;
                 }
@@ -351,11 +373,15 @@ internal sealed class ShownFolders : IAsyncDisposable
                 }
 
                 // Not listed, but looked at: how soon it may be asked for again
-                // counts from now. After the run it is, however soon that is.
+                // counts from now. After the run it is, however soon that is,
+                // for a window; the program has long read what it read.
                 lock (_gate)
                 {
                     _waiting.RemoveAll(waiting => Same(waiting.Directory, next.Directory));
-                    _waiting.Add((next.Directory, DateTimeOffset.MaxValue));
+                    if (shown)
+                    {
+                        _waiting.Add(new(next.Directory, DateTimeOffset.MaxValue, ByWindow: true, ByProgram: false));
+                    }
                 }
             }
             catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
@@ -369,6 +395,9 @@ internal sealed class ShownFolders : IAsyncDisposable
     }
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A folder that is to have its turn, since when, and for whom.</summary>
+    private readonly record struct Asked(string Directory, DateTimeOffset At, bool ByWindow, bool ByProgram);
 
     public async ValueTask DisposeAsync()
     {

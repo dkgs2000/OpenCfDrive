@@ -88,6 +88,42 @@ function Update-LocalFolder([string]$Folder) {
     }
 }
 
+# Deletes for good as Explorer does, with the shell's own file operation, which
+# says that all went well also where something stayed.
+function Remove-LocalInExplorer([string]$Relative) {
+    if (-not ("OpenCfDriveE2E.Shell" -as [type])) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+namespace OpenCfDriveE2E
+{
+    public static class Shell
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Operation
+        {
+            public IntPtr Window; public uint What; public string From; public string To;
+            public ushort Flags; public int Aborted; public IntPtr Names; public string Title;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperationW(ref Operation operation);
+
+        // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI.
+        public static int Delete(string path)
+        {
+            var operation = new Operation { What = 3, From = path + "\0\0", Flags = 0x4 | 0x10 | 0x400 };
+            var result = SHFileOperationW(ref operation);
+            return result != 0 ? result : operation.Aborted;
+        }
+    }
+}
+'@
+    }
+    $result = [OpenCfDriveE2E.Shell]::Delete((Get-LocalPath $Relative))
+    if ($result -ne 0) { throw "The shell did not delete '$Relative' ($result)." }
+}
+
 # The names in a local folder, sorted, listed as Explorer lists it: the first
 # listing of a folder asks the server.
 function Get-LocalNames([string]$Folder) {
@@ -119,6 +155,42 @@ function Wait-Local {
         try { [bool](& $localCheck) } catch { $false }
     } -TimeoutSeconds $TimeoutSeconds -PollMilliseconds 200
     if (-not $ok) { throw $Because }
+}
+
+# Lists $Folder, and does nothing else, until the client puts $Name in it:
+# whether it does. A list counts only once the client follows the folder again,
+# some 12 s after it was last read, and nothing tells when that is. So it is
+# listed again where Windows reports no new file for 5 s. The watch is on the
+# whole drive: the client cannot follow a folder that is open.
+function Wait-LocalByListing([string]$Folder, [string]$Name, [int]$TimeoutSeconds = 60) {
+    $created = "created-" + [guid]::NewGuid()
+    $watcher = New-Object System.IO.FileSystemWatcher $script:E2EScenarioRoot
+    $watcher.IncludeSubdirectories = $true
+    Register-ObjectEvent -InputObject $watcher -EventName Created -SourceIdentifier $created | Out-Null
+    $watcher.EnableRaisingEvents = $true
+    try {
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-LocalNames $Folder) -contains $Name) { return $true }
+            if (Wait-Event -SourceIdentifier $created -Timeout 5) {
+                Remove-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+            }
+        }
+        return ((Get-LocalNames $Folder) -contains $Name)
+    }
+    finally {
+        Unregister-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+        Remove-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+        $watcher.Dispose()
+    }
+}
+
+# Why the client follows no program's reads: the screen is off, or Windows does
+# not say. Nothing where it does, or where its log says nothing of it, which
+# must not pass for a reason.
+function Get-ScreenOffReason {
+    $said = @((Read-LogText $script:E2EServiceLog) -split "`r?`n" | Where-Object { $_ -match "The screen is (on|off): |Windows does not tell when the screen goes off" })
+    if ($said.Count -gt 0 -and $said[-1] -notmatch "The screen is on: ") { return $said[-1].Trim() }
 }
 
 # The drive's entry in Explorer's navigation pane, as a path Explorer opens.
@@ -402,11 +474,15 @@ function New-E2EScenario {
         # run started is behind the proxy that does it.
         [switch]$SlowsServer,
         # Puts many files on the server: skipped against a real one.
-        [switch]$LoadsServer
+        [switch]$LoadsServer,
+        # Has the client told of what programs read, which it is not while the
+        # screen is off (Get-ScreenOffReason).
+        [switch]$NeedsScreen
     )
     [pscustomobject]@{
         Id = $Id; Name = $Name; Run = $Run; Budget = $Budget; CloudOnly = [bool]$CloudOnly
         PausesServer = [bool]$PausesServer; SlowsServer = [bool]$SlowsServer; LoadsServer = [bool]$LoadsServer
+        NeedsScreen = [bool]$NeedsScreen
     }
 }
 
@@ -784,9 +860,6 @@ function Get-E2EScenarios {
             Wait-Local "" { Test-Local "s22-dir" } "s22-dir did not appear locally."
             if (-not (Test-OnlineOnlyFolder "s22-dir")) { throw "s22-dir shows as available before it was ever listed." }
             Wait-Local "s22-dir" { Test-Local "s22-dir/f.txt" } "s22-dir\f.txt did not appear locally."
-            # Keep one file locally so this folder exercises the local-folder
-            # polling path; online-only folders are intentionally refreshed only
-            # when they are opened again after the poll interval.
             Assert-Local "s22-dir/f.txt" "s22"
             if (Test-OnlineOnlyFolder "s22-dir") { throw "s22-dir still shows as online-only after it was listed." }
             Set-RemoteFile "s22-dir/g.txt" "g"
@@ -949,15 +1022,15 @@ function Get-E2EScenarios {
             Assert-Local "s31-dir/offline.txt" "offline"
         }
 
-        # A folder opened once is not re-listed on every sync run (a run may
-        # mark it to be listed when next opened), and keeps its files.
-        New-E2EScenario "S32" "a folder opened once is not re-listed by sync runs and keeps its files" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        # A folder opened once has its turn like the others: the scheduled
+        # runs right after it was listed leave it alone, and it keeps its files.
+        New-E2EScenario "S32" "a folder opened once is not re-listed by the next scheduled runs and keeps its files" -Budget @{ DownloadBytes = 3 } -CloudOnly {
             Set-RemoteFile "s32-dir/f.txt" "s32"
             Wait-Local "" { Test-Local "s32-dir" } "s32-dir did not appear locally."
             Wait-Local "s32-dir" { Test-Local "s32-dir/f.txt" } "s32-dir\f.txt did not appear locally."
             $from = Get-LogLength $script:E2ERcloneLog
-            Sync-Remote
-            Sync-Remote
+            Sync-Scheduled
+            Sync-Scheduled
             $listings = @(Get-RcloneListings $from "s32-dir")
             if ($listings.Count -gt 0) { throw "After being opened, s32-dir was listed $($listings.Count) time(s) by sync runs: $($listings -join ' | ')" }
             if (-not (Test-Local "s32-dir/f.txt")) { throw "s32-dir\f.txt is gone although s32-dir stays populated." }
@@ -1038,24 +1111,34 @@ function Get-E2EScenarios {
             Assert-RemoteText "s34.txt" "s34-server-v2-longer"
         }
 
-        # A folder holding nothing local is not listed by sync runs: a run
-        # marks it to be listed when it is next opened, and opening it shows
-        # what changed on the server meanwhile.
-        New-E2EScenario "S35" "an online-only folder is marked by a sync run, and opening it shows the server's change" -Budget @{ DownloadBytes = 15 } -CloudOnly {
+        # A folder holding nothing local is kept current by the sync runs too,
+        # and never goes back to online-only: Explorer cannot delete one that
+        # did (C36).
+        New-E2EScenario "S35" "an opened folder holding nothing local gets the server's change from sync now, without being opened" -Budget @{ DownloadBytes = 15 } -CloudOnly {
             Set-RemoteFile "s35-dir/f.txt" "s35-v1"
             Wait-Local "" { Test-Local "s35-dir" } "s35-dir did not appear locally."
             Wait-Local "s35-dir" { Test-Local "s35-dir/f.txt" } "s35-dir\f.txt did not appear locally."
             Set-RemoteFile "s35-dir/f.txt" "s35-version-two"
             $from = Get-LogLength $script:E2ERcloneLog
             Sync-Remote
-            $listings = @(Get-RcloneListings $from "s35-dir")
-            if ($listings.Count -gt 0) { throw "A sync run listed the online-only s35-dir $($listings.Count) time(s): $($listings -join ' | ')" }
+            if (@(Get-RcloneListings $from "s35-dir").Count -eq 0) { throw "Sync now did not list s35-dir, which holds nothing local." }
+            Wait-Local "" { (Get-LocalLength "s35-dir/f.txt") -eq 15 } "Sync now did not bring the server's change to s35-dir\f.txt."
             # Read from its parent's entry, so it does not open the folder.
-            if (-not (Test-OnlineOnlyFolder "s35-dir")) { throw "The sync run did not mark s35-dir to be listed when it is next opened." }
-
-            Wait-Local "s35-dir" { (Get-LocalLength "s35-dir/f.txt") -eq 15 } "Opened again, s35-dir did not show the server's change to f.txt."
-            if (@(Get-RcloneListings $from "s35-dir").Count -eq 0) { throw "Opening s35-dir did not list it from the server." }
+            if (Test-OnlineOnlyFolder "s35-dir") { throw "A sync run made s35-dir online-only again." }
             Assert-Local "s35-dir/f.txt" "s35-version-two"
+        }
+
+        # A program lists the folder (this script does), and no sync run is
+        # asked for: the runs of the interval are a day apart, so only the
+        # reading can have brought what is new. Not Wait-Local, which asks for
+        # "sync now".
+        New-E2EScenario "S44" "a program that lists an opened folder has it looked at on the server: what is new there shows up without a sync run" -Budget @{} -CloudOnly -NeedsScreen {
+            Set-RemoteFile "s44-dir/a.txt" "a"
+            Wait-Local "" { Test-Local "s44-dir" } "s44-dir did not appear locally."
+            Wait-Local "s44-dir" { Test-Local "s44-dir/a.txt" } "s44-dir\a.txt did not appear locally."
+            Sync-Remote
+            Set-RemoteFile "s44-dir/new.txt" "new"
+            if (-not (Wait-LocalByListing "s44-dir" "new.txt")) { throw "Listing s44-dir did not have it looked at on the server." }
         }
 
         # A folder holding a downloaded file is kept current, but not asked
@@ -1174,9 +1257,8 @@ function Get-E2EScenarios {
         # download is restarted as that version. One grew; one was rewritten at
         # the same size, told by its time where the server keeps the time it
         # is sent (one that stamps its own can give the second of the version
-        # before, and then it is handed over as it is). The folder holds
-        # nothing local, so the sync run before marks it to be listed only when
-        # it is next opened, and nothing here opens it: only the download can
+        # before, and then it is handed over as it is). No sync run comes
+        # between the change and the reads: only the download can
         # find the change. A sync run after the reads sends nothing back and
         # keeps no conflict copy: neither file was edited here.
         New-E2EScenario "S43" "a file changed on the server is read whole at its new size, and an edit of it is no conflict" -Budget @{ DownloadBytes = 43; Uploads = 1 } -CloudOnly {
@@ -1514,8 +1596,7 @@ function Get-E2EScenarios {
             Assert-Local "client-folder-listed-renamed/sub/v.txt" "v"
         }
         # Explorer's New folder, left for a while before it is renamed: the
-        # sync run in between marks it to be listed from the server when next
-        # opened (it holds nothing local). The rename must still reach the
+        # sync run in between lists it. The rename must still reach the
         # server as a rename, not delete the folder there first.
         New-E2EScenario "C32" "client creates a folder, a sync run passes, then it is renamed: the server has it under the new name" -Budget @{ ServerFolders = 1; ServerRenames = 1; ServerDeletes = 1 } -CloudOnly {
             New-Item -ItemType Directory -Path (Get-LocalPath "c32-New folder") | Out-Null
@@ -1586,6 +1667,24 @@ function Get-E2EScenarios {
             Wait-Remote { Test-RemoteItem "c35-renamed.txt" } "c35-renamed.txt did not reach the server."
             Assert-RemoteMissing "c35-New Text Document.txt"
             Assert-Local "c35-renamed.txt" ""
+        }
+
+        # Deleted as Explorer does it, which is not what Remove-Item does (C10):
+        # the shell does not look into a folder Windows takes for not listed,
+        # and it leaves a folder empty that had subfolders; and it says that all
+        # went well either way. The folders were opened before, and nothing in
+        # them is on this PC. One removal per file, and one of the folder.
+        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 4 } -CloudOnly {
+            Set-RemoteFile "c36-dir/a.txt" "a"
+            Set-RemoteFile "c36-dir/sub/b.txt" "b"
+            Set-RemoteFile "c36-dir/sub/deep/c.txt" "c"
+            Wait-Local "" { Test-Local "c36-dir" } "c36-dir did not appear locally."
+            foreach ($folder in @("c36-dir", "c36-dir/sub", "c36-dir/sub/deep")) { Update-LocalFolder $folder }
+            Sync-Remote
+            Remove-LocalInExplorer "c36-dir"
+            Wait-Remote { -not (Test-RemoteItem "c36-dir/a.txt") -and -not (Test-RemoteItem "c36-dir/sub/deep/c.txt") -and -not (Test-RemoteItem "c36-dir") } "c36-dir is still on the server."
+            Sync-Remote
+            if (Test-Local "c36-dir") { throw "c36-dir is still here, or came back." }
         }
 
         # ---------------- a slow or big server ----------------
@@ -1731,6 +1830,10 @@ function Invoke-E2EScenarios {
         }
         if ($scenario.LoadsServer -and $script:E2EBackend -eq "remote") {
             $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "it would put 10,000 files on a real server" })
+            continue
+        }
+        if ($scenario.NeedsScreen -and ($screenOff = Get-ScreenOffReason)) {
+            $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "programs' reads are not followed here: $screenOff" })
             continue
         }
 

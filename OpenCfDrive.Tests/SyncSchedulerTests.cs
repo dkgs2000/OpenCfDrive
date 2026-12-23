@@ -40,6 +40,24 @@ public sealed class SyncSchedulerTests : IDisposable
         }, Interval, _time);
     }
 
+    /// <summary>What a long run asks, to let the next one have its turn.</summary>
+    [Fact]
+    public async Task ARunIsWaiting_FromTheChangeOrTheRequest_UntilItStarts()
+    {
+        _scheduler.Start();
+        var run = await NextRunAsync();
+        Assert.False(_scheduler.IsRunWaiting);
+
+        _scheduler.RequestLocalRun(); // its delay is not over yet
+        Assert.True(_scheduler.IsRunWaiting);
+        var asked = _scheduler.SyncNowAsync();
+        run.SetResult();
+        run = await NextRunAsync();
+        Assert.False(_scheduler.IsRunWaiting);
+        run.SetResult();
+        await asked.WaitAsync(Timeout);
+    }
+
     private IReadOnlyList<bool> Kinds
     {
         get
@@ -239,30 +257,6 @@ public sealed class SyncSchedulerTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, before);
-        }
-    }
-
-    [Fact]
-    public void TheRelistAge_CanBeZero_AndIsTheIntervalWhenNotSet()
-    {
-        var interval = Environment.GetEnvironmentVariable(SyncScheduler.IntervalVariable);
-        var relist = Environment.GetEnvironmentVariable(SyncScheduler.RelistVariable);
-        try
-        {
-            Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, "7");
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, "0");
-            Assert.Equal(TimeSpan.Zero, SyncScheduler.ConfiguredRelistAge());
-
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, "-1");
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
-
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, null);
-            Assert.Equal(TimeSpan.FromSeconds(7), SyncScheduler.ConfiguredRelistAge());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, interval);
-            Environment.SetEnvironmentVariable(SyncScheduler.RelistVariable, relist);
         }
     }
 
