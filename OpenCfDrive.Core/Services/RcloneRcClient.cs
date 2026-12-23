@@ -887,6 +887,18 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
+    /// Deletes a directory with all that is in it (<c>operations/purge</c>): one
+    /// request, or on a remote that cannot, file by file, so it has no time limit
+    /// while rclone is there.
+    /// </summary>
+    public Task DeleteDirectoryAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
+    {
+        // An empty path is the whole remote.
+        ArgumentException.ThrowIfNullOrWhiteSpace(remoteDirectory.Trim('/'), nameof(remoteDirectory));
+        return PostWhileAliveAsync("operations/purge", new { fs, remote = remoteDirectory }, cancellationToken);
+    }
+
+    /// <summary>
     /// Removes empty directories at and below a path (<c>operations/rmdirs</c>).
     /// A directory that still holds files is left alone, so this never
     /// deletes anything the client has not seen. Missing paths are fine.

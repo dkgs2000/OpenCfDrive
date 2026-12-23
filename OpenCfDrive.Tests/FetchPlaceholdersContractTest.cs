@@ -131,13 +131,12 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Offline (the server could not be reached), a folder never listed shows
-    /// what is on this PC at once and the server is not asked, as in Nextcloud
-    /// and OneDrive. It is left unlisted, so once a check reaches the server
-    /// opening it lists it.
+    /// Offline (the server could not be reached), a folder never listed is an
+    /// error at once, not an empty folder, and the server is not asked. It is
+    /// left unlisted, so once a check reaches the server opening it lists it.
     /// </summary>
     [SkippableFact]
-    public void Offline_AFolderShowsWhatIsLocal_AndIsListedOnceTheServerAnswers()
+    public void Offline_AFolderNeverListedIsAnError_AndIsListedOnceTheServerAnswers()
     {
         Skip.IfNot(
             Prerequisites.CloudFilesAvailable,
@@ -183,7 +182,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             Assert.True(placeholders.EnableOnDemandPopulation(syncRoot));
 
             server.Failed("the test took it offline");
-            Assert.Empty(Enumerate(syncRoot));
+            Assert.False(Opens(syncRoot), "A folder that cannot be listed was shown as empty.");
             Assert.Empty(calls);
             Assert.True(placeholders.QueryState(syncRoot).Partial, "An offline answer must leave the folder unlisted.");
 
@@ -285,10 +284,10 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         }
 
         /// <summary>Opens the folder from another process, as Explorer does.</summary>
-        public Task<List<string>> Open() => Task.Run(() => _test.Enumerate(SyncRoot));
+        public Task<List<string>?> Open() => Task.Run(() => _test.EnumerateOrFail(SyncRoot));
 
         /// <summary>Opens the folder, and waits 10 s for its listing: the server is checked, and answers.</summary>
-        public async Task<Task<List<string>>> OpenAndCheckAsync()
+        public async Task<Task<List<string>?>> OpenAndCheckAsync()
         {
             var opened = Open();
             await _listingStarted.Task.WaitAsync(Wait);
@@ -370,6 +369,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         folder.Answer("photo-1.jpg", "photo-2.jpg");
         var names = await opened.WaitAsync(Wait);
 
+        Assert.NotNull(names);
         Assert.Contains("photo-1.jpg", names);
         Assert.Contains("photo-2.jpg", names);
         Assert.True(folder.Server.IsOnline);
@@ -397,7 +397,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         var opened = await folder.OpenAndCheckAsync();
         await folder.ListingGetsFiveMinutesAsync();
         await folder.PassWindowsWaitAsync(FirstOpenTimer);
-        Assert.Empty(await opened.WaitAsync(Wait));
+        Assert.Null(await opened.WaitAsync(Wait)); // an error, not an empty folder
         Assert.True(folder.Partial, "A folder not listed yet must stay partially populated.");
 
         var filled = folder.NextListed();
@@ -409,6 +409,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         Assert.Equal(folder.SyncRoot, told.Folder);
         Assert.False(told.Partial, "Explorer was told before the folder was fully populated: Windows would ask for its listing again.");
         var names = await folder.Open().WaitAsync(Wait);
+        Assert.NotNull(names);
         Assert.Contains("photo-1.jpg", names);
         Assert.Contains("photo-2.jpg", names);
         Assert.Equal(1, folder.Listings);
@@ -430,7 +431,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         var opened = await folder.OpenAndCheckAsync();
         await folder.ListingGetsFiveMinutesAsync();
         await folder.PassWindowsWaitAsync(FirstOpenTimer);
-        Assert.Empty(await opened.WaitAsync(Wait));
+        Assert.Null(await opened.WaitAsync(Wait)); // an error, not an empty folder
 
         // Past the 1 s in which a request gets nothing new.
         folder.Time.Pass(TimeSpan.FromSeconds(2));
@@ -439,6 +440,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         folder.Answer("photo-1.jpg", "photo-2.jpg");
         var names = await again.WaitAsync(Wait);
 
+        Assert.NotNull(names);
         Assert.Contains("photo-1.jpg", names);
         Assert.Contains("photo-2.jpg", names);
         Assert.Equal(1, folder.Listings);
@@ -462,7 +464,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         var opened = await folder.OpenAndCheckAsync();
         await folder.ListingGetsFiveMinutesAsync();
         await folder.PassWindowsWaitAsync(FirstOpenTimer);
-        Assert.Empty(await opened.WaitAsync(Wait));
+        Assert.Null(await opened.WaitAsync(Wait)); // an error, not an empty folder
 
         folder.Time.Fire(ListingTimer);
         var problem = await folder.Problem.WaitAsync(Wait);
@@ -490,27 +492,49 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
     /// <summary>
     /// Lists the directory from another process, the way Explorer does.
     /// </summary>
+    /// <summary>Whether another program can list the folder: <c>dir</c> ends with 1 where it gets an error, or nothing.</summary>
+    private static bool Opens(string directory)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c dir /b /a \"{directory}\\..\\drive\" > nul 2>&1 & robocopy \"{directory}\" \"{directory}.copy\" /L /R:0 > nul")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        Assert.True(process.WaitForExit(TimeSpan.FromSeconds(70)), $"Listing '{directory}' did not finish.");
+        return process.ExitCode < 8; // 8 and up: robocopy could not read it
+    }
+
     private List<string> Enumerate(string directory)
+    {
+        var names = EnumerateOrFail(directory);
+        Assert.True(names is not null, $"Listing '{directory}' failed.");
+        return names;
+    }
+
+    /// <returns>Null for an error.</returns>
+    private List<string>? EnumerateOrFail(string directory)
     {
         var clock = Stopwatch.StartNew();
         var start = new ProcessStartInfo("cmd.exe", $"/d /c dir /b /a \"{directory}\"")
         {
             RedirectStandardOutput = true,
+            RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEnd();
+        var error = process.StandardError.ReadToEnd().Trim();
         Assert.True(process.WaitForExit(TimeSpan.FromSeconds(70)), $"Listing '{directory}' did not finish.");
         var names = stdout
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
             .Where(n => n != "File Not Found")
             .ToList();
         clock.Stop();
-        output.WriteLine($"enumerated '{directory}' in {clock.ElapsedMilliseconds} ms: {string.Join(", ", names)}");
+        output.WriteLine($"enumerated '{directory}' in {clock.ElapsedMilliseconds} ms: {string.Join(", ", names)} {error}");
 
         // Anything near the 60 s cfapi timeout means the callback was not answered.
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"Enumerating '{directory}' took {clock.Elapsed}.");
-        return names;
+        return process.ExitCode == 0 ? names : null;
     }
 }

@@ -748,10 +748,11 @@ function Get-E2EScenarios {
         # the client's rclone keeps running. An opened folder is listed from
         # disk and never waits; the first listing of a folder never opened
         # waits for the server in vain (the one error allowed) and puts the
-        # drive offline; from then on, as in Nextcloud and OneDrive, folders
-        # show what is local at once. Using the drive checks the server again,
+        # drive offline; from then on folders answer at once. One never opened
+        # is an error, not an empty folder: a program that moves it away would
+        # take nothing along. Using the drive checks the server again,
         # so back online opening it lists it.
-        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is empty, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -PausesServer {
+        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is an error, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -PausesServer {
             Set-RemoteFile "s18-seen/cached.txt" "seen"
             Set-RemoteFile "s18-unseen/later.txt" "later"
             Wait-Local "" { (Test-Local "s18-seen") -and (Test-Local "s18-unseen") } "s18-seen and s18-unseen did not appear locally."
@@ -767,11 +768,13 @@ function Get-E2EScenarios {
                 Assert-Local "s18-seen/cached.txt" "seen"
 
                 $clock.Restart()
-                $unseen = @(Get-ChildItem -LiteralPath (Get-LocalPath "s18-unseen") -Force)
+                $refused = $null
+                try { [void]@(Get-ChildItem -LiteralPath (Get-LocalPath "s18-unseen") -Force -ErrorAction Stop) }
+                catch { $refused = $_.Exception.Message }
                 $unseenMs = $clock.ElapsedMilliseconds
-                if ($unseen.Count -ne 0) { throw "Offline, the never-opened s18-unseen is not empty: $($unseen.Name -join ', ')." }
+                if (-not $refused) { throw "Offline, the never-opened s18-unseen was shown as empty." }
 
-                Write-E2ELog "  offline listings fell back to what is local in $seenMs ms and $unseenMs ms"
+                Write-E2ELog "  offline listings answered in $seenMs ms and $unseenMs ms (the unopened one: $refused)"
                 if ([Math]::Max($seenMs, $unseenMs) -gt 30000) { throw "An offline listing took over 30 s to fall back." }
             } finally {
                 Resume-E2EBackend
@@ -1296,9 +1299,8 @@ function Get-E2EScenarios {
             Assert-RemoteText "docs/moved.txt" "move-me"
             Assert-RemoteMissing "client/move-me.txt"
         }
-        # The two files, then one removal of the emptied folder (its
-        # subfolder included).
-        New-E2EScenario "C10" "client deletes a folder with files" -Budget @{ ServerDeletes = 3 } {
+        # One delete, whatever is in it.
+        New-E2EScenario "C10" "client deletes a folder with files" -Budget @{ ServerDeletes = 1 } {
             Remove-Item -LiteralPath (Get-LocalPath "client-folder-delete") -Recurse -Force
             Assert-RemoteMissing "client-folder-delete/x.txt"
             Assert-RemoteMissing "client-folder-delete/sub/y.txt"
@@ -1637,8 +1639,8 @@ function Get-E2EScenarios {
         # the shell does not look into a folder Windows takes for not listed,
         # and it leaves a folder empty that had subfolders; and it says that all
         # went well either way. The folders were opened before, and nothing in
-        # them is on this PC. One removal per file, and one of the folder.
-        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 4 } {
+        # them is on this PC. One delete, whatever is in them.
+        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 1 } {
             Set-RemoteFile "c36-dir/a.txt" "a"
             Set-RemoteFile "c36-dir/sub/b.txt" "b"
             Set-RemoteFile "c36-dir/sub/deep/c.txt" "c"
@@ -1684,11 +1686,11 @@ function Get-E2EScenarios {
             if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }
             Assert-Local "s37-slow/b.txt" "b"
         }
-        # Past Windows' wait (50 s) the folder opens empty, as it would with
-        # nothing from the server, and the listing goes on: when it ends, the
-        # folder fills in from it, without being listed again, and Explorer is
-        # told. The drive stays online throughout.
-        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it opens empty, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
+        # Past Windows' wait (50 s) the folder is an error, not empty (moved
+        # away then, its files would be lost), and the listing goes on: when it
+        # ends, the folder fills in from it, without being listed again, and
+        # Explorer is told. The drive stays online throughout.
+        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it is an error, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
             Set-RemoteFile "s38-slow/a.txt" "a"
             Set-RemoteFile "s38-slow/b.txt" "b"
             Wait-Local "" { Test-Local "s38-slow" } "s38-slow did not appear locally."
@@ -1697,12 +1699,14 @@ function Get-E2EScenarios {
             Suspend-E2EListing "s38-slow"
             try {
                 $clock = [System.Diagnostics.Stopwatch]::StartNew()
-                $names = @(Get-LocalNames "s38-slow")
+                $refused = $null
+                try { $names = @(Get-LocalNames "s38-slow") }
+                catch { $refused = $_.Exception.Message }
                 $ms = $clock.ElapsedMilliseconds
-                Write-E2ELog "  s38-slow opened after $ms ms with: $(if ($names.Count -gt 0) { $names -join ', ' } else { 'nothing' })"
-                if ((Get-E2EProxyState).holding -ne 1) { throw "The proxy was not holding the listing of s38-slow when the folder opened." }
-                if ($names.Count -ne 0) { throw "s38-slow opened with '$($names -join ', ')' though its listing had not ended." }
-                if ($ms -lt 49000) { throw "s38-slow opened after $ms ms, before Windows' wait was up." }
+                if (-not $refused) { throw "s38-slow opened with '$($names -join ', ')' though its listing had not ended." }
+                Write-E2ELog "  s38-slow was refused after $ms ms: $refused"
+                if ((Get-E2EProxyState).holding -ne 1) { throw "The proxy was not holding the listing of s38-slow when the folder was refused." }
+                if ($ms -lt 49000) { throw "s38-slow was refused after $ms ms, before Windows' wait was up." }
                 if (-not (Test-OnlineOnlyFolder "s38-slow")) { throw "s38-slow shows as listed though its listing has not ended." }
                 $state = (Get-ServiceAnswer "status").State
                 if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }
