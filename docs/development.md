@@ -137,8 +137,11 @@ Engine state (the SQLite metadata) lives outside the sync root:
 
 The hash comes from the full sync-root path, so each sync root has its own
 database. State is never written inside the sync root, because that folder is
-user data and is watched for uploads. If `%LOCALAPPDATA%` isn't writable, the
-service falls back to `%TEMP%\OpenCfDrive\state`.
+user data and is watched for uploads. If the database can't be opened, or is
+missing while the folder is registered as a drive, the service syncs nothing and
+says so in its status (`SqliteMetadataStore.Open`). It never goes on with an
+empty one: without the state, a file downloaded earlier looks edited, and would
+go over a newer version on the server.
 
 The app asks the running service for its status through a named pipe,
 `opencfdrive-<hash>` (the same hash as the database), which only the same user

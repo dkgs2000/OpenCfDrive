@@ -22,6 +22,8 @@ when something goes wrong. The [README](../README.md) has the short version.
 - [rclone](https://rclone.org), plus a remote configured in it. OpenCfDrive
   runs rclone but doesn't include it. You can install rclone yourself, or have
   OpenCfDrive download it for you.
+- A normal folder on this PC for the drive. A folder inside OneDrive, or inside
+  any other synced folder, isn't supported.
 
 ## Installing
 
@@ -227,7 +229,7 @@ check itself couldn't finish, a message says so.
 
 | Setting | What it does |
 | --- | --- |
-| Drive folder | Where the drive lives. Default: `%USERPROFILE%\OpenCfDrive`. |
+| Drive folder | Where the drive lives: a normal folder, not one inside OneDrive or another synced folder. Default: `%USERPROFILE%\OpenCfDrive`. |
 | Name | The drive's name in Explorer's navigation pane. Leave it empty for the default: **OpenCfDrive**, or **OpenCfDrive - *folder name*** for a folder with another name. Changing it restarts the sync service, which renames the drive in place. A name can't start with `@`, because Windows refuses it. |
 | rclone remote | The remote to show, such as `myremote:` or `myremote:backup`. |
 | rclone | **OpenCfDrive runs it** (the default), or **I run rclone rcd myself** at the address you give. |
@@ -420,6 +422,13 @@ it on the server.
 The rclone that OpenCfDrive runs listens only on `127.0.0.1`, on a free port,
 and needs a login that is made up for each run. Windows ends it whenever the
 sync service ends, and OpenCfDrive restarts it if it stops on its own.
+
+The sync state is what tells a file you edited from one that changed on the
+server. If it is missing or damaged, the drive doesn't start and the app says
+so, because old files could go over newer ones otherwise. If **Restart syncing**
+in the icon's menu doesn't help, choose a new, empty drive folder in Settings.
+The old folder stays as a normal folder, so copy over what you edited there and
+was not uploaded yet.
 
 ## Good to know
 

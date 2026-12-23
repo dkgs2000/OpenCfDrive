@@ -839,10 +839,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             // First, while nothing else has changed yet: the state of a folder
-            // that held another remote's drive no longer applies.
+            // that held another remote's drive no longer applies. It starts
+            // with a new one, as the service takes a missing one for lost.
             if (change.DiscardOldState)
             {
-                SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(after.SyncRoot.Value));
+                var database = SyncStatePaths.DatabasePath(after.SyncRoot.Value);
+                SqliteMetadataStore.Delete(database);
+                new SqliteMetadataStore(database).Initialize();
             }
 
             if (change.OldSyncRootToUnregister is { } oldRoot && SyncRootRegistrar.IsSyncRoot(oldRoot))

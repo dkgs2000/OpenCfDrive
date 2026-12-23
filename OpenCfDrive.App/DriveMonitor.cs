@@ -125,7 +125,7 @@ internal sealed record DriveSnapshot(
         Status is not null &&
         (!string.Equals(Status.SyncRoot, Settings.SyncRoot.Value, StringComparison.OrdinalIgnoreCase) ||
          !string.Equals(Status.Remote, Settings.Remote.Value, StringComparison.Ordinal) ||
-         (Status.Rclone?.Managed ?? true) != Settings.ManageRclone ||
+         (Status.Rclone is { } rclone && rclone.Managed != Settings.ManageRclone) ||
          (!Settings.ManageRclone && !string.Equals(Status.RcUrl, Settings.RcUrl.Value, StringComparison.OrdinalIgnoreCase)));
 }
 
