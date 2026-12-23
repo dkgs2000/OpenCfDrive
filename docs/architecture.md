@@ -391,12 +391,18 @@ The invariants below spell out how.
   planned, so it is one delete on the server too. Where a file in it was deleted
   after it, it still had files when it was tried: a program tried `rd` on it,
   which Windows refuses, and the folder stays, unless it is tried again later.
-  The journal keeps the id of a deleted folder for this: after a restart
-  nothing else tells that the folder there is the one that was deleted.
+  The journal keeps the id for this: after a restart nothing else tells that
+  the folder there is the one that was deleted.
 - **Windows may refuse a rename after it was reported,** too: the file it
   would replace is open, say. The same file id tells: a renamed item that is
   still at its old name, or was reported there later, was not renamed, and
-  the server copy keeps its name.
+  the server copy keeps its name. The same goes for a delete: where `del` was
+  refused for a read-only file, or `rd` for a folder that is not empty, and the
+  item is renamed after that, it is renamed on the server too, not deleted. The
+  journal keeps the ids, so this is so after a restart as well; there a rename
+  whose item is at neither name still counts, as nobody reports what is done
+  while the service is stopped. A folder deleted before a restart is not deleted
+  on the server if it is anywhere in the drive: it was renamed meanwhile.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at
   that moment. A program that saves by putting the old file aside, the new one

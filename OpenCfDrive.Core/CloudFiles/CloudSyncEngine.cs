@@ -2101,6 +2101,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     string? ILocalSide.NameOf(string localPath) => LocalFileVersion.NameAt(localPath);
 
+    bool ILocalSide.Has(long fileId) => LocalFileVersion.FindIn(_syncRootPath, fileId) is not null;
+
     bool ILocalSide.IsHydrating(string localPath) => _connection?.IsHydratingUnder(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);

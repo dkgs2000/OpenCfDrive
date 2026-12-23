@@ -16,9 +16,11 @@ public enum LocalChangeKind
 /// <see cref="LocalChangeKind.Changed"/>. <paramref name="Synced"/> is the size
 /// and write time a deleted file had when last in sync, which a move reported
 /// as delete + create is told by. <paramref name="FileId"/> is the deleted or
-/// renamed item's NTFS file id, 0 when unknown (the watcher reports none, and
-/// the journal keeps only those of deleted folders). <paramref name="JournalId"/>
-/// is its row in the store's journal (deletes and renames), 0 when it has none.
+/// renamed item's NTFS file id, 0 when unknown (the watcher reports none).
+/// <paramref name="JournalId"/> is its row in the store's journal (deletes and
+/// renames), 0 when it has none. <paramref name="BeforeStart"/>: it was
+/// reported before the service was last started, and what was done to the item
+/// while it was stopped was not.
 /// </summary>
 public sealed record LocalChange(
     long Seq,
@@ -31,7 +33,8 @@ public sealed record LocalChange(
     (long Length, DateTime LastWriteUtc)? Synced = null,
     SyncRootConnection.RenameSource? Source = null,
     long JournalId = 0,
-    DateTimeOffset RecordedAt = default);
+    DateTimeOffset RecordedAt = default,
+    bool BeforeStart = false);
 
 /// <summary>
 /// The local changes waiting for the next sync run, in the order they were
@@ -112,10 +115,10 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             return;
         }
 
-        // A folder's id: Windows may have refused the delete, or left the
-        // folder behind (see LocalChangePlanner), and only the id tells that
-        // the folder there is still that one once the service was restarted.
-        var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath, fileId: isDirectory ? fileId : 0);
+        // With its id, as a rename: Windows may have refused either, or left a
+        // deleted folder behind (see LocalChangePlanner), and only the id tells
+        // that what is there is still that item once the service was restarted.
+        var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath, fileId: fileId);
         Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, synced, null, journal));
         if (before is not null)
         {
@@ -125,7 +128,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
 
     public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
     {
-        var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath);
+        var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath, fileId);
         Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), null, source, journal));
 
         AlsoWrittenAt(oldLocalPath, newLocalPath);
@@ -162,9 +165,10 @@ public sealed class LocalChanges(SqliteMetadataStore store)
                     continue;
                 }
 
-                _changes.Add(row.Kind == PendingChangeKind.Delete
-                    ? new LocalChange(++_seq, LocalChangeKind.Deleted, row.LocalPath, null, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'), null, null, row.Id, DateTimeOffset.UtcNow)
-                    : new LocalChange(++_seq, LocalChangeKind.Renamed, row.LocalPath, row.NewLocalPath, row.RemotePath, 0, row.RemotePath.EndsWith('/'), null, null, row.Id, DateTimeOffset.UtcNow));
+                var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
+                _changes.Add(new LocalChange(
+                    ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),
+                    JournalId: row.Id, RecordedAt: DateTimeOffset.UtcNow, BeforeStart: true));
             }
         }
     }
@@ -309,6 +313,9 @@ public interface ILocalSide
     /// which <see cref="Find"/> ignores as Windows does; null when there is none.
     /// </summary>
     string? NameOf(string localPath);
+
+    /// <summary>Whether the item with this file id is anywhere in the drive.</summary>
+    bool Has(long fileId);
 
     /// <summary>A download is on its way at or below the path.</summary>
     bool IsHydrating(string localPath);
@@ -494,9 +501,12 @@ public static class LocalChangePlanner
         // which something reported of it later says, or the drive now (it may
         // then only not be done yet: null; a move out of the drive downloads
         // the item first). Or if a renamed one never was at its new name: it
-        // is not there, and nothing reported took it from there. A rename that
-        // changes only the case leaves it at both, as Windows has it: there
-        // the name itself tells.
+        // is not there, and nothing reported took it from there; but one from
+        // before the service was started may have left it since, unreported.
+        // For the same reason a folder deleted before that was not, if it is
+        // anywhere in the drive (of a file, that is found to be a move). A
+        // rename that changes only the case leaves it at both, as Windows has
+        // it: there the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var happened = new Dictionary<long, bool?>();
         bool? Happened(int index)
@@ -535,7 +545,12 @@ public static class LocalChangePlanner
                 return stayed == change.LocalPath && (side.IsHydrating(stayed) || now - change.RecordedAt < LeaveTimeout) ? null : false;
             }
 
-            return change.NewLocalPath is not { } arrived ||
+            if (change is { BeforeStart: true, Kind: LocalChangeKind.Deleted, IsDirectory: true } && side.Has(change.FileId))
+            {
+                return false;
+            }
+
+            return change.NewLocalPath is not { } arrived || change.BeforeStart ||
                    (side.Find(arrived) is { } there && (there.FileId == 0 || there.FileId == change.FileId)) ||
                    left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath));
         }
