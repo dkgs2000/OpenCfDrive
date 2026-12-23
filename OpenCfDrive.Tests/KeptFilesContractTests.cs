@@ -518,6 +518,54 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Problems);
     }
 
+    /// <summary>A folder freed inside a kept one (<c>attrib +U</c>, which marks only the folder) stays freed.</summary>
+    [SkippableFact]
+    public async Task AFolderFreedInAKeptOne_StaysFreed()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/sub/a.txt", "a"u8.ToArray());
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c dir /s /b \"{drive.PathOf("docs")}\"");
+        var kept = drive.Next("Always keep on this device: downloaded 'docs/sub/a.txt'");
+        await KeepAsync(drive, byItsFolder: true);
+        await kept.WaitAsync(Timeout);
+
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/sub/a.txt'");
+        await FreeAsync(drive, "docs/sub");
+        await freed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\sub\a.txt")), "The freed file was downloaded again.");
+        Assert.True(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\kept.txt")));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// The whole drive freed: done once too. Windows does not report the mark
+    /// of the top folder, and gives it to every folder made in it.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheWholeDrive_IsFreedOnce()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c type \"{Path.Combine(drive.PathOf("docs"), "kept.txt")}\" > nul");
+
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
+        File.SetAttributes(drive.Root, File.GetAttributes(drive.Root) | Unpinned);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await freed.WaitAsync(Timeout);
+        Assert.False(File.GetAttributes(drive.Root).HasFlag(Unpinned));
+
+        Run($"/c md \"{drive.PathOf("made")}\"");
+        Assert.False(File.GetAttributes(drive.PathOf("made")).HasFlag(Unpinned));
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>An empty file added to a kept folder is here at once: not asked for at every run.</summary>
     [SkippableFact]
     public async Task AnEmptyFileInAKeptFolder_IsNotDownloadedAgainAndAgain()

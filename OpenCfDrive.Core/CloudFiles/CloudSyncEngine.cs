@@ -1325,6 +1325,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
         LookAtWholeDriveIfDue(full);
+
+        // Windows does not report the mark of the top folder itself.
+        if (CloudPlaceholderService.AttributesOf(_syncRootPath) is { } attributes && (attributes & UnpinnedAttribute) != 0)
+        {
+            QueuePinChange(_syncRootPath);
+        }
+
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
         if (_server is not { IsOnline: false })
@@ -3884,6 +3891,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     if (!keep)
                     {
+                        // As Explorer does: in a kept folder, its own mark
+                        // says that this file is not kept.
+                        if (isFolder && !HasPin(file))
+                        {
+                            File.SetAttributes(file, File.GetAttributes(file) | UnpinnedAttribute);
+                        }
+
                         ApplyPinState(file, keepLocal: false);
                     }
                     else if (IsKept(file) && await KeepHereAsync(file, _stopping.Token).ConfigureAwait(false))

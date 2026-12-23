@@ -288,6 +288,7 @@ function Edit-Local([string]$Relative, [string]$Content) {
 # the server has it.
 function Assert-FreedAndOpened([string]$Relative, [string]$Expected) {
     $path = Get-LocalPath $Relative
+    Sync-Remote # only a file the client knows to be on the server is freed
     & attrib.exe -P +U $path | Out-Null
     if (-not (Wait-ForAttributes $path { ((Get-Item -LiteralPath $path -Force).Attributes -band 0x400000) -ne 0 })) {
         throw "$Relative was not freed."
@@ -1466,8 +1467,9 @@ function Get-E2EScenarios {
             Assert-Local "client/offline-renamed.txt" "offline-rename"
         }
         # Never the only copy of a change: it stays until it is uploaded, and is
-        # freed when that is asked for again. Opened again, it comes back whole: the edit grew it in place, and the
-        # platform's record of its size is the one the download fills.
+        # freed when that is asked for again. Opened again, it comes back whole:
+        # the edit grew it in place, and the platform's record of its size is
+        # the one the download fills.
         New-E2EScenario "C25" "free up space on a file with an unsynced edit: it stays until it is uploaded, is freed then, and opens whole" -Budget @{ DownloadBytes = 47; Uploads = 1; Lookups = 2 } {
             $path = Get-LocalPath "client/free-after-upload.txt"
             Assert-Local "client/free-after-upload.txt" "free-after-upload-v1"
