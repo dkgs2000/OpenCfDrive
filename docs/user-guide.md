@@ -438,6 +438,10 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.
+- **Names Windows can't use.** Other systems allow names that Windows doesn't,
+  for example with a `?` or `:` in them, or a dot or space at the end. Such
+  files and folders are left out of the drive, with an error that names them,
+  and stay on the server as they are. Rename them there to see them here.
 - **"Being used by another process."** A program that opens a file at the
   exact moment OpenCfDrive applies a server change to it can see this error.
   Opening the file again works.
