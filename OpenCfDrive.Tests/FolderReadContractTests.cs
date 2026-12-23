@@ -115,6 +115,59 @@ public sealed class FolderReadContractTests : IDisposable
     }
 
     /// <summary>
+    /// "Always keep" on a folder has the drive go through it once, which is no
+    /// read. What is saved in it later does not have that done again.
+    /// </summary>
+    [SkippableFact]
+    public async Task AKeptFolder_IsGoneThroughOnce_AndThatIsNoRead()
+    {
+        using var server = StartServer();
+        Put("kept/a.txt", "kept/sub/b.txt");
+        await using var drive = await StartAsync(server);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        var (kept, sub) = (drive.PathOf("kept"), drive.PathOf(@"kept\sub"));
+        await HoldAsync(drive, sub);
+        _read.Clear();
+        var downloaded = drive.Next("Always keep on this device: downloaded 'kept/sub/b.txt'");
+        await KeepAsync("kept");
+        await downloaded.WaitAsync(Timeout);
+
+        await HoldAsync(drive, sub);
+        Cmd($"echo c>\"{kept}\\c.txt\"");
+        Directory.SetLastWriteTimeUtc(kept, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)); // Windows need not report the folder at the first change in it
+        await KeepAsync("docs");
+        Assert.Single(drive.Logged, message => message.Contains("'kept' was marked", StringComparison.Ordinal));
+        Assert.DoesNotContain("sub", _read);
+        Assert.Empty(drive.Problems);
+
+        async Task KeepAsync(string folder)
+        {
+            var marked = drive.Next($"Always keep on this device: '{folder}' was marked");
+            File.SetAttributes(drive.PathOf(folder), File.GetAttributes(drive.PathOf(folder)) | CloudSyncEngine.PinnedAttribute);
+            await marked.WaitAsync(Timeout);
+        }
+    }
+
+    /// <summary>A folder the server deleted goes here at once, with its read-only files, and that is no read: nothing asks for it again.</summary>
+    [SkippableFact]
+    public async Task AFolderTheServerDeleted_Goes_AndThatIsNoRead()
+    {
+        using var server = StartServer();
+        Put("old/a.txt", "old/sub/b.txt", "old/sub/deep/c.txt");
+        await using var drive = await StartAsync(server);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        Cmd($"attrib +r \"{drive.PathOf(@"old\sub\b.txt")}\"");
+        await HoldAsync(drive, [.. new[] { "old", @"old\sub", @"old\sub\deep" }.Select(drive.PathOf)]);
+        _read.Clear();
+        RcloneTestEnvironment.DeleteFile(_env!.WebDavUrl, "old/");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(Directory.Exists(drive.PathOf("old")));
+        Assert.Empty(_read);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
     /// The state Explorer shows for a file is written through the shell, which
     /// lists the folder the file is in to find it.
     /// </summary>

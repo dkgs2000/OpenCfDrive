@@ -157,6 +157,42 @@ function Wait-Local {
     if (-not $ok) { throw $Because }
 }
 
+# Lists $Folder, and does nothing else, until the client puts $Name in it:
+# whether it does. A list counts only once the client follows the folder again,
+# some 12 s after it was last read, and nothing tells when that is. So it is
+# listed again where Windows reports no new file for 5 s. The watch is on the
+# whole drive: the client cannot follow a folder that is open.
+function Wait-LocalByListing([string]$Folder, [string]$Name, [int]$TimeoutSeconds = 60) {
+    $created = "created-" + [guid]::NewGuid()
+    $watcher = New-Object System.IO.FileSystemWatcher $script:E2EScenarioRoot
+    $watcher.IncludeSubdirectories = $true
+    Register-ObjectEvent -InputObject $watcher -EventName Created -SourceIdentifier $created | Out-Null
+    $watcher.EnableRaisingEvents = $true
+    try {
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-LocalNames $Folder) -contains $Name) { return $true }
+            if (Wait-Event -SourceIdentifier $created -Timeout 5) {
+                Remove-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+            }
+        }
+        return ((Get-LocalNames $Folder) -contains $Name)
+    }
+    finally {
+        Unregister-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+        Remove-Event -SourceIdentifier $created -ErrorAction SilentlyContinue
+        $watcher.Dispose()
+    }
+}
+
+# Why the client follows no program's reads: the screen is off, or Windows does
+# not say. Nothing where it does, or where its log says nothing of it, which
+# must not pass for a reason.
+function Get-ScreenOffReason {
+    $said = @((Read-LogText $script:E2EServiceLog) -split "`r?`n" | Where-Object { $_ -match "The screen is (on|off): |Windows does not tell when the screen goes off" })
+    if ($said.Count -gt 0 -and $said[-1] -notmatch "The screen is on: ") { return $said[-1].Trim() }
+}
+
 # The drive's entry in Explorer's navigation pane, as a path Explorer opens.
 function Get-NavigationEntry {
     $manager = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
@@ -438,11 +474,15 @@ function New-E2EScenario {
         # run started is behind the proxy that does it.
         [switch]$SlowsServer,
         # Puts many files on the server: skipped against a real one.
-        [switch]$LoadsServer
+        [switch]$LoadsServer,
+        # Has the client told of what programs read, which it is not while the
+        # screen is off (Get-ScreenOffReason).
+        [switch]$NeedsScreen
     )
     [pscustomobject]@{
         Id = $Id; Name = $Name; Run = $Run; Budget = $Budget; CloudOnly = [bool]$CloudOnly
         PausesServer = [bool]$PausesServer; SlowsServer = [bool]$SlowsServer; LoadsServer = [bool]$LoadsServer
+        NeedsScreen = [bool]$NeedsScreen
     }
 }
 
@@ -1090,15 +1130,15 @@ function Get-E2EScenarios {
 
         # A program lists the folder (this script does), and no sync run is
         # asked for: the runs of the interval are a day apart, so only the
-        # reading can have brought what is new. The program gets what is here,
-        # so it is found by one of its next lists.
-        New-E2EScenario "S44" "a program that lists an opened folder has it looked at on the server: what is new there shows up without a sync run" -Budget @{} -CloudOnly {
+        # reading can have brought what is new. Not Wait-Local, which asks for
+        # "sync now".
+        New-E2EScenario "S44" "a program that lists an opened folder has it looked at on the server: what is new there shows up without a sync run" -Budget @{} -CloudOnly -NeedsScreen {
             Set-RemoteFile "s44-dir/a.txt" "a"
             Wait-Local "" { Test-Local "s44-dir" } "s44-dir did not appear locally."
             Wait-Local "s44-dir" { Test-Local "s44-dir/a.txt" } "s44-dir\a.txt did not appear locally."
             Sync-Remote
             Set-RemoteFile "s44-dir/new.txt" "new"
-            Wait-Local "s44-dir" { Test-Local "s44-dir/new.txt" } "Listing s44-dir did not have it looked at on the server."
+            if (-not (Wait-LocalByListing "s44-dir" "new.txt")) { throw "Listing s44-dir did not have it looked at on the server." }
         }
 
         # A folder holding a downloaded file is kept current, but not asked
@@ -1790,6 +1830,10 @@ function Invoke-E2EScenarios {
         }
         if ($scenario.LoadsServer -and $script:E2EBackend -eq "remote") {
             $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "it would put 10,000 files on a real server" })
+            continue
+        }
+        if ($scenario.NeedsScreen -and ($screenOff = Get-ScreenOffReason)) {
+            $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "programs' reads are not followed here: $screenOff" })
             continue
         }
 

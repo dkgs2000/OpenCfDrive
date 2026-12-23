@@ -76,6 +76,9 @@ public sealed class FolderReads : IDisposable
     /// <summary>What this process reads now.</summary>
     private readonly List<OwnReads> _ownReads = [];
     private volatile bool _screenOff;
+
+    /// <summary>What the log has of the screen: on (1), off (0) or nothing. Windows tells also when it is dimmed.</summary>
+    private int _said = -1;
     private volatile bool _disposed;
 
     /// <summary>No folder is taken before this (UTC ticks).</summary>
@@ -163,6 +166,13 @@ public sealed class FolderReads : IDisposable
     {
         // Before the lock: whoever has it now holds no more folders.
         _screenOff = off;
+        if (Interlocked.Exchange(ref _said, off ? 0 : 1) != (off ? 0 : 1))
+        {
+            _log?.Invoke(off
+                ? "The screen is off: which folders programs read is not followed until it is on."
+                : "The screen is on: the opened folders that programs read are looked at on the server.");
+        }
+
         if (!off)
         {
             TakeIn(TimeSpan.Zero);

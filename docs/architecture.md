@@ -252,12 +252,21 @@ The invariants below spell out how.
     One that is open in a program (a window on it, a command prompt in it)
     cannot be held, and is tried again every 12 s. The top folder never can:
     the file watcher has it open; every run lists it.
-  - What the drive itself lists is not to count. A sync run and a look go by the
-    store and by file, and list no folder that is held. The hourly look at the
-    whole drive does, and has all of them let go meanwhile; so does writing the
-    state Explorer shows for a file, for which the shell lists the folder it is
-    in: that one is let go. What is left is rare (a folder the user sets to
-    "Always keep", one the server deleted) and costs one look for each folder.
+  - What the drive itself lists is not to count: it would have the drive look at
+    folders on the server for nothing, and for a folder the server deleted,
+    whose removal goes through it, again and again. A sync run and a look go by
+    the store and by file, and list no folder that is held. Where one is listed,
+    it is let go before, and held again only after it:
+    - all of them for the hourly look at the whole drive (`LetGo`);
+    - one (`LetGoOf`) for writing the state Explorer shows for a file, for which
+      the shell lists the folder it is in, and, on a server that keeps no empty
+      folders, for seeing whether one that is not listed there is empty here;
+    - one with all below it (`LetGoUnder`) for removing a folder the server
+      deleted, and for finding the files in a folder that was set to "Always
+      keep" or "Free up space". Not for as long as those are downloaded.
+
+    Letting go of a folder changes the times that the one above it keeps of it,
+    which Windows reports as a change there. So the one above goes first.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened
@@ -605,7 +614,10 @@ The invariants below spell out how.
   could neither take the server's version nor be freed up. Nextcloud opens
   its Cloud Files handles without it too (`CF_OPEN_FILE_FLAG_NONE`). The
   read-only attribute is the user's: it's kept, and a read-only file syncs
-  like any other.
+  like any other. That goes for deletes too: Windows refuses to delete what is
+  read-only, so for what the server deleted the mark is cleared first, and put
+  back if the delete fails (`LocalDelete`). A file with an edit that was not
+  sent is never deleted, read-only or not.
 - **Metadata-only updates use a handle without data access.** A Cloud Files
   handle (`CfOpenFileWithOplock`) to a placeholder that is not fully on disk,
   exclusive or not, with write access or not, makes the platform download all
@@ -753,7 +765,19 @@ The invariants below spell out how.
   and dehydrates or hydrates the file (`CfDehydratePlaceholder` /
   `CfHydratePlaceholder`). On a folder, it applies to the local files inside.
   Dehydrating is refused for a file with local edits that have not been
-  uploaded, so freeing space never loses an edit.
+  uploaded, so freeing space never loses an edit; it is freed once they are.
+  - Windows reports any change in a folder as a change of the folder, and not
+    that it is the mark that changed. So the mark each folder was last seen with
+    is kept with its row in the state store (`PinMarks`), and the folder is gone
+    through only when it has another. Gone through at each change, all below it
+    was read each time a file was saved in it, and a file opened in a folder
+    that was once freed was freed again.
+  - As the store has it across restarts, the first change after a start needs no
+    guess: a mark set while the service was stopped is acted on then, one from
+    before is not. (After an update from a version that kept none, a mark is
+    acted on once more.)
+  - A file that comes to a kept folder later, from the server or moved in
+    online-only, is downloaded by the next full run.
 
 Mock mode alone uses a recursive listing, to copy the server into its plain
 folder at startup. That listing only reports files, so ancestor directories are

@@ -461,6 +461,51 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Equal(["/docs/kept.txt", "/docs/next.txt"], server.Downloads);
     }
 
+    /// <summary>
+    /// "Free up space" on a folder is for what is in it then, also for an edit,
+    /// once that is sent. A file opened later stays here, whatever changes in
+    /// the folder.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderIsFreedOnce_AndAFileOpenedLater_StaysOnThisPC()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "other/a.txt", "a"u8.ToArray());
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var docs = drive.PathOf("docs");
+        var file = Path.Combine(docs, "kept.txt");
+        Run($"/c type \"{file}\" > nul");
+        server.Hold();
+        File.WriteAllText(Path.Combine(docs, "edited.txt"), "edited");
+        await server.Held.Task.WaitAsync(Timeout);
+
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
+        var freedLater = drive.Next("Free up space: removed the local copy of 'docs/edited.txt'");
+        await FreeAsync("docs");
+        await freed.WaitAsync(Timeout);
+        Assert.False(freedLater.IsCompleted);
+        server.Release();
+        await freedLater.WaitAsync(Timeout);
+        Assert.Equal("edited", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
+
+        Run($"/c type \"{file}\" > nul");
+        Assert.True(CloudPlaceholderService.HasLocalData(file));
+        Directory.SetLastWriteTimeUtc(docs, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)); // as a file saved in it does
+        await FreeAsync("other");
+        Assert.Single(drive.Logged, message => message.Contains("'docs' was marked", StringComparison.Ordinal));
+        Assert.True(CloudPlaceholderService.HasLocalData(file), "The file opened later was freed.");
+        Assert.Empty(drive.Problems);
+
+        async Task FreeAsync(string folder)
+        {
+            var marked = drive.Next($"Free up space: '{folder}' was marked");
+            File.SetAttributes(drive.PathOf(folder), File.GetAttributes(drive.PathOf(folder)) | Unpinned);
+            await marked.WaitAsync(Timeout);
+        }
+    }
+
     /// <summary>An empty file added to a kept folder is here at once: not asked for at every run.</summary>
     [SkippableFact]
     public async Task AnEmptyFileInAKeptFolder_IsNotDownloadedAgainAndAgain()

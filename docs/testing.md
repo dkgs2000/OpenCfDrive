@@ -209,7 +209,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S43`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S44`, cloud mode only).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -312,9 +312,15 @@ drive, after which the server is expected to match:
   listings fall back to what is on disk, and an unopened folder is listed when
   Explorer opens it
 - a program that lists an opened folder has it looked at on the server, without
-  a sync run (S44). `FolderReadsTests` has what matters most about it: programs
-  that list, change, rename and delete folders notice nothing, also where 2,000
-  are held below the one that is renamed
+  a sync run (S44). The scenario only lists the folder, for up to 60 s. While
+  the screen is off, or where Windows does not say that it is on, the client
+  follows no program's reads: S44 is then a SKIP that says so.
+  `FolderReadsTests` has what matters most about it: programs that list, change,
+  rename and delete folders notice nothing, also where 2,000 are held below the
+  one that is renamed. `OwnFolderReadsTests` has what the drive itself does with
+  the folders it holds, which is not to count as a read: going through a marked
+  folder, removing one the server deleted, seeing whether one is empty. Both run
+  on plain folders, also on a PC in use
 - a folder with subfolders, opened before, deleted as Explorer deletes (the
   shell's file operation, which does other than `Remove-Item`): gone here and
   on the server, and it stays gone (C36, cloud mode). `FolderDeleteContractTests`

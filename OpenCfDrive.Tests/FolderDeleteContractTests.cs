@@ -325,6 +325,50 @@ public sealed class FolderDeleteContractTests : IDisposable
         Assert.Equal("docs/keep/k.txt", Cmd($"type \"{drive.PathOf(@"keep\k.txt")}\""));
     }
 
+    /// <summary>
+    /// The other way: the server deleted read-only files, also with the folders
+    /// they are in, and they go here too. One with an edit that was not sent
+    /// stays, with its folders, and is sent.
+    /// </summary>
+    [SkippableFact]
+    public async Task ReadOnlyFilesTheServerDeleted_GoHereToo_ButNotAnUnsentEdit()
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "docs/b.txt", "repo/a.txt", "repo/objects/ab/c.txt", "edited/a.txt", "edited/sub/b.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        Cmd($"type \"{drive.PathOf(@"repo\objects\ab\c.txt")}\" \"{drive.PathOf(@"edited\sub\b.txt")}\"");
+        foreach (var file in new[] { @"docs\a.txt", @"repo\a.txt", @"repo\objects\ab\c.txt", @"edited\a.txt" })
+        {
+            Cmd($"attrib +r \"{drive.PathOf(file)}\"");
+        }
+
+        await SyncTwiceAsync(drive);
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        var edited = drive.PathOf(@"edited\sub\b.txt");
+        Cmd($"echo edit>\"{edited}\"");
+        Cmd($"attrib +r \"{edited}\"");
+        foreach (var gone in new[] { "docs/a.txt", "repo/", "edited/" })
+        {
+            RcloneTestEnvironment.DeleteFile(Url, gone);
+        }
+
+        var uploaded = drive.Next("Uploaded 'edited/sub/b.txt'");
+        server.ComeBack();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await uploaded.WaitAsync(Timeout);
+        await SyncTwiceAsync(drive);
+        Assert.Equal(["docs", "edited", @"edited\sub"], LocalFolders(drive));
+        Assert.Equal([@"docs\b.txt", @"edited\sub\b.txt"], Directory.EnumerateFiles(drive.Root, "*", SearchOption.AllDirectories).Select(path => Path.GetRelativePath(drive.Root, path)).Order(StringComparer.Ordinal));
+        Assert.Equal("edit", RcloneTestEnvironment.GetFile(Url, "edited/sub/b.txt").Trim());
+        Assert.True(File.GetAttributes(edited).HasFlag(FileAttributes.ReadOnly));
+        Assert.Empty(drive.Problems);
+    }
+
     private string Url => _env!.WebDavUrl;
 
     private async Task<Drive> StartAsync(string? url = null)
