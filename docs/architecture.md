@@ -401,7 +401,8 @@ The invariants below spell out how.
   item is renamed after that, it is renamed on the server too, not deleted. The
   journal keeps the ids, so this is so after a restart as well; there a rename
   whose item is at neither name still counts, as nobody reports what is done
-  while the service is stopped. A folder deleted before a restart is not deleted
+  while the service is stopped; but not where the file it was to replace is still
+  at that name, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at
