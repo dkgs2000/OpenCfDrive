@@ -1296,9 +1296,8 @@ function Get-E2EScenarios {
             Assert-RemoteText "docs/moved.txt" "move-me"
             Assert-RemoteMissing "client/move-me.txt"
         }
-        # The two files, then one removal of the emptied folder (its
-        # subfolder included).
-        New-E2EScenario "C10" "client deletes a folder with files" -Budget @{ ServerDeletes = 3 } {
+        # One delete, whatever is in it.
+        New-E2EScenario "C10" "client deletes a folder with files" -Budget @{ ServerDeletes = 1 } {
             Remove-Item -LiteralPath (Get-LocalPath "client-folder-delete") -Recurse -Force
             Assert-RemoteMissing "client-folder-delete/x.txt"
             Assert-RemoteMissing "client-folder-delete/sub/y.txt"
@@ -1637,8 +1636,8 @@ function Get-E2EScenarios {
         # the shell does not look into a folder Windows takes for not listed,
         # and it leaves a folder empty that had subfolders; and it says that all
         # went well either way. The folders were opened before, and nothing in
-        # them is on this PC. One removal per file, and one of the folder.
-        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 4 } {
+        # them is on this PC. One delete, whatever is in them.
+        New-E2EScenario "C36" "client deletes a folder in Explorer that was opened before, with subfolders: it goes here and on the server" -Budget @{ ServerDeletes = 1 } {
             Set-RemoteFile "c36-dir/a.txt" "a"
             Set-RemoteFile "c36-dir/sub/b.txt" "b"
             Set-RemoteFile "c36-dir/sub/deep/c.txt" "c"

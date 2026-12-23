@@ -4115,7 +4115,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (isDirectory)
             {
-                await DeleteRemoteDirectoryAsync(relative).ConfigureAwait(false);
+                await DeleteRemoteDirectoryAsync(relative, record).ConfigureAwait(false);
             }
             else
             {
@@ -4175,58 +4175,44 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A folder deleted locally: deletes the files this client knows under
-    /// it, each as <see cref="DeleteRemoteFileAsync"/> does, then removes the
-    /// remote folder only if it is empty. A file the server got since, or one
-    /// this client never listed, survives, together with its folder; the next
-    /// listing brings the folder back with it. A file that could not be
-    /// deleted keeps its row, and the step fails once the rest are done: it
-    /// is tried again later.
+    /// A folder deleted here is deleted on the server with all that is in it,
+    /// as Nextcloud and OneDrive do: also what another device changed or added
+    /// there since, and what this client never listed. Only the folder itself
+    /// is looked at first: a file that has its name by now is not it, and
+    /// stays. Nor is a folder of that name that this client never knew the
+    /// server to have (one made here and deleted before it was sent): that is
+    /// removed only if it is empty.
     /// </summary>
-    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory)
+    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory, FileRecord? record)
     {
         var (fs, remoteDirectory) = ResolveRemoteFile(relativeDirectory);
-
-        // One file must not stop the rest. One that failed keeps its row,
-        // and the folder's delete is tried again; one the server does not let
-        // go (403) stays there, and comes back with its folder. The first that
-        // fails has the server checked: if that is down, none is asked for
-        // after it.
-        Exception? failed = null, forbidden = null;
-        foreach (var row in _store.GetTree(relativeDirectory).Where(r => !r.IsDirectory))
+        if (record is null && _store.GetTree(relativeDirectory).Count == 0)
         {
-            Task DeleteAsync() => DeleteRemoteFileAsync(row.RemotePath, row);
-            try
-            {
-                await (failed is null && forbidden is null ? AskServerAsync(DeleteAsync, _stopping.Token) : DeleteAsync()).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (!ServerConnection.IsUnreachable(ex))
-            {
-                _log?.Invoke($"Deleting '{row.RemotePath}' on the server failed: {ex.Message}");
-                if (UploadRetries.IsForbidden(ex.Message))
-                {
-                    forbidden ??= ex;
-                }
-                else
-                {
-                    failed ??= ex;
-                }
-            }
+            await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
+            return;
         }
 
-        if (failed is not null)
+        try
         {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
+            var result = await Guarded.MakeAsync(new ServerChange(
+                $"'{relativeDirectory}/'",
+                [new Guard(relativeDirectory, Before: Expect.Folder, After: Expect.Nothing)],
+                cancellationToken => Rc.DeleteDirectoryAsync(fs, remoteDirectory, cancellationToken))).ConfigureAwait(false);
+            _log?.Invoke(result.Outcome switch
+            {
+                ServerChangeOutcome.Conflict => $"'{relativeDirectory}/' was deleted here, but the server has a file of that name: it is kept and comes back.",
+                ServerChangeOutcome.AlreadyMade => $"'{relativeDirectory}/' was deleted here, and the server has nothing there already.",
+                _ => $"Deleted remote folder '{fs}{remoteDirectory}' with all that was in it.",
+            });
+        }
+        catch (Exception ex) when (UploadRetries.IsForbidden(ex.Message))
+        {
+            // What the server does not let go comes back here with the next listing.
+            _store.DeleteTree(relativeDirectory);
+            throw;
         }
 
         _store.DeleteTree(relativeDirectory);
-        await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
-
-        _log?.Invoke($"Deleted remote folder '{fs}{remoteDirectory}' (only if it held nothing this client has not seen).");
-        if (forbidden is not null)
-        {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(forbidden);
-        }
     }
 
     /// <summary>

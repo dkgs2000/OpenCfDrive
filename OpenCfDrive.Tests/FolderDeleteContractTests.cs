@@ -137,24 +137,83 @@ public sealed class FolderDeleteContractTests : IDisposable
     }
 
     /// <summary>
-    /// What this PC never saw is not deleted on the server: a folder never
-    /// opened, or a subfolder of one, comes back with what is in it.
+    /// A folder goes with all that is in it on the server: what this PC never
+    /// listed, and what another device changed or added there since.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(DeletedWith.ExplorerForGood)]
+    [InlineData(DeletedWith.ExplorerToTheRecycleBin)]
+    [InlineData(DeletedWith.Rd)]
+    public async Task AFolder_GoesWithWhatThisPcNeverSaw(DeletedWith with)
+    {
+        Put("closed/a.txt", "closed/sub/b.txt", "half/a.txt", "half/closed/b.txt", "half/closed/deep/c.txt", "changed/a.txt", "changed/sub/b.txt", "stays/a.txt");
+        await using var drive = await StartAsync();
+        foreach (var opened in new[] { "half", "changed", @"changed\sub" })
+        {
+            Cmd($"dir /b \"{drive.PathOf(opened)}\"");
+        }
+
+        await SyncTwiceAsync(drive);
+        Put("changed/new.txt", "changed/new/d.txt");
+        RcloneTestEnvironment.PutFile(Url, "changed/sub/b.txt", "changed by another device"u8.ToArray());
+
+        string[] folders = ["closed", "half", "changed"];
+        if (with == DeletedWith.Rd)
+        {
+            Cmd(string.Join(" & ", folders.Select(folder => $"rd /s /q \"{drive.PathOf(folder)}\"")));
+        }
+        else
+        {
+            Assert.All(ShellDelete.Run(folders.Select(drive.PathOf).ToList(), toRecycleBin: with == DeletedWith.ExplorerToTheRecycleBin), result => Assert.Equal(0, result));
+        }
+
+        await SyncTwiceAsync(drive);
+        Assert.Equal([], folders.Where(OnServer));
+        Assert.Equal(["stays"], LocalFolders(drive));
+        Assert.True(OnServer("stays/a.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A folder moved out of the drive is deleted on the server too, so all of
+    /// it has to be where it was moved to, also what was never opened here.
     /// </summary>
     [SkippableFact]
-    public async Task AFolderNeverOpened_DeletedInExplorer_ComesBack_AndLosesNothing()
+    public async Task AFolderMovedOutOfTheDrive_TakesAllOfItAlong()
     {
-        Put("closed/a.txt", "half/a.txt", "half/closed/b.txt");
+        Put("half/a.txt", "half/closed/b.txt", "half/closed/deep/c.txt");
         await using var drive = await StartAsync();
         Cmd($"dir /b \"{drive.PathOf("half")}\"");
         await SyncTwiceAsync(drive);
 
-        ShellDelete.Run(drive.PathOf("closed"), drive.PathOf("half"));
+        var outside = Path.Combine(Path.GetDirectoryName(drive.Root)!, "outside");
+        _output.WriteLine("move: " + Cmd($"move \"{drive.PathOf("half")}\" \"{outside}\" 2>&1"));
         await SyncTwiceAsync(drive);
 
-        Assert.Equal((true, false, true), (OnServer("closed/a.txt"), OnServer("half/a.txt"), OnServer("half/closed/b.txt")));
-        Assert.Equal("closed", Cmd($"dir /b \"{drive.PathOf("half")}\""));
-        Assert.Equal("a.txt", Cmd($"dir /b \"{drive.PathOf("closed")}\""));
-        Assert.Equal("half/closed/b.txt", Cmd($"type \"{drive.PathOf(@"half\closed\b.txt")}\""));
+        var arrived = Directory.Exists(outside)
+            ? Directory.EnumerateFiles(outside, "*", SearchOption.AllDirectories).Select(path => Path.GetRelativePath(outside, path)).Order(StringComparer.Ordinal).ToList()
+            : [];
+        _output.WriteLine($"arrived: {string.Join(", ", arrived)}; on the server: {string.Join(", ", new[] { "half/a.txt", "half/closed/b.txt", "half/closed/deep/c.txt" }.Where(OnServer))}");
+        Assert.Equal(["a.txt", @"closed\b.txt", @"closed\deep\c.txt"], arrived);
+        Assert.Equal("half/closed/deep/c.txt", Cmd($"type \"{Path.Combine(outside, @"closed\deep\c.txt")}\""));
+        Assert.False(OnServer("half"));
+    }
+
+    /// <summary>Another device put a file where the folder was: that is not what was deleted here.</summary>
+    [SkippableFact]
+    public async Task AFileOnTheServerByTheNameOfADeletedFolder_Stays()
+    {
+        Put("docs/a.txt");
+        await using var drive = await StartAsync();
+        Cmd($"dir /b \"{drive.PathOf("docs")}\"");
+        await SyncTwiceAsync(drive);
+        RcloneTestEnvironment.DeleteFile(Url, "docs/");
+        Put("docs");
+
+        Cmd($"rd /s /q \"{drive.PathOf("docs")}\"");
+        await SyncTwiceAsync(drive);
+        Assert.Equal("docs", Cmd($"type \"{drive.PathOf("docs")}\""));
+        Assert.True(OnServer("docs"));
     }
 
     /// <summary>

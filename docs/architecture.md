@@ -488,11 +488,13 @@ The invariants below spell out how.
     server must end up as the drive, and no step may write over or delete
     what it was not meant for.
 - **A folder deleted with what is inside is one delete,** whatever was
-  reported inside it and in whichever order. The run deletes the files this
-  client knows in it, then removes the server folder only if it is empty
-  (`operations/rmdirs`), so files added on the server that this client never
-  listed survive. A file renamed and then deleted is deleted under its old
-  name, the one the server has.
+  reported inside it and in whichever order, on the server too
+  (`operations/purge`), as in Nextcloud and OneDrive. It goes with all that is
+  in it there: also what another device changed or added since, and what this
+  client never listed. Only the folder itself is looked at first: a file that
+  has its name by now stays, and so does a folder of that name with something
+  in it that this client never knew the server to have. A file renamed and then
+  deleted is deleted under its old name, the one the server has.
 - **A rename that changes only the case of a name goes through a name of its
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
@@ -871,7 +873,8 @@ the path holds once it is made (`After`):
    | Conflict | What happens |
    |---|---|
    | Upload over a version not seen here | Both are kept: this PC's becomes a conflict copy, the server's takes the name ([Putting the server's version in place](#putting-the-servers-version-in-place)). |
-   | Delete of a file changed on the server | The server's version is kept and comes back. |
+   | Delete of a file changed on the server | The server's version is kept and comes back. In a folder that is deleted, it goes with the folder. |
+   | Delete of a folder where the server has a file by now | The file is kept and comes here. |
    | Rename onto a name taken on the server by something this client did not see there | The moved item takes a conflict name (`a (conflicted copy …).txt`), here and on the server. Nothing is overwritten. |
    | Rename whose source is gone from the server | The rename is recorded; the server's delete comes through the next listing. |
    | New folder where the server has a file | The local folder takes a conflict name and is sent under it. |
