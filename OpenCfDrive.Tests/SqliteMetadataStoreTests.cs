@@ -40,6 +40,57 @@ public class SqliteMetadataStoreTests
         Assert.Contains("InSync", columns);
     }
 
+    /// <summary>A new drive gets a new database; the next start opens that one.</summary>
+    [Fact]
+    public void Open_MakesOneForANewDrive_AndOpensItAgain()
+    {
+        var path = TempDbPath();
+        SqliteMetadataStore.Open(path, isDrive: false).SetConfig("RcloneFs", "box:");
+
+        Assert.Equal("box:", SqliteMetadataStore.Open(path, isDrive: true).GetConfig("RcloneFs"));
+    }
+
+    /// <summary>
+    /// A drive whose database is gone (an empty file is one that was cut off)
+    /// or does not open must not start with an empty one: that knows nothing
+    /// of the files here, and old ones would go over newer ones on the server.
+    /// </summary>
+    [Theory]
+    [InlineData(null, "is missing")]
+    [InlineData("", "is missing")]
+    [InlineData("this is no database, but it is long enough to have been one", "could not be opened")]
+    public void Open_OfADriveWithoutItsDatabase_IsAnError_AndMakesNone(string? content, string says)
+    {
+        var path = TempDbPath();
+        if (content is not null)
+        {
+            File.WriteAllText(path, content);
+        }
+
+        var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true));
+
+        Assert.Contains(says, error.Message);
+        Assert.Contains(path, error.Message);
+        SqliteConnection.ClearAllPools(); // the failed one still has the file open
+        Assert.Equal(content, File.Exists(path) ? File.ReadAllText(path) : null);
+    }
+
+    /// <summary>One another program keeps to itself is an error too.</summary>
+    [Fact]
+    public void Open_OfADatabaseInUse_IsAnError()
+    {
+        var path = TempDbPath();
+        SqliteMetadataStore.Open(path, isDrive: false);
+        SqliteConnection.ClearAllPools();
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true));
+            Assert.Contains("could not be opened", error.Message);
+        }
+
+        SqliteMetadataStore.Open(path, isDrive: true);
+    }
+
     [Fact]
     public void Delete_RemovesADatabaseThatWasJustRead()
     {

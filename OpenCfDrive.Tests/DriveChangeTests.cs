@@ -1,4 +1,5 @@
 using OpenCfDrive.Core.Configuration;
+using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.Tests;
 
@@ -130,6 +131,26 @@ public sealed class DriveChangeTests : IDisposable
 
         Assert.True(change.Allowed);
         Assert.True(change.DiscardOldState);
+    }
+
+    /// <summary>
+    /// A damaged database: whose it is, is not known. An emptied folder starts
+    /// with a new one, and the drive it belongs to does not take another remote.
+    /// </summary>
+    [Fact]
+    public void ADamagedDatabase_IsReplacedForAnEmptyFolder_AndNoOtherRemotesDrive()
+    {
+        var target = Path.Combine(_folder, "emptied");
+        Directory.CreateDirectory(target);
+        var database = Path.Combine(_folder, "damaged.db");
+        File.WriteAllText(database, "this is no database, but it is long enough to have been one");
+        _states[target] = _states[Current] = DriveChange.StateIn(database)!;
+
+        Assert.True(Check(target, "box:") is { Allowed: true, DiscardOldState: true });
+        Assert.False(Check(Current, "dropbox:").Allowed);
+
+        SqliteMetadataStore.Delete(database);
+        Assert.Null(DriveChange.StateIn(database));
     }
 
     [Fact]
