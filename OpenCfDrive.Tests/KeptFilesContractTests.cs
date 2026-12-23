@@ -461,10 +461,35 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Equal(["/docs/kept.txt", "/docs/next.txt"], server.Downloads);
     }
 
+    /// <summary>"Free up space" on a folder with an edit on its way in it: the edit is freed too, once it is sent.</summary>
+    [SkippableFact]
+    public async Task AnEditInAFolderThatIsFreed_IsFreedOnceItIsSent()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var docs = drive.PathOf("docs");
+        var file = Path.Combine(docs, "edited.txt");
+        server.Hold();
+        File.WriteAllText(file, "edited");
+        await server.Held.Task.WaitAsync(Timeout);
+
+        var waits = drive.Next("Free up space: 'docs/edited.txt' has changes that are not on the server yet");
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/edited.txt'");
+        File.SetAttributes(docs, File.GetAttributes(docs) | Unpinned);
+        await waits.WaitAsync(Timeout);
+        Assert.Equal("edited", File.ReadAllText(file));
+        server.Release();
+        await freed.WaitAsync(Timeout);
+        Assert.False(CloudPlaceholderService.HasLocalData(file));
+        Assert.Equal("edited", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>
-    /// "Free up space" on a folder is for what is in it then, also for an edit,
-    /// once that is sent. A file opened later stays here, whatever changes in
-    /// the folder.
+    /// ...and it is for what is in it then: a file opened later stays here,
+    /// whatever changes in the folder.
     /// </summary>
     [SkippableFact]
     public async Task AFolderIsFreedOnce_AndAFileOpenedLater_StaysOnThisPC()
@@ -477,18 +502,9 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         var docs = drive.PathOf("docs");
         var file = Path.Combine(docs, "kept.txt");
         Run($"/c type \"{file}\" > nul");
-        server.Hold();
-        File.WriteAllText(Path.Combine(docs, "edited.txt"), "edited");
-        await server.Held.Task.WaitAsync(Timeout);
-
         var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
-        var freedLater = drive.Next("Free up space: removed the local copy of 'docs/edited.txt'");
         await FreeAsync("docs");
         await freed.WaitAsync(Timeout);
-        Assert.False(freedLater.IsCompleted);
-        server.Release();
-        await freedLater.WaitAsync(Timeout);
-        Assert.Equal("edited", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
 
         Run($"/c type \"{file}\" > nul");
         Assert.True(CloudPlaceholderService.HasLocalData(file));
