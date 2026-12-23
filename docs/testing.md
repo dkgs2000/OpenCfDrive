@@ -266,7 +266,7 @@ Explorer does, and expects the local side to match:
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 
-**Client side (`C01`–`C36`).** A local action in the
+**Client side (`C01`–`C37`).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
@@ -323,6 +323,10 @@ drive, after which the server is expected to match:
   has the other cases: flat, empty, never opened, with a downloaded or a
   read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
   earlier version, and renamed after a refused delete, with a restart in between
+- add a file to a folder that is open in Explorer, by its path and from the
+  drive's entry in the navigation pane: the window's Status column shows it as
+  synced once it is uploaded, with no refresh (C37; skipped where no window
+  opens)
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)

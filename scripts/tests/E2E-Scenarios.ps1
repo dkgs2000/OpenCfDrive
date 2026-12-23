@@ -224,6 +224,77 @@ function Open-ExplorerWindow([string]$Location, [string]$Path) {
     return $script:openedWindow
 }
 
+# Shows the Status column in an Explorer window, which not every Windows does by
+# itself (Windows Server does not), in the details view: other views have none.
+function Show-StatusColumn($Window) {
+    if (-not ("OpenCfDriveE2E.Columns" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace OpenCfDriveE2E
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PropertyKey { public Guid Set; public uint Id; }
+
+    [ComImport, Guid("6d5140c1-7436-11ce-8034-00aa006009fa"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IServiceProvider
+    {
+        [return: MarshalAs(UnmanagedType.IUnknown)] object QueryService(ref Guid service, ref Guid iid);
+    }
+
+    [ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellBrowser
+    {
+        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11();
+        [return: MarshalAs(UnmanagedType.IUnknown)] object QueryActiveShellView();
+    }
+
+    [ComImport, Guid("d8ec27bb-3f3b-4042-b10a-4acfd924d453"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IColumnManager
+    {
+        void _0(); void _1(); void _2(); void _3();
+        void SetColumns([In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] PropertyKey[] keys, uint count);
+    }
+
+    public static class Columns
+    {
+        [DllImport("propsys.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        static extern void PSGetPropertyKeyFromName(string name, out PropertyKey key);
+
+        public static void Show(object window, string[] names)
+        {
+            var keys = Array.ConvertAll(names, name => { PropertyKey key; PSGetPropertyKeyFromName(name, out key); return key; });
+            var service = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"); // SID_STopLevelBrowser
+            var iid = typeof(IShellBrowser).GUID;
+            var browser = (IShellBrowser)((IServiceProvider)window).QueryService(ref service, ref iid);
+            ((IColumnManager)browser.QueryActiveShellView()).SetColumns(keys, (uint)keys.Length);
+        }
+    }
+}
+"@
+    }
+    $Window.Document.CurrentViewMode = 4   # details
+    [OpenCfDriveE2E.Columns]::Show($Window, @("System.ItemNameDisplay", "System.StorageProviderUIStatus"))
+}
+
+# What an Explorer window shows for an item, in its Status column (see
+# Show-StatusColumn): read from the window as a screen reader does, so it
+# is what is on the screen, not what a new look would find. $Name as Explorer
+# has it: files here have no extension, which it may hide.
+function Get-ShownStatus($Window, [string]$Name) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $automation = [System.Windows.Automation.AutomationElement]
+    $scope = [System.Windows.Automation.TreeScope]
+    $row = $automation::FromHandle([IntPtr]$Window.HWND).FindFirst($scope::Descendants, [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($automation::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem),
+        [System.Windows.Automation.PropertyCondition]::new($automation::NameProperty, $Name)))
+    if (-not $row) { return $null }
+    $cell = $row.FindFirst($scope::Children, [System.Windows.Automation.PropertyCondition]::new($automation::AutomationIdProperty, "System.StorageProviderUIStatus"))
+    if (-not $cell) { return $null }
+    return $cell.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
+
 # The attributes Windows gives a folder that is not fully populated: listing it
 # asks the provider, and Explorer shows it as online-only (the cloud icon).
 function Test-OnlineOnlyFolder([string]$Relative) {
@@ -1637,6 +1708,42 @@ function Get-E2EScenarios {
             Wait-Remote { Test-RemoteItem "c35-renamed.txt" } "c35-renamed.txt did not reach the server."
             Assert-RemoteMissing "c35-New Text Document.txt"
             Assert-Local "c35-renamed.txt" ""
+        }
+
+        # What a user sees: nothing here refreshes the window. (Windows 11 had to
+        # be told of the file in a window opened from the navigation pane;
+        # Windows Server 2025, where CI runs this, shows it either way. That the
+        # client tells is pinned by UploadContractTests.)
+        New-E2EScenario "C37" "a file added to a folder open in Explorer shows there as synced once it is uploaded, with no F5" -Budget @{ DownloadBytes = 6; Uploads = 2; Lookups = 4 } {
+            Set-RemoteFile "c37-dir/there" "c37-v1"
+            Wait-Local "" { Test-Local "c37-dir" } "c37-dir did not appear locally."
+            Assert-Local "c37-dir/there" "c37-v1"
+            Sync-Remote
+
+            $folder = Get-LocalPath "c37-dir"
+            foreach ($opened in @(@("by-path", $folder), @("by-entry", "$(Get-NavigationEntry)\c37-dir"))) {
+                $name, $location = $opened
+                $window = Open-ExplorerWindow $location $folder
+                if (-not $window) {
+                    Write-E2ELog "C37: no Explorer window could be opened here; not checked"
+                    return
+                }
+                try {
+                    Show-StatusColumn $window
+                    $script:synced = $null
+                    if (-not (Wait-ForCondition { $script:synced = Get-ShownStatus $window "there"; [bool]$script:synced } -TimeoutSeconds 20)) {
+                        throw "Explorer shows no status for the synced file c37-dir\there (opened as $location)."
+                    }
+                    Write-Local "c37-dir/$name" "c37"
+                    Assert-RemoteText "c37-dir/$name" "c37"
+                    if (-not (Wait-ForCondition { (Get-ShownStatus $window $name) -eq $script:synced } -TimeoutSeconds 20)) {
+                        throw "c37-dir\$name is uploaded, but Explorer shows '$(Get-ShownStatus $window $name)' for it, not '$script:synced' (opened as $location)."
+                    }
+                    Write-E2ELog "C37: Explorer shows '$script:synced' for c37-dir\$name (opened as $location)"
+                } finally {
+                    $window.Quit()
+                }
+            }
         }
 
         # Deleted as Explorer does it, which is not what Remove-Item does (C10):
