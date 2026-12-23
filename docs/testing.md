@@ -327,8 +327,8 @@ drive, after which the server is expected to match:
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one
-- Free up space on a file with an unsynced edit: it's uploaded
-  first, then freed, and opens whole again
+- Free up space on a file with an unsynced edit: it stays until it's
+  uploaded, is freed then, and opens whole again
 - what the app's icon shows, read the way the app reads it: the
   service's `watch` answer on its control pipe, a line at every change. While
   a new file is sent (the server paused mid-upload) the service reports it

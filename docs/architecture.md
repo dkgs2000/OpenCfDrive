@@ -346,9 +346,10 @@ The invariants below spell out how.
   `CanHaveEmptyDirectories`, false for S3 and other bucket stores) cannot hold
   an empty one: it stays here, and its absence on the server is not taken for
   a delete.
-- **Free up space never drops the only copy of a change.** A file with local
-  changes the server does not have yet is uploaded first and freed after, as
-  OneDrive does; the platform's own refusal covers only what in-sync tells.
+- **Free up space never drops the only copy of a change.** It removes the local
+  copies of what the server has. A file with local changes it does not have yet
+  stays, and can be freed once it is uploaded; the platform's own refusal covers
+  only what in-sync tells.
 - **A placeholder's size is the platform's record, not the file's.** A save
   in place leaves the platform's record at the old size. A file it made
   bigger, once freed, downloads back only that much and zeros after it. The
@@ -776,24 +777,16 @@ The invariants below spell out how.
   and frees the file (`CfUpdatePlaceholder` with `DEHYDRATE` and the file's
   size) or downloads it (`CfHydratePlaceholder`). On a folder, it applies to
   the local files inside.
-  Dehydrating is refused for a file with local edits that have not been
-  uploaded, so freeing space never loses an edit; it is freed once they are.
-  - Windows reports any change in a folder as a change of the folder, and not
-    that it is the mark that changed. So the mark each folder was last seen with
-    is kept with its row in the state store (`PinMarks`), and the folder is gone
-    through only when it has another. Gone through at each change, all below it
-    was read each time a file was saved in it, and a file opened in a folder
-    that was once freed was freed again.
-  - As the store has it across restarts, the first change after a start needs no
-    guess: a mark set while the service was stopped is acted on then, one from
-    before is not. (After an update from a version that kept none, a mark is
-    acted on once more.) It has the mark only once all that was in the folder
-    was gone through: where the service stops before that, the first change
-    after the next start has it done again.
-  - Windows gives a folder the mark of the one it is made in or moved to. That
-    is no request, or what is opened in it would be freed at the next change in
-    it. The store has it once the folder has a row, which is when the server has
-    the folder.
+  A file with local edits that have not been uploaded stays.
+  - "Free up space" is done once, and nothing is remembered of it. Windows takes
+    the mark off a file that is opened again. A folder's is taken off by the
+    engine before its files are freed: Windows reports any change in a folder as
+    a change of the folder, and not that it is the mark that changed, so with
+    the mark still on, each file saved in it would have what was opened since
+    freed again. Windows would also give the mark to every folder made in it or
+    moved to it.
+  - "Always keep" stays on. The folders seen with it are known in memory only, so
+    that a kept folder is not gone through at each change in it.
   - A file that is in use while its folder is freed stays on this PC: it is not
     tried again.
   - A file that comes to a kept folder later, from the server or moved in

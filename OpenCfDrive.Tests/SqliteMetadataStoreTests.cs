@@ -414,7 +414,6 @@ public class SqliteMetadataStoreTests
         var row = store.GetByRemotePath("a.txt")!;
         Assert.Equal((7L, 10L, (string?)null), (row.FileId, row.Size, row.Hash));
         Assert.False(store.WasListed("folder"));
-        Assert.Empty(store.GetPinMarks());
 
         using var verify = new SqliteConnection($"Data Source={path}");
         verify.Open();
