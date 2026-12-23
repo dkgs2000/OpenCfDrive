@@ -72,10 +72,9 @@ public sealed class FolderReads : IDisposable
     /// <summary>One at a time takes hold of folders. The thread that lets go never waits for it.</summary>
     private readonly object _taking = new();
     private readonly HashSet<string> _followed = new(StringComparer.OrdinalIgnoreCase);
-    private int _ownReads;
 
-    /// <summary>The folders this process reads now, and how many times over.</summary>
-    private readonly Dictionary<string, int> _ownReadsOf = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>What this process reads now.</summary>
+    private readonly List<OwnReads> _ownReads = [];
     private volatile bool _screenOff;
     private volatile bool _disposed;
 
@@ -137,30 +136,23 @@ public sealed class FolderReads : IDisposable
     /// Holds nothing until what it gives is disposed: this process is going to
     /// list many of the folders itself, which would be told as a program's.
     /// </summary>
-    public IDisposable LetGo()
-    {
-        lock (_taking)
-        {
-            _ownReads++;
-            LetGoOfAll();
-        }
-
-        return new OwnReads(this);
-    }
+    public IDisposable LetGo() => LetGoFor(new OwnReads(this, _ => true, all: true));
 
     /// <summary>The same for one folder: this process is going to list it.</summary>
-    public IDisposable LetGoOf(string folder)
+    public IDisposable LetGoOf(string folder) => LetGoFor(new OwnReads(this, held => LocalChanges.Same(held, folder)));
+
+    /// <summary>The same for a folder and all below it: this process is going to walk through it.</summary>
+    public IDisposable LetGoUnder(string folder) => LetGoFor(new OwnReads(this, held => LocalChanges.IsAtOrUnder(held, folder)));
+
+    private OwnReads LetGoFor(OwnReads own)
     {
         lock (_taking)
         {
-            _ownReadsOf[folder] = _ownReadsOf.GetValueOrDefault(folder) + 1;
-            if (_held.TryGetValue(folder, out var hold))
-            {
-                LetGo(hold);
-            }
+            _ownReads.Add(own);
+            LetGoOfAll(own.Of);
         }
 
-        return new OwnReads(this, folder);
+        return own;
     }
 
     /// <summary>Whether a program that lists the folder now would be told of (tests).</summary>
@@ -183,9 +175,14 @@ public sealed class FolderReads : IDisposable
         }
     }
 
-    private void LetGoOfAll()
+    /// <summary>
+    /// A folder above before those in it: letting go of a folder changes the
+    /// one it is in (the times it keeps of it), which would be asked for then
+    /// as if a program changed it.
+    /// </summary>
+    private void LetGoOfAll(Func<string, bool>? of = null)
     {
-        foreach (var hold in _held.Values)
+        foreach (var hold in _held.Values.Where(hold => of is null || of(hold.Folder)).OrderBy(hold => hold.Folder.Length))
         {
             LetGo(hold);
         }
@@ -207,7 +204,7 @@ public sealed class FolderReads : IDisposable
             TimeSpan? next = null;
             foreach (var folder in _followed)
             {
-                if (_screenOff || _ownReads > 0 || _disposed)
+                if (_screenOff || _disposed || _ownReads.Exists(own => own.All))
                 {
                     return;
                 }
@@ -219,7 +216,7 @@ public sealed class FolderReads : IDisposable
                     break;
                 }
 
-                if (_held.ContainsKey(folder) || _ownReadsOf.ContainsKey(folder))
+                if (_held.ContainsKey(folder) || _ownReads.Exists(own => own.Of(folder)))
                 {
                     continue;
                 }
@@ -367,30 +364,28 @@ public sealed class FolderReads : IDisposable
         }
     }
 
-    /// <param name="folder">The folder this process reads; null for all.</param>
-    private sealed class OwnReads(FolderReads reads, string? folder = null) : IDisposable
+    /// <summary>What this process reads itself, until it is disposed.</summary>
+    /// <param name="of">Whether it reads this folder.</param>
+    /// <param name="all">It reads all of them.</param>
+    private sealed class OwnReads(FolderReads reads, Func<string, bool> of, bool all = false) : IDisposable
     {
-        private int _done;
+        public Func<string, bool> Of => of;
+
+        public bool All => all;
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _done, 1) == 1)
-            {
-                return;
-            }
-
             lock (reads._taking)
             {
-                if (folder is null)
+                if (!reads._ownReads.Remove(this))
                 {
-                    reads._ownReads--;
-                    reads.Take();
                     return;
                 }
 
-                if (--reads._ownReadsOf[folder] == 0)
+                if (all)
                 {
-                    reads._ownReadsOf.Remove(folder);
+                    reads.Take();
+                    return;
                 }
             }
 

@@ -119,7 +119,7 @@ public sealed class FolderReadsTests : IDisposable
         void Again(params string[] folders)
         {
             _time.Pass(FolderReads.AfterAChange);
-            Follow(folders);
+            _reads.FollowUntilHeld(_time, folders);
         }
     }
 
@@ -154,6 +154,7 @@ public sealed class FolderReadsTests : IDisposable
         Directory.CreateDirectory(At("other"));
         Follow(At("a"));
         File.WriteAllText(At(@"a\new.txt"), "new");
+        Exclusive(At("a")); // Windows waits with this until it is let go, but not with a new file
         _reads.Follow([At("a"), At("other")]);
         Assert.False(_reads.IsHeld(At("other")));
 
@@ -173,6 +174,7 @@ public sealed class FolderReadsTests : IDisposable
         {
             Assert.True(_reads.IsHeld(At("a")));
             File.WriteAllText(Path.Combine(folder, "new.txt"), "new");
+            Exclusive(folder); // as above: it is let go by now
         }
 
         Assert.False(_reads.IsHeld(At("a")));
@@ -214,7 +216,8 @@ public sealed class FolderReadsTests : IDisposable
 
         // As often as it takes for some to be read while held, whoever is quicker.
         var clock = Stopwatch.StartNew();
-        for (var told = 0; told < 200 && clock.Elapsed < Timeout;)
+        var told = 0;
+        while (told < 200 && clock.Elapsed < Timeout)
         {
             _reads.Follow([folder]);
             _time.Pass(FolderReads.AfterARead);
@@ -228,6 +231,7 @@ public sealed class FolderReadsTests : IDisposable
         Assert.All(readers, reader => Assert.True(reader.Join(Timeout), "A program still waits for the folder."));
         Assert.Empty(errors);
         Assert.All(lists, count => Assert.True(count > 0));
+        Assert.True(told > 0, "The folder was never held while it was listed.");
     }
 
     /// <summary>A window or a command prompt has it open: it is left alone, and followed once that is over.</summary>
@@ -270,6 +274,31 @@ public sealed class FolderReadsTests : IDisposable
         _time.Pass(FolderReads.AfterAChange);
         _time.Fire();
         Assert.True(_reads.IsHeld(At(@"a\b")));
+    }
+
+    /// <summary>...nor one below a folder it goes through, also one followed only since. Others are, whatever their name begins with.</summary>
+    [Fact]
+    public void WhileThisProcessGoesThroughAFolder_NoneInItIsTold_NorHeldAgain()
+    {
+        Directory.CreateDirectory(At("ab"));
+        Directory.CreateDirectory(At(@"a\b\c"));
+        Follow(At("a"), At(@"a\b"), At("ab"));
+        using (_reads.LetGoUnder(At("a")))
+        {
+            Assert.Equal((false, false, true), (_reads.IsHeld(At("a")), _reads.IsHeld(At(@"a\b")), _reads.IsHeld(At("ab"))));
+            _time.Pass(FolderReads.AfterARead);
+            _reads.Follow([At("a"), At(@"a\b"), At(@"a\b\c"), At("ab")]);
+            List(At("a"));
+            List(At(@"a\b"));
+            List(At(@"a\b\c"));
+        }
+
+        NothingWasTold();
+        List(At("ab"));
+        Told(At("ab"));
+        _time.Pass(FolderReads.AfterAChange);
+        _time.Fire();
+        Assert.All(new[] { "a", @"a\b", @"a\b\c" }, folder => Assert.True(_reads.IsHeld(At(folder)), $"'{folder}' is not held again."));
     }
 
     [Fact]

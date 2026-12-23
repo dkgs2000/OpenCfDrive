@@ -155,7 +155,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// and other bucket stores): an empty folder made here cannot be on the
     /// server, so its absence there does not mean it was deleted.
     /// </summary>
-    private bool _remoteKeepsEmptyFolders = true;
+    internal bool RemoteKeepsEmptyFolders { get; set; } = true;
 
     /// <summary>What the remote keeps: its hashes and how exact its times are.</summary>
     private RemoteCapabilities _capabilities = RemoteCapabilities.Unknown;
@@ -846,8 +846,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             try
             {
                 _capabilities = await _rc.GetCapabilitiesAsync(_remote, cancellationToken).ConfigureAwait(false);
-                _remoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
-                if (!_remoteKeepsEmptyFolders)
+                RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
+                if (!RemoteKeepsEmptyFolders)
                 {
                     _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
                 }
@@ -1772,35 +1772,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             try
             {
-                RemoveEmptyFolder(folder.LocalPath);
+                LocalDelete.EmptyFolder(folder.LocalPath);
                 _log?.Invoke($"'{folder.RemotePath}' was deleted here, but Windows left the empty folder: removed it.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Not empty, or in use: it stays for now.
             }
-        }
-    }
-
-    /// <summary>Also a read-only one, as Explorer does. Fails, and leaves the folder as it was, where it is not empty.</summary>
-    private static void RemoveEmptyFolder(string localPath)
-    {
-        var attributes = File.GetAttributes(localPath);
-        if (!attributes.HasFlag(FileAttributes.ReadOnly) || Directory.EnumerateFileSystemEntries(localPath).Any())
-        {
-            Directory.Delete(localPath);
-            return;
-        }
-
-        File.SetAttributes(localPath, attributes & ~FileAttributes.ReadOnly);
-        try
-        {
-            Directory.Delete(localPath);
-        }
-        catch
-        {
-            File.SetAttributes(localPath, attributes);
-            throw;
         }
     }
 
@@ -2141,6 +2119,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void RecordNotifiedRename(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId)
     {
+        _pinMarks?.Renamed(oldLocalPath, newLocalPath);
         if (!LocalChanges.Same(oldLocalPath, newLocalPath) && File.Exists(newLocalPath))
         {
             // By its own name, which can have another case.
@@ -2777,7 +2756,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (File.Exists(record.LocalPath))
             {
-                File.Delete(record.LocalPath);
+                LocalDelete.File(record.LocalPath);
             }
 
             _store.DeleteByRemotePath(record.RemotePath);
@@ -2785,8 +2764,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Typically open in another program. The row stays, so the next
-            // listing of this directory tries again.
+            // Open in another program. The row stays, so the next listing of
+            // this directory tries again.
             _serverDeletes.TryRemove(record.RemotePath, out _);
             ReportProblem($"Server deleted '{record.RemotePath}', but the local file could not be removed: {ex.Message}");
         }
@@ -2796,12 +2775,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A remote without empty folders never lists one: an empty folder here
     /// that is absent there was not deleted.
     /// </summary>
-    private bool IsEmptyFolderTheServerCannotKeep(FileRecord record)
+    internal bool IsEmptyFolderTheServerCannotKeep(FileRecord record)
     {
+        if (!record.IsDirectory || RemoteKeepsEmptyFolders)
+        {
+            return false;
+        }
+
+        // At every listing of the folder above it, this one would be told as
+        // read by a program, and listed as well.
+        using var own = _reads?.LetGoOf(record.LocalPath);
         try
         {
-            return record.IsDirectory && !_remoteKeepsEmptyFolders && Directory.Exists(record.LocalPath) &&
-                   !Directory.EnumerateFileSystemEntries(record.LocalPath).Any();
+            return Directory.Exists(record.LocalPath) && !Directory.EnumerateFileSystemEntries(record.LocalPath).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -2816,9 +2802,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the rest goes. The client's own upload or rename still on its way is
     /// waited for, and what was sent only now may not be listed yet.
     /// </summary>
-    private void ApplyServerDirectoryDelete(FileRecord record, DateTimeOffset listedAt)
+    internal void ApplyServerDirectoryDelete(FileRecord record, DateTimeOffset listedAt)
     {
         var prefix = record.RemotePath.TrimEnd('/') + "/";
+
+        // Looking through the folder and deleting it lists each one in it. Told
+        // as read by a program, they would be looked at on the server, which has
+        // none of them, and that would have this one deleted again.
+        using var own = _reads?.LetGoUnder(record.LocalPath);
 
         if (IsEmptyFolderTheServerCannotKeep(record))
         {
@@ -2882,7 +2873,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (Directory.Exists(record.LocalPath))
             {
-                Directory.Delete(record.LocalPath, recursive: true);
+                LocalDelete.Folder(record.LocalPath);
             }
 
             _store.DeleteTree(prefix);
@@ -2916,7 +2907,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
             try
             {
-                File.Delete(file);
+                LocalDelete.File(file);
                 _store.DeleteByRemotePath(remotePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2936,7 +2927,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
                 try
                 {
-                    Directory.Delete(directory);
+                    LocalDelete.EmptyFolder(directory);
                     _store.DeleteByRemotePath(remotePath);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -4135,6 +4126,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        _pinMarks = new PinMarks(_store);
         _watcher = new FileSystemWatcher(_syncRootPath)
         {
             IncludeSubdirectories = true,
@@ -4193,8 +4185,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _log?.Invoke($"Watching '{_syncRootPath}' for local changes.");
     }
 
-    private const FileAttributes PinnedAttribute = (FileAttributes)0x00080000;
-    private const FileAttributes UnpinnedAttribute = (FileAttributes)0x00100000;
+    internal const FileAttributes PinnedAttribute = (FileAttributes)0x00080000;
+    internal const FileAttributes UnpinnedAttribute = (FileAttributes)0x00100000;
     private const FileAttributes RecallOnDataAccessAttribute = (FileAttributes)0x00400000;
 
     /// <summary>
@@ -4203,7 +4195,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Storage Sense frees space the same way. The platform only records the
     /// request: the provider downloads (hydrates) or drops (dehydrates) the
     /// local copy. Both are idempotent, so the watcher events our own
-    /// hydrate/dehydrate raise end here as no-ops.
+    /// hydrate/dehydrate raise end here as no-ops. A folder is gone through
+    /// only when its mark is another than before (<see cref="PinMarks"/>). A
+    /// file that comes to a kept folder later is not here for that: the next
+    /// full run downloads it.
     /// </summary>
     private void QueuePinChange(string localPath)
     {
@@ -4222,24 +4217,40 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        var pinned = (attributes & PinnedAttribute) != 0;
-        var unpinned = (attributes & UnpinnedAttribute) != 0;
-        if (pinned == unpinned)
+        var mark = PinMarks.Of(attributes);
+        var isFolder = (attributes & FileAttributes.Directory) != 0;
+        if ((isFolder && _pinMarks?.Changed(localPath, mark) != true) || mark == PinMark.None)
         {
             return;
         }
 
         _ = Task.Run(async () =>
         {
+            List<string> files;
             try
             {
-                var files = (attributes & FileAttributes.Directory) != 0
-                    ? Directory.EnumerateFiles(localPath, "*", SearchOption.AllDirectories)
-                    : [localPath];
+                files = isFolder ? FilesOfMarked(localPath, mark) : [localPath];
+            }
+            catch (Exception ex)
+            {
+                // Not acted on, so not seen: the next change in it tries again.
+                _pinMarks?.Changed(localPath, PinMark.None);
+                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                return;
+            }
 
-                foreach (var file in files)
+            // One that fails keeps none of the others: a folder is not gone
+            // through again.
+            foreach (var file in files)
+            {
+                if (_stopping.IsCancellationRequested)
                 {
-                    if (!pinned)
+                    return;
+                }
+
+                try
+                {
+                    if (mark == PinMark.Free)
                     {
                         ApplyPinState(file, keepLocal: false);
                     }
@@ -4248,17 +4259,37 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         ForgetKeptFailure(file);
                     }
                 }
-            }
-            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
-            {
-                // The service stops; its next start finds what is not here yet.
-            }
-            catch (Exception ex)
-            {
-                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+                {
+                    return; // The service stops; its next start finds what is not here yet.
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Deleted or renamed meanwhile.
+                }
+                catch (Exception ex)
+                {
+                    ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
+                }
             }
         });
     }
+
+    /// <summary>
+    /// The files in a folder that was marked, at any depth. All of them before
+    /// the first is downloaded, which can take long: meanwhile no folder in
+    /// there is held, as looking through them is no program's read.
+    /// </summary>
+    private List<string> FilesOfMarked(string localFolder, PinMark mark)
+    {
+        using var own = _reads?.LetGoUnder(localFolder);
+        var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
+        _log?.Invoke($"{(mark == PinMark.Keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
+        return files;
+    }
+
+    /// <summary>The marks folders were last seen with; from <see cref="StartWatcher"/> on.</summary>
+    private PinMarks? _pinMarks;
 
     /// <summary>
     /// One pin or unpin at a time per file: the second of two requests (the
@@ -4321,7 +4352,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // only what in-sync tells, which is not every edit.
             if (HasUnsyncedLocalChanges(localPath))
             {
+                // By its own mark (MarkSent), which it has not where only its
+                // folder was marked.
                 _log?.Invoke($"Free up space: '{relative}' has changes that are not on the server yet; it is freed once they are uploaded.");
+                if ((attributes & UnpinnedAttribute) == 0)
+                {
+                    File.SetAttributes(localPath, attributes | UnpinnedAttribute);
+                }
+
                 _changes.Changed(localPath);
                 return null;
             }

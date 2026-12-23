@@ -77,6 +77,7 @@ public sealed class SqliteMetadataStore
                 LocalWriteUtc INTEGER,
                 Hash TEXT,
                 Listed INTEGER NOT NULL DEFAULT 0,
+                PinMark INTEGER NOT NULL DEFAULT 0,
                 CreatedUtc TEXT NOT NULL DEFAULT (datetime('now'))
             );
         ";
@@ -92,6 +93,7 @@ public sealed class SqliteMetadataStore
         EnsureColumn(connection, "LocalWriteUtc", "INTEGER");
         EnsureColumn(connection, "Hash", "TEXT");
         EnsureColumn(connection, "Listed", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(connection, "PinMark", "INTEGER NOT NULL DEFAULT 0");
 
         // Legacy builds stored a GUID string in FileId; normalise before indexing.
         using (var normalise = connection.CreateCommand())
@@ -405,6 +407,36 @@ public sealed class SqliteMetadataStore
         command.CommandText = "SELECT 1 FROM Files WHERE RemotePath = @remotePath AND IsDirectory = 1 AND Listed = 1;";
         command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
         return command.ExecuteScalar() is not null;
+    }
+
+    /// <summary>
+    /// What a folder was last seen marked as (see <see cref="PinMarks"/>). Kept
+    /// with its row, as <see cref="MarkListed"/> is.
+    /// </summary>
+    public void SetPinMark(string localPath, PinMark mark)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE Files SET PinMark = @mark WHERE LocalPath = @localPath COLLATE NOCASE AND IsDirectory = 1;";
+        command.Parameters.AddWithValue("@mark", (int)mark);
+        command.Parameters.AddWithValue("@localPath", localPath);
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>The folders with a mark, by local path (<see cref="SetPinMark"/>).</summary>
+    public IReadOnlyCollection<KeyValuePair<string, PinMark>> GetPinMarks()
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT LocalPath, PinMark FROM Files WHERE PinMark <> 0;";
+        using var reader = command.ExecuteReader();
+        var results = new Dictionary<string, PinMark>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read())
+        {
+            results[reader.GetString(0)] = (PinMark)reader.GetInt32(1);
+        }
+
+        return results;
     }
 
     public void MarkInSync(string remotePath, long size)
