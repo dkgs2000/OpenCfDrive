@@ -1786,8 +1786,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // A rename or delete the server does not allow is given up: asked
             // again, it would hold what is under it for good. The server
             // keeps its item, and so does this PC (see UndoMoveHere; a
-            // deleted one comes back). Anything else is tried again after
-            // its wait.
+            // deleted one comes back). So is a folder it still has after its
+            // second delete. Anything else is tried again after its wait.
             var givenUp = ex is GivenUpException;
 
             // Told once; a later try that fails the same way is only logged.
@@ -1811,8 +1811,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             else if (waitsAt is not null)
             {
+                told = !_stepRetries.Failed(waitsAt, ex.Message).New;
                 _stepRetries.Forget(waitsAt);
-                _log?.Invoke($"The server does not allow it: '{RelativeOf(waitsAt)}' is not tried again.");
+                _log?.Invoke($"The server keeps it: '{RelativeOf(waitsAt)}' is not tried again.");
             }
 
             done = waitsAt is null || givenUp;
@@ -4115,7 +4116,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (isDirectory)
             {
-                await DeleteRemoteDirectoryAsync(relative).ConfigureAwait(false);
+                await DeleteRemoteDirectoryAsync(relative, triedBefore: _stepRetries.Has(delete.LocalPath)).ConfigureAwait(false);
             }
             else
             {
@@ -4183,14 +4184,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// server to have (one made here and deleted before it was sent): that is
     /// removed only if it is empty. (One that it has, and nobody opened here,
     /// does go: Explorer deletes it without asking what is in it.)
-    /// A folder the server still has once it has answered is not deleted
-    /// again: it kept something in it, and what others put there since would
-    /// go too. That is told, and what is left comes back here with the next
-    /// listing. Whether it is still there is looked up, whatever the answer
-    /// was: Apache says yes to a delete that left files behind, and rclone
-    /// does not say why, where it has to delete file by file.
+    /// A folder the server still has once it has answered is tried once more,
+    /// after its wait: the connection may have broken, or the server still be
+    /// at it. Then it is given up: the server keeps something in it, and what
+    /// others put there since would go too. What is left comes back here with
+    /// the next listing. Whether it is still there is looked up, whatever the
+    /// answer was: Apache says yes to a delete that left files behind, and
+    /// rclone does not say why, where it has to delete file by file.
     /// </summary>
-    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory)
+    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory, bool triedBefore)
     {
         var (fs, remoteDirectory) = ResolveRemoteFile(relativeDirectory);
         if (_store.GetTree(relativeDirectory).Count == 0)
@@ -4218,7 +4220,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                     if (await Rc.StatAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false) is { IsDirectory: true })
                     {
-                        throw new GivenUpException(refused ?? new InvalidOperationException("The server did not delete everything in it."));
+                        refused ??= new InvalidOperationException("The server did not delete everything in it.");
+                        throw triedBefore ? new GivenUpException(refused) : refused;
                     }
                 })).ConfigureAwait(false);
             _log?.Invoke(result.Outcome switch

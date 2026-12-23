@@ -290,8 +290,9 @@ The invariants below spell out how.
   An answer: the listing is waited for, up to 5 min from its start
   (Nextcloud's network timeout), in the background sync and for a folder
   Windows opens alike. Windows' request waits 50 s of that (Windows gives up
-  at 60 s); past it the folder shows what is local for now, and the listing
-  goes on: when it ends, what it found is handed out as placeholders and the
+  at 60 s); past it the folder shows what is local for now (an error, if it
+  was never opened and has nothing here), and the listing goes on: when it
+  ends, what it found is handed out as placeholders and the
   folder is marked fully populated, so it opens with them. Explorer is then
   told the folder changed (`ShellNotify`, `SHCNE_UPDATEDIR`): placeholders
   made outside a request from Windows raise no change it sees, so a window
@@ -496,10 +497,20 @@ The invariants below spell out how.
   in it there: also what another device changed or added since, and what this
   client never listed. Only the folder itself is looked at first: a file that
   has its name by now stays, and so does a folder of that name with something
-  in it that this client never knew the server to have. A folder the server
-  still has once it has answered is not deleted again (it would take along
-  what others put there since): that is told, and it comes back here. Whether
-  it is still there is looked up, whatever the answer was: Apache answers 207,
+  in it that this client never knew the server to have.
+  Deleted while offline, the folder goes as it is on the server by the time
+  that answers, so with what others put in it meanwhile. Its time can't tell of
+  that: on a plain server (a disk behind WebDAV or SFTP) it changes only when
+  something directly in the folder is added, removed or renamed, not when a file
+  in it is edited or something changes in a subfolder; this PC's own uploads
+  change it too; and S3 and the like have none. Nextcloud's server has a tag for
+  it that changes with all that is below. Only listing the whole folder first
+  would tell, which is not done: a folder deleted is a folder deleted.
+  A folder the server still has once it has answered is tried once more after
+  25 s (the connection may have broken, or the server still be at it), and then
+  given up, as it would take along what others put there since: that is told,
+  and it comes back here. Whether it is still there is looked up, whatever the
+  answer was: Apache answers 207,
   which rclone takes for done, and where rclone deletes file by file (SFTP,
   FTP, SMB) it does not say why one stayed. A file renamed and then
   deleted is deleted under its old name, the one the server has.

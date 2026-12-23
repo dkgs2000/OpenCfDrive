@@ -942,7 +942,7 @@ public sealed class SyncRootConnection : IDisposable
 
             var clock = Stopwatch.StartNew();
             var localDirectory = normalized.Length == 0 ? _syncRootPath : ToLocalPath(normalized);
-            var (entries, listed, notListed, fromDisk, failed) = ListCoalesced(directory, localDirectory, requester);
+            var (entries, listed, notListed, fromDisk) = ListCoalesced(directory, localDirectory, requester);
 
             // Offline, or a listing that failed: a folder that was listed
             // before is marked populated again and shows what is already on
@@ -950,11 +950,12 @@ public sealed class SyncRootConnection : IDisposable
             // file can still be made in it. One that has lost something since
             // shows what is local and stays unlisted, so opening it once the
             // server answers lists it. One with nothing here, never opened,
-            // is an error, as on a network drive: shown empty, a program that
-            // moves it to another disk makes an empty copy and deletes this
-            // one, and with it all that is in it on the server.
+            // is an error, as on a network drive, whatever kept it from being
+            // listed: shown empty, a program that moves it to another disk
+            // makes an empty copy and deletes this one, and with it all that
+            // is in it on the server.
             var populated = listed || fromDisk || IsListedRecently(directory);
-            if (failed && !populated && !IsAnyOnDisk(directory))
+            if (!populated && !IsAnyOnDisk(directory))
             {
                 TransferPlaceholders(info, [], StatusNetworkUnavailable, populated: false);
                 return;
@@ -998,10 +999,10 @@ public sealed class SyncRootConnection : IDisposable
     /// At most one remote listing per directory per reuse window. Callbacks
     /// inside the window return nothing new: whatever the last listing found
     /// was already transferred. A listing that fails also returns nothing, so
-    /// the shell shows the local entries (empty if there are none) instead of
-    /// an error; if the server could not be reached, the drive goes offline,
-    /// and until it answers again every listing shows what is local at once
-    /// (see ServerConnection). One still not done after ListingLimit returns
+    /// the shell shows the local entries, or an error if there are none and
+    /// the folder was never listed; if the server could not be reached, the
+    /// drive goes offline, and until it answers again every listing shows what
+    /// is local at once (see ServerConnection). One still not done after ListingLimit returns
     /// nothing too, and goes on: it fills the folder when it ends, and a
     /// request meanwhile waits for it instead of starting another.
     /// One the lister declines also returns nothing, and leaves the next
@@ -1009,16 +1010,15 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     /// <returns>
     /// Also why nothing was listed, when that was not a failure (failures are
-    /// logged here), whether the answer came from what is already on disk, and
-    /// whether the server could not be asked, or its listing failed.
+    /// logged here), and whether the answer came from what is already on disk.
     /// </returns>
-    private (IReadOnlyList<PlaceholderEntry> Entries, bool Listed, string? NotListed, bool FromDisk, bool Failed) ListCoalesced(
+    private (IReadOnlyList<PlaceholderEntry> Entries, bool Listed, string? NotListed, bool FromDisk) ListCoalesced(
         string directory, string localDirectory, string requester)
     {
         if (_server is { IsOnline: false })
         {
             _server.CheckNow();
-            return ([], false, "offline", IsWholeOnDisk(directory), true);
+            return ([], false, "offline", IsWholeOnDisk(directory));
         }
 
         var gate = _listingGates.GetOrAdd(directory, _ => new SemaphoreSlim(1, 1));
@@ -1028,13 +1028,13 @@ public sealed class SyncRootConnection : IDisposable
             if (_lastListed.TryGetValue(directory, out var at) &&
                 _time.GetUtcNow() - at < _listingReuseWindow)
             {
-                return ([], false, $"tried {(_time.GetUtcNow() - at).TotalMilliseconds:0} ms ago", false, !_stillListing.ContainsKey(directory));
+                return ([], false, $"tried {(_time.GetUtcNow() - at).TotalMilliseconds:0} ms ago", false);
             }
 
             // Gone offline while this one waited for the gate.
             if (_server is { IsOnline: false })
             {
-                return ([], false, "offline", IsWholeOnDisk(directory), true);
+                return ([], false, "offline", IsWholeOnDisk(directory));
             }
 
             var declined = false;
@@ -1056,10 +1056,10 @@ public sealed class SyncRootConnection : IDisposable
 
                         _log?.Invoke(
                             $"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: still being listed after " +
-                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC; the folder fills in when the listing ends.");
-                        return ([], false, null, IsWholeOnDisk(directory), false);
+                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC, or an error if that is nothing; the folder fills in when the listing ends.");
+                        return ([], false, null, IsWholeOnDisk(directory));
                     case RunningListing.Outcome.HandedOut:
-                        return ([], false, "handed out as it ended", IsWholeOnDisk(directory), false);
+                        return ([], false, "handed out as it ended", IsWholeOnDisk(directory));
                 }
 
                 _stillListing.TryRemove(new KeyValuePair<string, RunningListing>(directory, running));
@@ -1067,12 +1067,12 @@ public sealed class SyncRootConnection : IDisposable
                 if (listing is null)
                 {
                     declined = true;
-                    return ([], false, "declined", false, false);
+                    return ([], false, "declined", false);
                 }
 
                 _server?.Succeeded();
                 _listedOk[directory] = _time.GetUtcNow();
-                return (listing.Entries, true, null, false, false);
+                return (listing.Entries, true, null, false);
             }
             catch (Exception ex)
             {
@@ -1082,7 +1082,7 @@ public sealed class SyncRootConnection : IDisposable
 
                 // Listed before: keep the folder populated with what is on
                 // disk instead of letting Windows ask again in a loop.
-                return ([], false, null, IsWholeOnDisk(directory), true);
+                return ([], false, null, IsWholeOnDisk(directory));
             }
             finally
             {

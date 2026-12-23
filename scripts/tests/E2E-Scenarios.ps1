@@ -1686,11 +1686,11 @@ function Get-E2EScenarios {
             if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }
             Assert-Local "s37-slow/b.txt" "b"
         }
-        # Past Windows' wait (50 s) the folder opens empty, as it would with
-        # nothing from the server, and the listing goes on: when it ends, the
-        # folder fills in from it, without being listed again, and Explorer is
-        # told. The drive stays online throughout.
-        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it opens empty, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
+        # Past Windows' wait (50 s) the folder is an error, not empty (moved
+        # away then, its files would be lost), and the listing goes on: when it
+        # ends, the folder fills in from it, without being listed again, and
+        # Explorer is told. The drive stays online throughout.
+        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it is an error, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
             Set-RemoteFile "s38-slow/a.txt" "a"
             Set-RemoteFile "s38-slow/b.txt" "b"
             Wait-Local "" { Test-Local "s38-slow" } "s38-slow did not appear locally."
@@ -1699,12 +1699,14 @@ function Get-E2EScenarios {
             Suspend-E2EListing "s38-slow"
             try {
                 $clock = [System.Diagnostics.Stopwatch]::StartNew()
-                $names = @(Get-LocalNames "s38-slow")
+                $refused = $null
+                try { $names = @(Get-LocalNames "s38-slow") }
+                catch { $refused = $_.Exception.Message }
                 $ms = $clock.ElapsedMilliseconds
-                Write-E2ELog "  s38-slow opened after $ms ms with: $(if ($names.Count -gt 0) { $names -join ', ' } else { 'nothing' })"
-                if ((Get-E2EProxyState).holding -ne 1) { throw "The proxy was not holding the listing of s38-slow when the folder opened." }
-                if ($names.Count -ne 0) { throw "s38-slow opened with '$($names -join ', ')' though its listing had not ended." }
-                if ($ms -lt 49000) { throw "s38-slow opened after $ms ms, before Windows' wait was up." }
+                if (-not $refused) { throw "s38-slow opened with '$($names -join ', ')' though its listing had not ended." }
+                Write-E2ELog "  s38-slow was refused after $ms ms: $refused"
+                if ((Get-E2EProxyState).holding -ne 1) { throw "The proxy was not holding the listing of s38-slow when the folder was refused." }
+                if ($ms -lt 49000) { throw "s38-slow was refused after $ms ms, before Windows' wait was up." }
                 if (-not (Test-OnlineOnlyFolder "s38-slow")) { throw "s38-slow shows as listed though its listing has not ended." }
                 $state = (Get-ServiceAnswer "status").State
                 if ($state -ne "Syncing") { throw "The slow listing left the drive '$state'." }

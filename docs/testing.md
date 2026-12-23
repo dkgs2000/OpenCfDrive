@@ -260,7 +260,7 @@ Explorer does, and expects the local side to match:
 - a slow server (WebDAV and S3, through the proxy): a folder whose listing
   goes past 10 s has the server checked. It answers, so the listing is waited
   for, the folder opens with its files, and the drive stays online. Past
-  Windows' wait (50 s) the folder opens empty and the listing goes on; when
+  Windows' wait (50 s) the folder is an error and the listing goes on; when
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 

@@ -446,9 +446,10 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   and stay on the server as they are. Rename them there to see them here. If
   you delete the folder they are in, they go with it.
 - **Deleting a folder** deletes everything in it on the server, also what this
-  computer never showed. On Backblaze B2 that includes the old versions B2
-  keeps of those files. On SFTP a link to another folder is followed: the
-  files it points to are deleted too.
+  computer never showed. If you delete it while offline, it's deleted once
+  you're back online, with everything others put in it in the meantime. On
+  Backblaze B2 that includes the old versions B2 keeps of those files. On SFTP
+  a link to another folder is followed: the files it points to are deleted too.
 - **"Being used by another process."** A program that opens a file at the
   exact moment OpenCfDrive applies a server change to it can see this error.
   Opening the file again works.
