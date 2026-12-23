@@ -4292,21 +4292,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     if (IsCaseOnly(oldRelative, newRelative))
                     {
-                        await RenameTrackedAsync(oldRelative, oldRelative + ".opencfdrive-rename", move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
-                        from = oldRelative + ".opencfdrive-rename";
+                        await RenameTrackedAsync(oldRelative, oldRelative + InBetweenName, move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
+                        from = oldRelative + InBetweenName;
                     }
 
                     await RenameTrackedAsync(from, newRelative, move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
                 },
                 _stopping.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (!ServerConnection.IsUnreachable(ex) && IsStillAt(oldRelative) && UndoMoveHere(move, oldRelative, isDirectory))
+        catch (Exception ex) when (!ServerConnection.IsUnreachable(ex) && !oldRelative.EndsWith(InBetweenName, StringComparison.Ordinal) &&
+                                   IsStillAt(oldRelative) && UndoMoveHere(move, oldRelative, isDirectory))
         {
             throw new GivenUpException(ex);
         }
 
         return true;
     }
+
+    /// <summary>What the server has an item under, after its name, while only the case of that changes.</summary>
+    private const string InBetweenName = ".opencfdrive-rename";
 
     /// <summary>Whether the store has the item at this server path: a move from it was not made.</summary>
     private bool IsStillAt(string relative) =>

@@ -486,9 +486,10 @@ The invariants below spell out how.
   - Two become one (a rename of what was renamed, a delete of what was
     renamed, a delete inside a folder that is deleted) only if nothing
     between them has to do with any of their names.
-  - A rename that fails, or waits for its next try, holds every name it went
-    through, and with them all later ones that have to do with those. A delete
-    that fails is over (it is asked for once) and holds nothing.
+  - A rename that failed and could not be undone here holds every name it went
+    through until its next try, and with them all later ones that have to do
+    with those. One that was undone, and a delete that failed, is over (both
+    are asked for once) and holds nothing.
   - `LocalChangePlannerTests.WhateverIsDone_TheServerEndsAsTheDrive` tries it
     on thousands of random histories, with failures and runs in between: the
     server must end up as the drive, and no step may write over or delete
@@ -518,7 +519,8 @@ The invariants below spell out how.
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
   deletes that first. If the second move fails, the store knows the name the
-  server has it under, and the next try goes on from there. Windows finds the
+  server has it under, and the next try goes on from there. It is not undone
+  here, as the server would keep that name. Windows finds the
   item under both names, with the same file id, so whether it was renamed its
   own name on the drive tells (`LocalFileVersion.NameAt`).
 - **The server path of an item is the one its row has,** not its path here:
@@ -597,7 +599,7 @@ The invariants below spell out how.
     that name meanwhile. The next run then sends the change as any other: a
     rename is one server move, a delete one server delete, a version saved
     over it one more upload.
-  - Only the version sent is marked in sync, made a placeholder, or freed up.
+  - Only the version sent is marked in sync or made a placeholder.
     The same handle that does it reads the file's id, size and write time
     first (`unchangedFrom`), and leaves anything else as it is, making sure
     its change is queued. A file whose upload ended while it was renamed (in
@@ -805,10 +807,11 @@ The invariants below spell out how.
     the mark still on, each file saved in it would have what was opened since
     freed again. Windows would also give the mark to every folder made in it or
     moved to it. Windows does not report the top folder's own mark: each run
-    looks for it. What is kept in the folder, by a mark of its own or by a
-    kept folder in it, stays. Only if the freed folder is itself in a kept one
-    do its files get the mark themselves, as Explorer gives it to them: else
-    they would be downloaded again.
+    looks for it. (So a mark that an earlier version left on is acted on once
+    more after the update.) What is kept in the folder, by a mark of its own or
+    by a kept folder in it, stays. Only if the freed folder is itself in a kept
+    one do its files get the mark themselves, as Explorer gives it to them:
+    else they would be downloaded again.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
   - A file that is in use while its folder is freed stays on this PC: it is not

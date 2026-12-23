@@ -730,8 +730,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         "docs/note.bak:note docs/note.txt:new docs/other.txt:other docs/sub/a.txt:a")]
     // Another file moved over the renamed one: it does not go back in its place.
     [InlineData(@"ren docs\note.txt b.txt & move /y docs\other.txt docs\b.txt",
-        "docs/b.txt:other docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a",
-        "docs/b.txt:other docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
+        "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a", "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
     // What was deleted in the folder comes back, as after any delete that failed.
     [InlineData(@"ren docs papers & del papers\other.txt",
         "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a", "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
@@ -789,6 +788,47 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             .EnumerateFiles(root, "*", SearchOption.AllDirectories)
             .Select(file => $"{Path.GetRelativePath(root, file).Replace('\\', '/')}:{File.ReadAllText(file).Trim()}")
             .Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// A rename that changes only the case of a name goes through another one.
+    /// If the server refuses the second half, it goes on from there: undone
+    /// here, the server would keep the file under the name in between.
+    /// </summary>
+    [SkippableFact]
+    public async Task ARenameThatChangesOnlyTheCase_RefusedHalfway_GoesOnFromThere()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
+
+        server.RefusalStatus = 409;
+        server.RefusesOnlyTo = "/NOTE.txt";
+        server.Refuses = "MOVE";
+        var failed = drive.Next("Rename propagation failed for");
+        Run($"/c ren \"{drive.PathOf("note.txt")}\" NOTE.txt");
+        await failed.WaitAsync(Timeout);
+        failed = drive.Next("Rename propagation failed for");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await failed.WaitAsync(Timeout);
+        Assert.Equal(["NOTE.txt"], NamesIn(drive.Root));
+
+        server.Refuses = null;
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.RestAsync();
+        Assert.Equal(["NOTE.txt"], NamesIn(drive.Root));
+        Assert.Equal(["NOTE.txt"], NamesIn(Path.Combine(env.TempRoot, "server-data")));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+
+        static string[] NamesIn(string folder) => [.. Directory.GetFileSystemEntries(folder).Select(path => Path.GetFileName(path))];
     }
 
     /// <summary>
