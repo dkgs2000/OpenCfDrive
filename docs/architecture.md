@@ -28,7 +28,7 @@ Cloud Files driver (built into Windows)
       ▼
 OpenCfDrive.Service ──── HTTP ────► rclone rcd ────► your remote
       │        ▲
-      │        └──── named pipe: status, stop, sync, watch ──── OpenCfDrive.exe (the app)
+      │        └──── named pipe: status, stop, sync, transfers, watch ──── OpenCfDrive.exe (the app)
       ▼
 SQLite state in %LOCALAPPDATA%\OpenCfDrive\state
 ```
@@ -771,8 +771,9 @@ The invariants below spell out how.
 - **"Free up space" / "Always keep on this device" are the provider's job.**
   Explorer and Storage Sense only set the unpinned / pinned attribute (the same
   as `attrib +U` / `attrib +P`). The engine's watcher includes attribute changes
-  and dehydrates or hydrates the file (`CfDehydratePlaceholder` /
-  `CfHydratePlaceholder`). On a folder, it applies to the local files inside.
+  and frees the file (`CfUpdatePlaceholder` with `DEHYDRATE` and the file's
+  size) or downloads it (`CfHydratePlaceholder`). On a folder, it applies to
+  the local files inside.
   Dehydrating is refused for a file with local edits that have not been
   uploaded, so freeing space never loses an edit; it is freed once they are.
   - Windows reports any change in a folder as a change of the folder, and not
@@ -1154,8 +1155,8 @@ move exist on only some remotes, so they aren't used either.
     any other change, so the check of the server's version comes first. The
     user is told once for each reason. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
-    under its new name; one in a folder renamed meanwhile is not tried again
-    before the next start, and stays listed as failed. A rename or a delete
+    under its new name; one in a folder renamed meanwhile is sent once the
+    whole drive is next read, within the hour. A rename or a delete
     that fails is sent again the same way, after the same waits; until it
     goes, what is at or under its names waits too (an upload into a folder
     whose rename failed would make the old folder again on the server), and so

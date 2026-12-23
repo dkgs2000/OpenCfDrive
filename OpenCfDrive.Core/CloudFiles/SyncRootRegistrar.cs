@@ -38,7 +38,7 @@ public sealed class SyncRootRegistrar
     /// </summary>
     private const int HRESULT_INVALID_ARG = unchecked((int)0x80070057);
 
-    public sealed record RegistrationResult(bool Success, int HResult, string Message, bool ShellIntegrated = false);
+    public sealed record RegistrationResult(bool Success, string Message, bool ShellIntegrated = false);
 
     /// <summary>
     /// Registers the sync root through StorageProviderSyncRootManager, which
@@ -60,7 +60,7 @@ public sealed class SyncRootRegistrar
         var support = CloudFilesCapability.Current;
         if (!support.IsSupported)
         {
-            return new RegistrationResult(false, -1, support.Reason);
+            return new RegistrationResult(false, support.Reason);
         }
 
         var shellId = ShellSyncRootId(syncRootPath);
@@ -77,7 +77,6 @@ public sealed class SyncRootRegistrar
                     : "";
                 return new RegistrationResult(
                     true,
-                    0,
                     $"Registered sync root '{syncRootPath}' with Explorer as '{shellId}', named '{displayName}'.{retried}",
                     ShellIntegrated: true);
             }
@@ -296,11 +295,10 @@ public sealed class SyncRootRegistrar
                 },
                 // FULL: before a directory enumeration completes, the platform
                 // asks the provider (FETCH_PLACEHOLDERS) for the directory's
-                // contents. SyncRootConnection answers from a live rclone
-                // listing and never marks the directory as fully populated, so
-                // every Explorer listing picks up files added on the server.
-                // (ALWAYS_FULL would never ask, and the namespace would stay
-                // frozen at whatever PopulateAsync saw at startup.)
+                // contents. SyncRootConnection answers from an rclone listing
+                // and marks the directory fully populated, so Windows asks
+                // once; the background sync keeps it current from then on.
+                // (ALWAYS_FULL would never ask, and folders would stay empty.)
                 Population = new CF_POPULATION_POLICY
                 {
                     Primary = (ushort)CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
@@ -310,10 +308,10 @@ public sealed class SyncRootRegistrar
                 HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
             };
 
-            // On-demand population stays enabled on the root too, so listing
-            // the root itself also refreshes from the remote. This requires
-            // the FETCH_PLACEHOLDERS handler to be connected: without one the
-            // shell would block for the 60 s cfapi timeout on every listing.
+            // On-demand population stays enabled on the root too, so the root
+            // itself is listed from the remote when it is first opened. This
+            // requires the FETCH_PLACEHOLDERS handler to be connected: without
+            // one the shell would block for the 60 s cfapi timeout.
             var flags = CF_REGISTER_FLAGS.CF_REGISTER_FLAG_NONE;
             var hr = CfApi.CfRegisterSyncRoot(
                 syncRootPath,
@@ -347,7 +345,7 @@ public sealed class SyncRootRegistrar
                     : $"Registered sync root '{syncRootPath}'."
                 : $"CfRegisterSyncRoot failed with {HResult.Describe(hr)}.";
 
-            return new RegistrationResult(success, hr, message);
+            return new RegistrationResult(success, message);
         }
         finally
         {
@@ -360,7 +358,7 @@ public sealed class SyncRootRegistrar
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
-            return new RegistrationResult(false, -1, CloudFilesCapability.Current.Reason);
+            return new RegistrationResult(false, CloudFilesCapability.Current.Reason);
         }
 
         // Unregistering must leave a folder the user can use and delete.
@@ -407,7 +405,7 @@ public sealed class SyncRootRegistrar
             message += $" Its Explorer entry ('{shellId}') could not be removed.";
         }
 
-        return new RegistrationResult(success, hr, message, ShellIntegrated: shellRemoved);
+        return new RegistrationResult(success, message, ShellIntegrated: shellRemoved);
     }
 
     /// <summary>

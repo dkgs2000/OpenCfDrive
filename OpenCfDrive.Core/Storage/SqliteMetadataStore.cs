@@ -83,35 +83,23 @@ public sealed class SqliteMetadataStore
         ";
         command.ExecuteNonQuery();
 
-        // Columns are added before indexes: a legacy database has the table but
-        // not these columns, and indexing a missing column would throw.
-        EnsureColumn(connection, "FileIdentity", "TEXT NOT NULL DEFAULT ''");
-        EnsureColumn(connection, "FileId", "INTEGER NOT NULL DEFAULT 0");
-        EnsureColumn(connection, "IsHydrated", "INTEGER NOT NULL DEFAULT 0");
-        EnsureColumn(connection, "InSync", "INTEGER NOT NULL DEFAULT 0");
-        EnsureColumn(connection, "LocalSize", "INTEGER");
-        EnsureColumn(connection, "LocalWriteUtc", "INTEGER");
+        // The columns v0.1.0, the first release, did not have yet.
         EnsureColumn(connection, "Hash", "TEXT");
         EnsureColumn(connection, "Listed", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, "PinMark", "INTEGER NOT NULL DEFAULT 0");
 
-        // Legacy builds stored a GUID string in FileId; normalise before indexing.
-        using (var normalise = connection.CreateCommand())
-        {
-            normalise.CommandText = "UPDATE Files SET FileId = 0 WHERE typeof(FileId) = 'text';";
-            normalise.ExecuteNonQuery();
-        }
-
         using var indexes = connection.CreateCommand();
         indexes.CommandText = @"
-            CREATE INDEX IF NOT EXISTS idx_files_remote_path ON Files(RemotePath);
-            CREATE INDEX IF NOT EXISTS idx_files_local_path ON Files(LocalPath);
+            -- Earlier versions made these; no query needs them (RemotePath has
+            -- the index of its UNIQUE).
+            DROP INDEX IF EXISTS idx_files_remote_path;
+            DROP INDEX IF EXISTS idx_files_local_path;
+            DROP INDEX IF EXISTS idx_files_file_identity;
+            DROP INDEX IF EXISTS idx_files_file_id;
             -- Local paths are looked up ignoring case, as Windows names them: this
-            -- index serves that (the one above cannot), else each lookup reads
-            -- every row, and a scan of the drive takes minutes.
+            -- index serves that (one that minds case cannot), else each lookup
+            -- reads every row, and a scan of the drive takes minutes.
             CREATE INDEX IF NOT EXISTS idx_files_local_path_nocase ON Files(LocalPath COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_files_file_identity ON Files(FileIdentity);
-            CREATE INDEX IF NOT EXISTS idx_files_file_id ON Files(FileId);
             -- Only the few conflict copies, so that looking for them at every
             -- sync run reads those alone (see GetConflictCopies).
             CREATE INDEX IF NOT EXISTS idx_files_conflict_copies ON Files(LocalPath) WHERE " + IsConflictCopy + @";
@@ -317,28 +305,6 @@ public sealed class SqliteMetadataStore
         return reader.Read() ? FileRecord.FromReader(reader) : null;
     }
 
-    /// <summary>Primary hydration lookup: the identity blob we attached at creation time.</summary>
-    public FileRecord? GetByFileIdentity(string fileIdentity)
-    {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE FileIdentity = @identity LIMIT 1;";
-        command.Parameters.AddWithValue("@identity", fileIdentity);
-        using var reader = command.ExecuteReader();
-        return reader.Read() ? FileRecord.FromReader(reader) : null;
-    }
-
-    /// <summary>Fallback hydration lookup by the Windows file id reported by cfapi callbacks.</summary>
-    public FileRecord? GetByFileId(long fileId)
-    {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE FileId = @fileId LIMIT 1;";
-        command.Parameters.AddWithValue("@fileId", fileId);
-        using var reader = command.ExecuteReader();
-        return reader.Read() ? FileRecord.FromReader(reader) : null;
-    }
-
     /// <summary>
     /// The item at a local path, in whatever case (Windows ignores it): the
     /// one of exactly this name first, as a server can have two.
@@ -437,16 +403,6 @@ public sealed class SqliteMetadataStore
         }
 
         return results;
-    }
-
-    public void MarkInSync(string remotePath, long size)
-    {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE Files SET InSync = 1, Size = @size, IsPlaceholder = 1 WHERE RemotePath = @remotePath;";
-        command.Parameters.AddWithValue("@remotePath", remotePath);
-        command.Parameters.AddWithValue("@size", size);
-        command.ExecuteNonQuery();
     }
 
     /// <summary>
@@ -892,7 +848,6 @@ public sealed class FileRecord
     public string FileIdentity { get; init; } = string.Empty;
     public long FileId { get; init; }
     public bool IsPlaceholder { get; init; }
-    public bool IsHydrated { get; init; }
     public bool InSync { get; init; }
     public bool IsDirectory { get; init; }
     public long Size { get; init; }
@@ -923,7 +878,6 @@ public sealed class FileRecord
         FileIdentity = reader.GetString(reader.GetOrdinal("FileIdentity")),
         FileId = reader.GetInt64(reader.GetOrdinal("FileId")),
         IsPlaceholder = reader.GetInt64(reader.GetOrdinal("IsPlaceholder")) != 0,
-        IsHydrated = reader.GetInt64(reader.GetOrdinal("IsHydrated")) != 0,
         InSync = reader.GetInt64(reader.GetOrdinal("InSync")) != 0,
         IsDirectory = reader.GetInt64(reader.GetOrdinal("IsDirectory")) != 0,
         Size = reader.GetInt64(reader.GetOrdinal("Size")),

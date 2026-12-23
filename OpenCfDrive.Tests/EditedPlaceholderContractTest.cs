@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Tests.TestSupport;
@@ -127,7 +128,7 @@ public class EditedPlaceholderContractTest(ITestOutputHelper output)
             // The upload: the server now has the edit, and the file is in sync.
             server = edit;
             Assert.True(placeholders.MarkInSync(localPath, identity, sizeOnUpload ? edit.Length : null), "MarkInSync failed.");
-            Assert.True(placeholders.Dehydrate(localPath, sizeOnFree ? edit.Length : null), "Dehydrate failed.");
+            Assert.True(sizeOnFree ? placeholders.Dehydrate(localPath, edit.Length) : FreeWithoutTheSize(localPath), "Dehydrate failed.");
 
             var back = File.ReadAllBytes(localPath);
             foreach (var request in requests)
@@ -154,6 +155,17 @@ public class EditedPlaceholderContractTest(ITestOutputHelper output)
             }
         }
     }
+
+    /// <summary>Frees the file as the platform does when it is told no size, which the drive never does.</summary>
+    private static bool FreeWithoutTheSize(string localPath)
+    {
+        using var file = File.OpenHandle(localPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        return CfApi.Succeeded(CfDehydratePlaceholder(file, startingOffset: 0, length: -1, dehydrateFlags: 0, overlapped: IntPtr.Zero));
+    }
+
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfDehydratePlaceholder(
+        SafeFileHandle fileHandle, long startingOffset, long length, uint dehydrateFlags, IntPtr overlapped);
 
     private const int StatusUnsuccessful = unchecked((int)0xC0000001);
 

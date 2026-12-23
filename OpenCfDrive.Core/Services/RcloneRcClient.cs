@@ -65,8 +65,6 @@ public sealed partial class RcloneRcClient : IDisposable
         _uploads = endpoint.CreatePatientHttpClient();
     }
 
-    public string RcUrl => _rcUrl;
-
     public static (string Fs, string Remote) SplitRemote(string remotePath)
     {
         var value = remotePath.Trim();

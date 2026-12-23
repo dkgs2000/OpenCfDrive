@@ -1,4 +1,3 @@
-using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Updates;
 
 namespace OpenCfDrive.App;

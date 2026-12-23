@@ -66,7 +66,7 @@ public class RelistFolderContractTest(ITestOutputHelper output)
                 _ => [],
             };
             return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                new SyncRootConnection.DirectoryListing(entries, Listed: true));
+                new SyncRootConnection.DirectoryListing(entries));
         }
 
         using var server = new OneByteServer(() => Task.CompletedTask);
@@ -240,7 +240,7 @@ public class RelistFolderContractTest(ITestOutputHelper output)
                 _ => [],
             };
             return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                new SyncRootConnection.DirectoryListing(entries, Listed: true));
+                new SyncRootConnection.DirectoryListing(entries));
         }
 
         using var server = new OneByteServer(() => Task.CompletedTask);
@@ -332,7 +332,7 @@ public class RelistFolderContractTest(ITestOutputHelper output)
             }
 
             IReadOnlyList<PlaceholderEntry> entries = directory.Length == 0 ? [new PlaceholderEntry("empty", true, 0, now, "empty/")] : [];
-            return Task.FromResult<SyncRootConnection.DirectoryListing?>(new SyncRootConnection.DirectoryListing(entries, Listed: true));
+            return Task.FromResult<SyncRootConnection.DirectoryListing?>(new SyncRootConnection.DirectoryListing(entries));
         }
 
         using var server = new OneByteServer(() => Task.CompletedTask);

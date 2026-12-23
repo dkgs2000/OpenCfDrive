@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Headers;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
 

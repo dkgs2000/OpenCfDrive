@@ -44,13 +44,13 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             if (!pending.TryRemove(directory, out var list))
             {
                 return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing([], Listed: true));
+                    new SyncRootConnection.DirectoryListing([]));
             }
 
             lock (list)
             {
                 return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing(list.ToList(), Listed: true));
+                    new SyncRootConnection.DirectoryListing(list.ToList()));
             }
         }
 
@@ -154,8 +154,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             calls.Enqueue(directory);
             return Task.FromResult<SyncRootConnection.DirectoryListing?>(
                 new SyncRootConnection.DirectoryListing(
-                    [new PlaceholderEntry("first.txt", false, 5, now, "first.txt")],
-                    Listed: true));
+                    [new PlaceholderEntry("first.txt", false, 5, now, "first.txt")]));
         }
 
         // The server answers checks only once the test says it is back.
@@ -322,8 +321,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         {
             var now = DateTimeOffset.UtcNow;
             _listed.SetResult(new SyncRootConnection.DirectoryListing(
-                names.Select(name => new PlaceholderEntry(name, false, 5, now, name)).ToList(),
-                Listed: true));
+                names.Select(name => new PlaceholderEntry(name, false, 5, now, name)).ToList()));
         }
 
         public Task NextListed()

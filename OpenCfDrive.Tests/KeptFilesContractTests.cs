@@ -1,4 +1,3 @@
-using System.Text;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;

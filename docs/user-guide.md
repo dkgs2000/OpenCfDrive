@@ -465,4 +465,5 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 
 Something not working? Open an
 [issue](https://github.com/dkgs2000/OpenCfDrive/issues) and attach the sync
-service log and rclone's log.
+service log and rclone's log. Issues are public, and the logs hold the names of
+your files and folders: take out what you don't want to show.

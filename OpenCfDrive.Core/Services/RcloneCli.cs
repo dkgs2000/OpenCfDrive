@@ -12,8 +12,6 @@ public sealed class RcloneCli(string program, string? configPath)
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
 
-    public string Program => program;
-
     /// <summary>"v1.75.2", or null when it does not run.</summary>
     public async Task<string?> VersionAsync()
     {

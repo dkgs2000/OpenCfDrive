@@ -99,9 +99,7 @@ settings file.
 
 None of these variables is `RCLONE_...`, on purpose: rclone reads every
 `RCLONE_<NAME>` variable as its `--<name>` flag, and the rclone the service runs
-inherits them. `RCLONE_FS` and `RCLONE_RC_URL`, the names the remote and the
-remote control address had before, are no longer read; the service logs a
-warning when one is set.
+inherits them.
 
 ## How the service runs rclone
 

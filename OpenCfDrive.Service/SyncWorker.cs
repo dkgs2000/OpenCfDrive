@@ -50,14 +50,6 @@ public sealed class SyncWorker(
         logger.LogInformation(
             "Drive '{SyncRoot}' for {Remote} through {Rclone} (settings: {SettingsPath})",
             syncRoot, remote, settings.ManageRclone ? "an rclone it runs itself" : $"the rclone at {rcUrl}", DriveSettingsFile.Path);
-        foreach (var (retired, replacement) in DriveSettingsFile.RetiredVariables)
-        {
-            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(retired)))
-            {
-                logger.LogWarning("{Retired} is set but no longer read; {Replacement} replaced it.", retired, replacement);
-            }
-        }
-
         if (!settings.HasRemote)
         {
             logger.LogWarning("No rclone remote is configured, so '{Remote}' is used. Choose one in the OpenCfDrive app.", remote);
@@ -129,13 +121,12 @@ public sealed class SyncWorker(
             _initialized = status;
 
             logger.LogInformation(
-                "Mode: {Mode} | cloudFiles={Supported} ({Reason}) | registered={Registered} | connected={Connected} | items={Items}",
+                "Mode: {Mode} | cloudFiles={Supported} ({Reason}) | registered={Registered} | connected={Connected}",
                 status.CloudFilesSupported ? "cloud" : "unavailable",
                 status.CloudFilesSupported,
                 status.CapabilityReason,
                 status.Registered,
-                status.Connected,
-                status.RegisteredItems);
+                status.Connected);
 
             if (status.CloudFilesSupported)
             {

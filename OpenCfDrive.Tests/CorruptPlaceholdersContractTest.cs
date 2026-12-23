@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
@@ -116,7 +115,7 @@ public class CorruptPlaceholdersContractTest(ITestOutputHelper output)
                 listDirectory: listing is null
                     ? null
                     : (directory, _, _) => Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                        new SyncRootConnection.DirectoryListing(listing(directory), Listed: true)),
+                        new SyncRootConnection.DirectoryListing(listing(directory))),
                 listingReuseWindow: TimeSpan.Zero);
         }
 

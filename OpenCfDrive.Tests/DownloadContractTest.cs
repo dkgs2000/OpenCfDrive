@@ -402,8 +402,7 @@ public class DownloadContractTest(ITestOutputHelper output)
                 _log.Enqueue,
                 listDirectory: (directory, _, _) => Task.FromResult<SyncRootConnection.DirectoryListing?>(
                     new SyncRootConnection.DirectoryListing(
-                        directory.Length == 0 ? [new PlaceholderEntry(name, false, size, recorded ?? now, identity)] : [],
-                        Listed: true)),
+                        directory.Length == 0 ? [new PlaceholderEntry(name, false, size, recorded ?? now, identity)] : [])),
                 prepareDownload: prepareDownload);
             Connection.DownloadFailed += (_, ex) => Failures.Enqueue(ex);
             Connection.ServerFileChanged += Changed.Enqueue;

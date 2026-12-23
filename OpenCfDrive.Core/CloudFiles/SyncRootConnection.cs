@@ -102,7 +102,6 @@ public sealed class SyncRootConnection : IDisposable
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
     private string _syncRootPath = string.Empty;
-    private string _syncRootVolumeRelative = string.Empty;
 
     /// <summary>Successful progress reports, for download contract tests.</summary>
     private long _progressReports;
@@ -118,12 +117,11 @@ public sealed class SyncRootConnection : IDisposable
     public delegate void LocalRename(string oldLocalPath, string newLocalPath, string remotePath, RenameSource? source, long fileId);
 
     /// <summary>
-    /// The answer to FETCH_PLACEHOLDERS: entries to hand out, and whether they
-    /// came from a live server listing (<c>Listed</c>) or from what is already
-    /// on disk (<c>false</c>). <c>null</c> is still "declined": the folder is
-    /// not listed now and is listed when it is next opened.
+    /// The answer to FETCH_PLACEHOLDERS: the entries to hand out. <c>null</c>
+    /// is "declined": the folder is not listed now and is listed when it is
+    /// next opened.
     /// </summary>
-    public sealed record DirectoryListing(IReadOnlyList<PlaceholderEntry> Entries, bool Listed);
+    public sealed record DirectoryListing(IReadOnlyList<PlaceholderEntry> Entries);
 
     /// <summary>
     /// Answers FETCH_PLACEHOLDERS: the server entries of one folder that have
@@ -280,10 +278,7 @@ public sealed class SyncRootConnection : IDisposable
             _callbackRoots.Add(OnFetchPlaceholders);
         }
 
-        // Callbacks report NormalizedPath without the volume ("\Users\..\Root").
-        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRootPath));
-        _syncRootPath = fullRoot;
-        _syncRootVolumeRelative = fullRoot[(Path.GetPathRoot(fullRoot)?.Length ?? 0)..];
+        _syncRootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRootPath));
 
         var table = new[]
         {
@@ -913,7 +908,7 @@ public sealed class SyncRootConnection : IDisposable
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
             var normalized = Marshal.PtrToStringUni(info.NormalizedPath) ?? string.Empty;
-            var directory = ResolveDirectory(info, normalized);
+            var directory = ResolveDirectory(info);
 
             if (directory is null || _listDirectory is null)
             {
@@ -1064,7 +1059,7 @@ public sealed class SyncRootConnection : IDisposable
 
                 _server?.Succeeded();
                 _listedOk[directory] = _time.GetUtcNow();
-                return (listing.Entries, listing.Listed, null, !listing.Listed);
+                return (listing.Entries, true, null, false);
             }
             catch (Exception ex)
             {
@@ -1172,7 +1167,7 @@ public sealed class SyncRootConnection : IDisposable
                 return;
             }
 
-            if (listing is not { Listed: true } || !Directory.Exists(localDirectory))
+            if (listing is null || !Directory.Exists(localDirectory))
             {
                 return;
             }
@@ -1404,7 +1399,7 @@ public sealed class SyncRootConnection : IDisposable
     }
 
     /// <summary>Sync-root-relative directory ('/' separated, empty for the root).</summary>
-    private string? ResolveDirectory(CF_CALLBACK_INFO info, string normalized)
+    private static string? ResolveDirectory(CF_CALLBACK_INFO info)
     {
         if (info.FileId != 0 && info.FileId == info.SyncRootFileId)
         {
@@ -1418,16 +1413,6 @@ public sealed class SyncRootConnection : IDisposable
             if (!string.IsNullOrEmpty(identity) && identity.EndsWith('/'))
             {
                 return identity.TrimEnd('/');
-            }
-        }
-
-        if (_syncRootVolumeRelative.Length > 0 &&
-            normalized.StartsWith(_syncRootVolumeRelative, StringComparison.OrdinalIgnoreCase))
-        {
-            var rest = normalized[_syncRootVolumeRelative.Length..];
-            if (rest.Length == 0 || rest[0] == Path.DirectorySeparatorChar)
-            {
-                return rest.Trim(Path.DirectorySeparatorChar).Replace(Path.DirectorySeparatorChar, '/');
             }
         }
 
@@ -1572,38 +1557,15 @@ public sealed class SyncRootConnection : IDisposable
             path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && IsHydrating(path));
     }
 
-    private string? ResolveRemotePath(CF_CALLBACK_INFO info)
+    /// <summary>The item's server path, which is what its identity blob holds; null for an item without one.</summary>
+    private static string? ResolveRemotePath(CF_CALLBACK_INFO info)
     {
         if (info.FileIdentity != IntPtr.Zero && info.FileIdentityLength > 0)
         {
             var identity = Marshal.PtrToStringUTF8(info.FileIdentity, (int)info.FileIdentityLength);
             if (!string.IsNullOrEmpty(identity))
             {
-                var byIdentity = _store.GetByFileIdentity(identity);
-                if (byIdentity is not null)
-                {
-                    return byIdentity.RemotePath;
-                }
-
-                // The identity blob is itself the remote-relative path, so it
-                // remains usable even if the DB row has not been written yet.
                 return identity;
-            }
-        }
-
-        var byFileId = _store.GetByFileId(info.FileId);
-        if (byFileId is not null)
-        {
-            return byFileId.RemotePath;
-        }
-
-        var normalized = Marshal.PtrToStringUni(info.NormalizedPath);
-        if (!string.IsNullOrEmpty(normalized))
-        {
-            var byPath = _store.GetByLocalPath(ToLocalPath(normalized));
-            if (byPath is not null)
-            {
-                return byPath.RemotePath;
             }
         }
 
@@ -1676,7 +1638,7 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             var isDirectory = (parameters.DeleteFlags & CF_CALLBACK_DELETE_FLAGS.CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY) != 0;
-            var remotePath = ResolveRemotePath(info) ?? RelativeRemotePath(normalized, isDirectory);
+            var remotePath = ResolveRemotePath(info);
             if (remotePath is null)
             {
                 _log?.Invoke($"NOTIFY_DELETE outside the sync root '{normalized}'; nothing to propagate.");
@@ -1718,7 +1680,7 @@ public sealed class SyncRootConnection : IDisposable
                 : ToLocalPath(Marshal.PtrToStringUni(parameters.RenameTargetPath) ?? string.Empty);
 
             var isDirectory = (parameters.RenameFlags & CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY) != 0;
-            var remotePath = ResolveRemotePath(info) ?? RelativeRemotePath(sourceLocal, isDirectory);
+            var remotePath = ResolveRemotePath(info);
             if (remotePath is null)
             {
                 _log?.Invoke($"NOTIFY_RENAME from outside the sync root '{sourceLocal}'; nothing to propagate.");
@@ -1781,23 +1743,6 @@ public sealed class SyncRootConnection : IDisposable
         {
             return null;
         }
-    }
-
-    /// <summary>
-    /// The remote path for an item under the sync root that has no tracked
-    /// identity, derived from where it is (directories end in '/'), or null
-    /// for a path outside the sync root.
-    /// </summary>
-    private string? RelativeRemotePath(string normalized, bool isDirectory)
-    {
-        if (_syncRootVolumeRelative.Length == 0 ||
-            !normalized.StartsWith(_syncRootVolumeRelative + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        var relative = normalized[(_syncRootVolumeRelative.Length + 1)..].Replace(Path.DirectorySeparatorChar, '/');
-        return isDirectory ? relative + "/" : relative;
     }
 
     public void Disconnect()

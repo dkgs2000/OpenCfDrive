@@ -48,7 +48,7 @@ public class RenamedFolderContractTest(ITestOutputHelper output)
             if (directory.Length == 0)
             {
                 return new SyncRootConnection.DirectoryListing(
-                    [new PlaceholderEntry("old", true, 0, now, "old/")], Listed: true);
+                    [new PlaceholderEntry("old", true, 0, now, "old/")]);
             }
 
             if (window == Window.Listing)
@@ -59,7 +59,7 @@ public class RenamedFolderContractTest(ITestOutputHelper output)
             }
 
             return new SyncRootConnection.DirectoryListing(
-                [new PlaceholderEntry("z.txt", false, 1, now, "new/z.txt")], Listed: true);
+                [new PlaceholderEntry("z.txt", false, 1, now, "new/z.txt")]);
         }
 
         using var server = new OneByteServer(async () =>

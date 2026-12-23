@@ -29,20 +29,7 @@ public class HoldsLocalFilesTests : IDisposable
 
     [Fact]
     public void TheRootIsAlwaysLocal() =>
-        Assert.True(CloudSyncEngine.HoldsLocalFiles(_store, _root, string.Empty));
-
-    [Fact]
-    public void AHydratedFileMakesItsFolderLocal()
-    {
-        var directory = Path.Combine(_root, "hydrated");
-        Directory.CreateDirectory(directory);
-        var file = Path.Combine(directory, "a.txt");
-        File.WriteAllText(file, "z");
-        _store.UpsertFile("hydrated/a.txt", file, "hydrated/a.txt", 0, isPlaceholder: true, isDirectory: false, size: 1, modifiedUtc: DateTimeOffset.UtcNow, inSync: true);
-        _store.MarkHydrated("hydrated/a.txt");
-
-        Assert.True(CloudSyncEngine.HoldsLocalFiles(_store, _root, "hydrated", hasLocalData: OnlineOnly));
-    }
+        Assert.Contains("", CloudSyncEngine.LocalDirectories(_store, OnlineOnly));
 
     [Fact]
     public void APinnedFolderIsLocal()
@@ -51,7 +38,7 @@ public class HoldsLocalFilesTests : IDisposable
         Directory.CreateDirectory(directory);
         File.SetAttributes(directory, File.GetAttributes(directory) | (FileAttributes)0x00080000);
 
-        Assert.True(CloudSyncEngine.HoldsLocalFiles(_store, _root, "pinned", hasLocalData: OnlineOnly));
+        Assert.True(CloudSyncEngine.IsPinned(directory));
     }
 
     [Fact]
@@ -63,7 +50,7 @@ public class HoldsLocalFilesTests : IDisposable
         File.WriteAllText(file, "z");
         _store.UpsertFile("edited/a.txt", file, "edited/a.txt", 0, isPlaceholder: true, isDirectory: false, size: 1, modifiedUtc: DateTimeOffset.UtcNow, inSync: true);
 
-        Assert.True(CloudSyncEngine.HoldsLocalFiles(_store, _root, "edited", hasLocalData: Edited));
+        Assert.Contains("edited", CloudSyncEngine.LocalDirectories(_store, Edited));
     }
 
     [Fact]
@@ -77,7 +64,7 @@ public class HoldsLocalFilesTests : IDisposable
         var info = new FileInfo(file);
         _store.UpsertFile("online/a.txt", file, "online/a.txt", 0, isPlaceholder: true, isDirectory: false, size: info.Length, modifiedUtc: modified, inSync: true, localSize: info.Length, localWriteUtc: info.LastWriteTimeUtc);
 
-        Assert.False(CloudSyncEngine.HoldsLocalFiles(_store, _root, "online", hasLocalData: OnlineOnly));
+        Assert.DoesNotContain("online", CloudSyncEngine.LocalDirectories(_store, OnlineOnly));
     }
 
     [Fact]

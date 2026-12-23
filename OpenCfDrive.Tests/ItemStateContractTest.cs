@@ -54,7 +54,7 @@ public class ItemStateContractTest(ITestOutputHelper output)
                 _ => [],
             };
             return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                new SyncRootConnection.DirectoryListing(entries, Listed: true));
+                new SyncRootConnection.DirectoryListing(entries));
         }
 
         using var server = new OneByteServer(() => Task.CompletedTask);

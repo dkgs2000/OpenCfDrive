@@ -120,13 +120,6 @@ public static class DriveSettingsFile
     public const string RcUserVariable = "OPENCFDRIVE_RC_USER";
     public const string RcPasswordVariable = "OPENCFDRIVE_RC_PASS";
 
-    /// <summary>The names these had before, no longer read, and what replaced them.</summary>
-    public static readonly IReadOnlyDictionary<string, string> RetiredVariables = new Dictionary<string, string>
-    {
-        ["RCLONE_FS"] = RemoteVariable,
-        ["RCLONE_RC_URL"] = RcUrlVariable,
-    };
-
     /// <summary>Points the service and the app at another settings file (tests, side-by-side runs).</summary>
     public const string PathVariable = "OPENCFDRIVE_SETTINGS";
 
