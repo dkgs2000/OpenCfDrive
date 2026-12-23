@@ -1504,6 +1504,33 @@ function Invoke-OpenCfDriveE2E {
         }
         Write-E2ELog "No recursive listing: the client only ever listed one folder at a time"
 
+        # --- no start without the drive's database ----------------------------
+        # A damaged or missing database is an error the app shows. With an
+        # empty one instead, files downloaded earlier would count as edited and
+        # go over newer ones on the server.
+        if (-not $KeepRegistration) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $proc.WaitForExit(10000) | Out-Null
+            $onServer = @(Get-RemoteListing | Sort-Object) -join "`n"
+            Remove-Item -LiteralPath "$stateDb-wal", "$stateDb-shm" -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllText($stateDb, "damaged " * 1000)
+            foreach ($problem in "could not be opened", "is missing") {
+                if ($problem -eq "is missing") { Remove-Item -LiteralPath $stateDb -Force }
+                $proc = Start-E2EService -ServiceExe $serviceExe -SyncRoot $SyncRoot `
+                    -OutLog (Join-Path $TempRoot "service-nodatabase.log") -ErrLog (Join-Path $TempRoot "service-nodatabase.err") `
+                    -ReadyPattern "The drive's database $problem" -FailurePattern "$failurePattern|$readyPattern"
+                $status = Get-ServiceAnswer "status"
+                if ($status.State -ne "Failed" -or $status.Detail -notlike "The drive's database $problem*") {
+                    throw "Without its database the drive reports '$($status.State)': $($status.Detail)"
+                }
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                $proc.WaitForExit(10000) | Out-Null
+            }
+            if (Test-Path -LiteralPath $stateDb) { throw "The service made a new database for a drive that lost its own." }
+            if ((@(Get-RemoteListing | Sort-Object) -join "`n") -ne $onServer) { throw "The service changed the server without the drive's database." }
+            Write-E2ELog "A damaged and a missing database are errors at the start, and nothing is synced"
+        }
+
         # --- uninstall leaves a usable folder ---------------------------------
         # What Uninstall does: stop the service, unregister. Afterwards the
         # folder must be an ordinary folder the user can delete: no orphaned

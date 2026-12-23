@@ -165,6 +165,8 @@ While it runs, a drive of yours on that remote shows the folder too.
      placeholders but keeps the store) lists a folder from the server again
      when it's opened;
    - rclone never received a recursive listing during the whole run;
+   - with its database damaged, or gone, the drive doesn't start, says why, and
+     leaves the server alone;
    - after a final unregister, the drive folder is a normal folder that
      deletes cleanly.
 

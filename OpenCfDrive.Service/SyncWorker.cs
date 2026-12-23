@@ -55,31 +55,6 @@ public sealed class SyncWorker(
             logger.LogWarning("No rclone remote is configured, so '{Remote}' is used. Choose one in the OpenCfDrive app.", remote);
         }
 
-        // Engine state never lives in the sync root: everything under that path
-        // is user data and is watched/uploaded.
-        Directory.CreateDirectory(SyncStatePaths.StateRoot);
-        var dbPath = SyncStatePaths.DatabasePath(syncRoot);
-
-        SqliteMetadataStore store;
-        try
-        {
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-            logger.LogInformation("Using SQLite state at '{DbPath}'", dbPath);
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or Microsoft.Data.Sqlite.SqliteException)
-        {
-            dbPath = SyncStatePaths.FallbackDatabasePath(syncRoot);
-            logger.LogWarning(ex, "LocalAppData state is not writable; falling back to '{DbPath}'", dbPath);
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-        }
-
-        // Which remote this folder's state belongs to (the app checks it before
-        // pointing the folder at another remote).
-        store.SetConfig("RcloneFs", remote);
-        _store = store;
-
         _control = new ServiceControlServer(
             ServiceControl.PipeName(syncRoot),
             BuildStatus,
@@ -90,6 +65,28 @@ public sealed class SyncWorker(
             scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
             transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty));
         _control.Start();
+
+        // Engine state never lives in the sync root: everything under that path
+        // is user data and is watched/uploaded.
+        var dbPath = SyncStatePaths.DatabasePath(syncRoot);
+        try
+        {
+            var store = SqliteMetadataStore.Open(dbPath, SyncRootRegistrar.IsSyncRoot(syncRoot));
+            logger.LogInformation("Using SQLite state at '{DbPath}'", dbPath);
+
+            // Which remote this folder's state belongs to (the app checks it
+            // before pointing the folder at another remote).
+            store.SetConfig("RcloneFs", remote);
+            _store = store;
+        }
+        catch (InvalidDataException ex)
+        {
+            // Nothing to sync by; stay up so the app can say why.
+            logger.LogError("{Message}", ex.Message);
+            SetState((ServiceState.Failed, ex.Message));
+            await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
+            return;
+        }
 
         var endpoint = await ConnectRcloneAsync(settings, stoppingToken).ConfigureAwait(false);
         if (endpoint is null)

@@ -75,10 +75,14 @@ public sealed record DriveChange(
             DiscardOldState: state is not null && !formerDriveOfThisRemote);
     }
 
-    /// <summary>A folder's state database, or null if it has none (or it cannot be read).</summary>
-    public static DriveState? StateOf(string syncRoot)
+    /// <summary>
+    /// A folder's state database, or null if it has none. One that cannot be
+    /// read is no remote's, and the drive counts as holding something.
+    /// </summary>
+    public static DriveState? StateOf(string syncRoot) => StateIn(SyncStatePaths.DatabasePath(syncRoot));
+
+    internal static DriveState? StateIn(string path)
     {
-        var path = SyncStatePaths.DatabasePath(syncRoot);
         if (!File.Exists(path))
         {
             return null;
@@ -92,7 +96,7 @@ public sealed record DriveChange(
         }
         catch (Microsoft.Data.Sqlite.SqliteException)
         {
-            return null;
+            return new DriveState(null, Items: 1);
         }
     }
 
