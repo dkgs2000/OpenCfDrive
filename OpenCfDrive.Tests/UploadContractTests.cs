@@ -609,15 +609,17 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A rename that the server does not allow (403) is told and undone here:
-    /// tried again and again, it would hold the file for good. The file has
-    /// its old name on both sides, an edit made just before the rename goes
-    /// up under it, and deleting it later deletes that one.
+    /// A rename that the server does not do (403: not allowed; 409: a lock,
+    /// say) is told and undone here, and not tried again. The file has its old
+    /// name on both sides, an edit made just before the rename goes up under
+    /// it, and deleting it later deletes that one.
     /// </summary>
     [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARenameTheServerRefuses_IsTold_AndUndoneHere(bool edited)
+    [InlineData(false, 403)]
+    [InlineData(true, 403)]
+    [InlineData(false, 409)]
+    [InlineData(true, 409)]
+    public async Task ARenameTheServerRefuses_IsTold_AndUndoneHere(bool edited, int answer)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -630,6 +632,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await sent.WaitAsync(Timeout);
 
+        server.RefusalStatus = answer;
         server.Refuses = "MOVE";
         sent = drive.Next("Uploaded 'note.txt'");
         var failed = drive.Next("Rename propagation failed for 'note.txt'");
@@ -661,13 +664,139 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A rename that fails (here a 409; a lock, a server error) is told once,
-    /// and tried again until the server takes it. Meanwhile the file waits under its new name: it
-    /// is not sent as a new file, and its old name does not come back. Then
-    /// it is on the server under its new name only.
+    /// A refused rename that cannot be undone here, as something else has the
+    /// old name by now, is told once and waits: the server gets it once it
+    /// takes it. Until then nothing in the folder is sent as new, and nothing
+    /// comes back here.
     /// </summary>
     [SkippableFact]
-    public async Task ARenameThatFails_IsTold_AndTriedAgain()
+    public async Task ARefusedRename_ThatCannotBeUndoneHere_WaitsForTheServer()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'docs/note.txt'");
+        Directory.CreateDirectory(drive.PathOf("docs"));
+        File.WriteAllText(drive.PathOf(@"docs\note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
+
+        server.RefusalStatus = 409;
+        server.Refuses = "MOVE";
+        var failed = drive.Next("Rename propagation failed for 'docs/'");
+        Run($"/c ren \"{drive.PathOf("docs")}\" papers&md \"{drive.PathOf("docs")}\"");
+        await failed.WaitAsync(Timeout);
+        Assert.Single(drive.Problems);
+
+        // Refused again: logged, not told again.
+        var again = drive.Next("Rename propagation failed for 'docs/', again");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await again.WaitAsync(Timeout);
+        Assert.Single(drive.Problems);
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "papers/note.txt"));
+        Assert.Empty(Directory.GetFileSystemEntries(drive.PathOf("docs")));
+
+        server.Refuses = null;
+        var renamed = drive.Next("Renamed remote folder 'probe:docs' -> 'papers'");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await renamed.WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "papers/note.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/note.txt"));
+        Assert.Equal("first", File.ReadAllText(drive.PathOf(@"papers\note.txt")));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+    }
+
+    /// <summary>
+    /// A rename the server refuses, with more done after it. Nothing is lost
+    /// and nothing is stuck: undone here, unless that would put the item in the
+    /// way of what was done since. Then a file is sent as a new one, and
+    /// a folder waits with it until the server takes the rename.
+    /// </summary>
+    /// <param name="commands">Done offline, with docs\note.txt, docs\other.txt and docs\sub\a.txt in the drive.</param>
+    /// <param name="refused">The files and their text with the server refusing, here and there, by then.</param>
+    /// <param name="taken">And once it takes the rename.</param>
+    [SkippableTheory]
+    // Put back into docs, the file would be deleted with it; so would the folder.
+    [InlineData(@"move docs\note.txt . & rd /s /q docs & md docs", "note.txt:note", "note.txt:note")]
+    [InlineData(@"move docs\sub . & rd /s /q docs & md docs", null, "sub/a.txt:a")]
+    // Saved with a backup of the old one.
+    [InlineData(@"echo new> docs\new.tmp & ren docs\note.txt note.bak & ren docs\new.tmp note.txt",
+        "docs/note.bak:note docs/note.txt:new docs/other.txt:other docs/sub/a.txt:a",
+        "docs/note.bak:note docs/note.txt:new docs/other.txt:other docs/sub/a.txt:a")]
+    // Another file moved over the renamed one: it does not go back in its place.
+    [InlineData(@"ren docs\note.txt b.txt & move /y docs\other.txt docs\b.txt",
+        "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a", "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
+    // What was deleted in the folder comes back, as after any delete that failed.
+    [InlineData(@"ren docs papers & del papers\other.txt",
+        "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a", "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
+    [InlineData(@"ren docs papers & ren papers\other.txt more.txt", null, "papers/more.txt:other papers/note.txt:note papers/sub/a.txt:a")]
+    public async Task ARefusedRename_WithMoreDoneAfter_LosesNothing(string commands, string? refused, string taken)
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        string[] files = ["docs/note.txt", "docs/other.txt", "docs/sub/a.txt"];
+        var sent = Task.WhenAll(files.Select(file => drive.Next($"Uploaded '{file}'")));
+        Directory.CreateDirectory(drive.PathOf("docs/sub"));
+        Array.ForEach(files, file => File.WriteAllText(drive.PathOf(file), Path.GetFileNameWithoutExtension(file)));
+        await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
+
+        // Offline, so that all of it goes in one run.
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await offline.WaitAsync(Timeout);
+        Run($"/c cd /d \"{drive.Root}\" & {commands}");
+        server.RefusalStatus = 409;
+        server.Refuses = "MOVE";
+        var failed = drive.Next("Rename propagation failed for");
+        server.ComeBack();
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await failed.WaitAsync(Timeout);
+        await SettleAsync();
+        if (refused is not null)
+        {
+            Assert.Equal((refused, refused), (Here(), OnServer()));
+        }
+
+        server.Refuses = null;
+        await SettleAsync();
+        Assert.Equal((taken, taken), (Here(), OnServer()));
+        Assert.Equal(0, drive.Engine.Activity.Failing);
+
+        async Task SettleAsync()
+        {
+            await drive.RestAsync();
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await drive.RestAsync();
+        }
+
+        string Here() => FilesIn(drive.Root);
+        string OnServer() => FilesIn(Path.Combine(env.TempRoot, "server-data"));
+        string FilesIn(string root) => string.Join(' ', Directory
+            .EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(file => $"{Path.GetRelativePath(root, file).Replace('\\', '/')}:{File.ReadAllText(file).Trim()}")
+            .Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// A rename that changes only the case of a name goes through another one.
+    /// If the server refuses the second half, it goes on from there: undone
+    /// here, the server would keep the file under the name in between.
+    /// </summary>
+    [SkippableFact]
+    public async Task ARenameThatChangesOnlyTheCase_RefusedHalfway_GoesOnFromThere()
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
         Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
@@ -679,39 +808,27 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         var sent = drive.Next("Uploaded 'note.txt'");
         File.WriteAllText(drive.PathOf("note.txt"), "first");
         await sent.WaitAsync(Timeout);
+        await drive.RestAsync();
 
         server.RefusalStatus = 409;
+        server.RefusesOnlyTo = "/NOTE.txt";
         server.Refuses = "MOVE";
-        var failed = drive.Next("Rename propagation failed for 'note.txt'");
-        Run($"/c ren \"{drive.PathOf("note.txt")}\" other.txt");
+        var failed = drive.Next("Rename propagation failed for");
+        Run($"/c ren \"{drive.PathOf("note.txt")}\" NOTE.txt");
         await failed.WaitAsync(Timeout);
-        Assert.Single(drive.Problems);
-        Assert.Contains(
-            drive.Engine.NotSynced(),
-            item => item.Path == "other.txt" &&
-                    item.Problem.StartsWith("Renaming it on the server failed. ", StringComparison.Ordinal) &&
-                    item.RetryAt is not null);
-
-        // Refused again: logged, not told again; nothing is sent under the
-        // new name, and the old one does not come back here.
-        var again = drive.Next("Rename propagation failed for 'note.txt', again");
+        failed = drive.Next("Rename propagation failed for");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await again.WaitAsync(Timeout);
-        Assert.Single(drive.Problems);
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "other.txt"));
-        Assert.Equal(["other.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        await failed.WaitAsync(Timeout);
+        Assert.Equal(["NOTE.txt"], NamesIn(drive.Root));
 
         server.Refuses = null;
-        var renamed = drive.Next("Renamed remote 'probe:note.txt' -> 'other.txt'");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        await renamed.WaitAsync(Timeout);
-        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "other.txt"));
-        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
-        Assert.Equal(["other.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
-        Assert.Equal("first", File.ReadAllText(drive.PathOf("other.txt")));
+        await drive.RestAsync();
+        Assert.Equal(["NOTE.txt"], NamesIn(drive.Root));
+        Assert.Equal(["NOTE.txt"], NamesIn(Path.Combine(env.TempRoot, "server-data")));
         Assert.Equal(0, drive.Engine.Activity.Failing);
-        Assert.DoesNotContain(drive.Engine.NotSynced(), item => item.Path == "other.txt");
+
+        static string[] NamesIn(string folder) => [.. Directory.GetFileSystemEntries(folder).Select(path => Path.GetFileName(path))];
     }
 
     /// <summary>
@@ -1009,9 +1126,10 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
     /// <summary>
     /// A conflict stays one while its folder is renamed: where the server
-    /// refuses the rename for now, and where the copy itself is not on the
-    /// server (too large for it). It is listed where it is, at every moment,
-    /// also by a service that starts then, until the copy is renamed.
+    /// refuses the rename at first, so that the folder gets its old name back,
+    /// and where the copy itself is not on the server (too large for it). It
+    /// is listed where it is, also by a service that starts then, until the
+    /// copy is renamed.
     /// </summary>
     [SkippableTheory]
     [InlineData(true)]
@@ -1053,21 +1171,26 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         drive.Engine.ActivityChanged += () => counts.Enqueue(drive.Engine.Activity.Conflicts);
         var renamed = drive.Next(copySent ? "Rename propagation failed for" : "Renamed remote folder");
         Run($"/c ren \"{drive.PathOf("docs")}\" papers");
-        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
         await renamed.WaitAsync(Timeout);
         await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
-        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        var folder = copySent ? "docs" : "papers";
+        Assert.Equal([new ConflictItem($"{folder}/{copy}")], drive.Engine.Conflicts());
         Assert.NotEmpty(counts);
         Assert.All(counts, count => Assert.Equal(1, count));
 
         await drive.StopAsync();
         await drive.StartAsync();
-        Assert.Equal([new ConflictItem("papers/" + copy)], drive.Engine.Conflicts());
+        Assert.Equal([new ConflictItem($"{folder}/{copy}")], drive.Engine.Conflicts());
 
         // The server takes it: the same one, until it is settled.
         var taken = drive.Next(copySent ? "Renamed remote folder" : "Uploaded 'papers/note (conflicted copy");
         server.Refuses = null;
         server.RefuseUploads(0);
+        if (copySent)
+        {
+            Run($"/c ren \"{drive.PathOf("docs")}\" papers");
+        }
+
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await taken.WaitAsync(Timeout);
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);

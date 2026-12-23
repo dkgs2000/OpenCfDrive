@@ -345,10 +345,15 @@ To settle it, look at both versions, and then:
 The copy is on the server too, so other devices see it, and settling it on one
 settles it on all.
 
-When the server doesn't allow a rename or a move (a folder you can only read
-there, say), the app tells you, and the item goes back to where it was. When a
-delete fails on the server, for whatever reason, the app tells you once and
-doesn't try again: the item comes back with the next look at the folder.
+When a rename, a move or a delete fails on the server (in a folder you can only
+read there, say), the app tells you once and doesn't try again. The item goes
+back to where it was: a renamed or moved one at once, a deleted one with the
+next look at the folder. A renamed folder, or file that isn't downloaded, that
+can't go back, because something else has its old name by now or a program has it
+open, keeps its new name. It waits, with what is in it, until the server takes
+the rename. (Some remotes, S3
+for one, move a folder file by file. If that stops half way, the files already
+moved stay under the new name.)
 
 Where the remote keeps content hashes (S3, Google Drive, OneDrive, Dropbox, B2
 and others), OpenCfDrive uses them to tell whether a file really changed. On

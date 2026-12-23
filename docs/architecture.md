@@ -486,9 +486,10 @@ The invariants below spell out how.
   - Two become one (a rename of what was renamed, a delete of what was
     renamed, a delete inside a folder that is deleted) only if nothing
     between them has to do with any of their names.
-  - A rename that fails, or waits for its next try, holds every name it went
-    through, and with them all later ones that have to do with those. A delete
-    that fails is over (it is asked for once) and holds nothing.
+  - A rename that failed and could not be undone here holds every name it went
+    through until its next try, and with them all later ones that have to do
+    with those. One that was undone, and a delete that failed, is over (both
+    are asked for once) and holds nothing.
   - `LocalChangePlannerTests.WhateverIsDone_TheServerEndsAsTheDrive` tries it
     on thousands of random histories, with failures and runs in between: the
     server must end up as the drive, and no step may write over or delete
@@ -518,7 +519,8 @@ The invariants below spell out how.
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
   item itself is what is found at the new name, and rclone, moving it there,
   deletes that first. If the second move fails, the store knows the name the
-  server has it under, and the next try goes on from there. Windows finds the
+  server has it under, and the next try goes on from there. It is not undone
+  here, as the server would keep that name. Windows finds the
   item under both names, with the same file id, so whether it was renamed its
   own name on the drive tells (`LocalFileVersion.NameAt`).
 - **The server path of an item is the one its row has,** not its path here:
@@ -597,7 +599,7 @@ The invariants below spell out how.
     that name meanwhile. The next run then sends the change as any other: a
     rename is one server move, a delete one server delete, a version saved
     over it one more upload.
-  - Only the version sent is marked in sync, made a placeholder, or freed up.
+  - Only the version sent is marked in sync or made a placeholder.
     The same handle that does it reads the file's id, size and write time
     first (`unchangedFrom`), and leaves anything else as it is, making sure
     its change is queued. A file whose upload ended while it was renamed (in
@@ -805,10 +807,11 @@ The invariants below spell out how.
     the mark still on, each file saved in it would have what was opened since
     freed again. Windows would also give the mark to every folder made in it or
     moved to it. Windows does not report the top folder's own mark: each run
-    looks for it. What is kept in the folder, by a mark of its own or by a
-    kept folder in it, stays. Only if the freed folder is itself in a kept one
-    do its files get the mark themselves, as Explorer gives it to them: else
-    they would be downloaded again.
+    looks for it. (So a mark that an earlier version left on is acted on once
+    more after the update.) What is kept in the folder, by a mark of its own or
+    by a kept folder in it, stays. Only if the freed folder is itself in a kept
+    one do its files get the mark themselves, as Explorer gives it to them:
+    else they would be downloaded again.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
   - A file that is in use while its folder is freed stays on this PC: it is not
@@ -899,9 +902,9 @@ the path holds once it is made (`After`):
    has the change. A change lost on its way (an error that quotes no answer of
    the server's) is looked at again and sent again, twice at most. Any other
    failure is looked at once: made after all (the answer was lost), a
-   conflict, or nothing changed, and then the failure stands and the step is
-   tried again later (`UploadRetries`), except a delete, which is told and over.
-   An unreachable server isn't looked at:
+   conflict, or nothing changed, and then the failure stands: an upload is
+   tried again later (`UploadRetries`), a delete is told and over, and so is a
+   rename once it is undone here. An unreachable server isn't looked at:
    the run stops and the drive is offline.
    For an upload, "the version sent" is the file as the upload opened it, not
    whatever is at the path by then: it can be renamed, deleted or saved over
@@ -926,16 +929,19 @@ the path holds once it is made (`After`):
    client never listed, though, which its move takes along: they count as
    moved too if nothing is left at the old name, or if this service began the
    move (it found the new name free) and they are not still at the old name
-   as another version. After a failure, a change made in part stays failed
-   and is finished by the next try.
+   as another version. After a failure, a change made in part stays failed.
+   A folder's rename is undone here like any other then: what was moved shows
+   up under the new name with the next listing, the rest stays under the old.
+   One that waits (a rename that could not be undone here) is finished by its
+   next try.
 
 A move or a folder's delete has no time limit while rclone answers, as an
 upload (below): a folder moved file by file can take long, and broken off by a timeout it would be left
 half way.
 
-A failed rename holds back what is at or under the names it went
-through for that run: an upload into a folder whose rename failed would
-recreate the old folder on the server.
+A failed rename that could not be undone here holds back what is at or under
+the names it went through for that run: an upload into a folder whose rename
+failed would recreate the old folder on the server.
 
 ### Putting the server's version in place
 
@@ -1178,22 +1184,22 @@ move exist on only some remotes, so they aren't used either.
     user is told once for each reason. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
-    whole drive is next read, within the hour. A rename
-    that fails is sent again the same way, after the same waits; until it
-    goes, what is at or under its names waits too (an upload into a folder
-    whose rename failed would make the old folder again on the server), and so
-    does a rename or delete of what is above a path held. Its wait is its
-    own: a delete of a file whose upload waits isn't held by that wait.
-    A rename the server forbids (403) is told and not tried again, as Nextcloud
-    does: asked again it would not change, and what is under it would wait
-    for good. Nor is a delete that failed, for whatever reason. The server keeps its item, and so does this PC: a deleted one
-    comes back with the next listing, and a renamed one gets its old name
-    back here at once. If it cannot (another item has that name by now, or a
-    program has it open), a file that is all on this PC is sent under its
-    new name as a file of its own; a folder, or a file not downloaded, waits
-    and is tried again as after any other failure. A file another program
-    holds open is asked of the disk at each run, and sent once it opens. In memory only:
-    the service looks for everything not sent when it starts.
+    whole drive is next read, within the hour. A file another program holds
+    open is asked of the disk at each run, and sent once it opens. In memory
+    only: the service looks for everything not sent when it starts.
+  - A rename or a delete that fails while the server is there is told, and not
+    tried again. The server keeps its item, and so does this PC: a deleted one
+    comes back with the next listing, and a renamed one gets its old name back
+    here at once. That can't be done when another item has that name by now,
+    when a program has it open, or when what was done since would hit it there
+    (`LocalChanges.AreInTheWayOfUndoing`): a file moved out of a folder that was
+    deleted next would be deleted with it. Then a file that is all on this PC is
+    sent under its new name as a file of its own. A folder, or a file not
+    downloaded, which this PC may not have all of, waits instead: its rename is
+    sent again after the same waits as an upload. Until it goes, what is at or
+    under its names waits too (an upload into the folder would make the old one
+    again on the server), and so does a rename or delete of what is above a path
+    held.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
     the version that was there before it included (rclone/rclone#3274). A
     test expects it, and fails with an rclone that does it no more.

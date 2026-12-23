@@ -113,6 +113,9 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
 
+    /// <summary>Of the MOVE requests, only those to a path that ends like this are refused; null for all.</summary>
+    public string? RefusesOnlyTo { get; set; }
+
     /// <summary>How a request is refused: 403 Forbidden (not allowed), or another status (409 Conflict, which rclone does not ask again).</summary>
     public int RefusalStatus { get; set; } = 403;
 
@@ -372,7 +375,9 @@ internal sealed class TamperingServer : IDisposable
             }
 
             var refusedLookup = request.HttpMethod == "PROPFIND" && Volatile.Read(ref _refuseLookups) == 3;
-            if (refusedLookup || request.HttpMethod == Refuses)
+            var refused = request.HttpMethod == Refuses &&
+                          (RefusesOnlyTo is null || request.Headers["Destination"]?.EndsWith(RefusesOnlyTo, StringComparison.Ordinal) == true);
+            if (refusedLookup || refused)
             {
                 if (refusedLookup)
                 {

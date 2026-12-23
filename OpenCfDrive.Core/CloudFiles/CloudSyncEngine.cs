@@ -1726,8 +1726,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// One step of the plan. Its changes are done with once it has run, or
-    /// failed for any reason but an unreachable server; a move that failed
-    /// keeps them, and is tried again after its wait. A failure is
+    /// failed for any reason but an unreachable server; a move that failed and
+    /// could not be undone here keeps them, and is tried again after its wait. A failure is
     /// shown on the file (except while offline, when it is still waiting to
     /// upload). True when it ran.
     /// </summary>
@@ -1788,11 +1788,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // A rename the server does not allow is given up: asked again, it
-            // would hold what is under it for good. So is any delete that
-            // failed. The server keeps its item, and so does this PC (see
-            // UndoMoveHere; a deleted one comes back). Anything else is tried
-            // again after its wait.
+            // A rename or delete that failed is given up. The server keeps
+            // its item, and so does this PC (see UndoMoveHere; a deleted one
+            // comes back). An upload is tried again after its wait, and so is
+            // a rename that could not be undone here.
             var givenUp = ex is GivenUpException;
 
             // Told once; a later try that fails the same way is only logged.
@@ -4288,15 +4287,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var from = oldRelative;
         try
         {
-            if (IsCaseOnly(oldRelative, newRelative))
-            {
-                await RenameTrackedAsync(oldRelative, oldRelative + ".opencfdrive-rename", move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
-                from = oldRelative + ".opencfdrive-rename";
-            }
+            await AskServerAsync(
+                async () =>
+                {
+                    if (IsCaseOnly(oldRelative, newRelative))
+                    {
+                        await RenameTrackedAsync(oldRelative, oldRelative + InBetweenName, move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
+                        from = oldRelative + InBetweenName;
+                    }
 
-            await RenameTrackedAsync(from, newRelative, move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
+                    await RenameTrackedAsync(from, newRelative, move.OldLocalPath, move.NewLocalPath, record, isDirectory, move.Source).ConfigureAwait(false);
+                },
+                _stopping.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (from == oldRelative && UploadRetries.IsForbidden(ex.Message) && UndoMoveHere(move, oldRelative, isDirectory))
+        catch (Exception ex) when (!ServerConnection.IsUnreachable(ex) && !oldRelative.EndsWith(InBetweenName, StringComparison.Ordinal) &&
+                                   IsStillAt(oldRelative) && UndoMoveHere(move, oldRelative, isDirectory))
         {
             throw new GivenUpException(ex);
         }
@@ -4304,19 +4309,33 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
+    /// <summary>What the server has an item under, after its name, while only the case of that changes.</summary>
+    private const string InBetweenName = ".opencfdrive-rename";
+
+    /// <summary>Whether the store has the item at this server path: a move from it was not made.</summary>
+    private bool IsStillAt(string relative) =>
+        _store.GetByRemotePath(relative) is not null || _store.GetTree(relative).Count > 0;
+
     /// <summary>
-    /// A move the server does not allow is undone here: the item goes back to
+    /// A move that failed on the server is undone here: the item goes back to
     /// the name the server keeps it under. When that cannot be done (another
     /// item has the name here by now, its folder is gone, a program has it
-    /// open), a file that is all on this PC goes its own way, sent as a new
-    /// one. False for anything else, which this PC may not have all of: it
-    /// waits, and is tried again.
+    /// open, or what was done since would hit it there: its old folder was
+    /// deleted, say), a file that is all on this PC goes its own way, sent as
+    /// a new one. False for anything else, which this PC may not have all of:
+    /// it waits, and is tried again.
     /// </summary>
     private bool UndoMoveHere(PlannedMove move, string oldRelative, bool isDirectory)
     {
         var (here, back) = (move.NewLocalPath, move.OldLocalPath);
+        _conflicts.Renamed(here, back); // Windows does not report the service's own
         try
         {
+            if (_changes.AreInTheWayOfUndoing(move.From, here, back))
+            {
+                throw new IOException("More was done there since.");
+            }
+
             if (isDirectory)
             {
                 Directory.Move(here, back);
@@ -4329,7 +4348,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _log?.Invoke($"'{RelativeOf(here)}' could not be put back as '{oldRelative}': {ex.Message}");
-            if (isDirectory || !File.Exists(here) || _placeholders.QueryState(here).Partial)
+            if (isDirectory || !HasUnsyncedLocalChanges(here) || _placeholders.QueryState(here).Partial)
             {
                 return false;
             }
