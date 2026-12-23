@@ -548,9 +548,14 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Problems);
     }
 
-    /// <summary>A folder in the freed one that is kept (<c>attrib +P</c>, which marks only the folder) stays here.</summary>
-    [SkippableFact]
-    public async Task AKeptFolder_InOneThatIsFreed_StaysOnThisPC()
+    /// <summary>
+    /// A folder in the freed one that is kept (<c>attrib +P</c>, which marks
+    /// only the folder) stays here, also where all of the drive is kept.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AKeptFolder_InOneThatIsFreed_StaysOnThisPC(bool driveIsKept)
     {
         SkipIfUnavailable();
         using var env = RcloneTestEnvironment.Start();
@@ -562,6 +567,10 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         var sub = drive.PathOf(@"docs\sub");
         File.SetAttributes(sub, File.GetAttributes(sub) | Pinned);
         await kept.WaitAsync(Timeout);
+        if (driveIsKept)
+        {
+            File.SetAttributes(drive.Root, File.GetAttributes(drive.Root) | Pinned);
+        }
 
         var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
         await FreeAsync(drive, "docs");

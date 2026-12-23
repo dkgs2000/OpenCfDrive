@@ -3891,17 +3891,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     if (!keep)
                     {
-                        if (isFolder && IsKept(file))
+                        if (isFolder)
                         {
-                            // By its own mark, or by a folder in the freed one.
-                            if (!inKept || HasPin(file))
+                            // Kept by its own mark, or by a folder in the freed one.
+                            var own = File.GetAttributes(file);
+                            if (IsKept(file, own, new(StringComparer.OrdinalIgnoreCase) { [localPath] = false }))
                             {
                                 continue;
                             }
 
-                            // By the folder the freed one is in: its own mark
-                            // says that it is not, as Explorer's does.
-                            File.SetAttributes(file, File.GetAttributes(file) | UnpinnedAttribute);
+                            // In a folder that is kept, its own mark says that
+                            // this file is not, as Explorer's does.
+                            if (inKept)
+                            {
+                                File.SetAttributes(file, own | UnpinnedAttribute);
+                            }
                         }
 
                         ApplyPinState(file, keepLocal: false);

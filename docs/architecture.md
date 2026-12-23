@@ -805,8 +805,10 @@ The invariants below spell out how.
     the mark still on, each file saved in it would have what was opened since
     freed again. Windows would also give the mark to every folder made in it or
     moved to it. Windows does not report the top folder's own mark: each run
-    looks for it. The files get the mark themselves, as Explorer gives it to
-    them, so that one freed in a kept folder is not downloaded again.
+    looks for it. What is kept in the folder, by a mark of its own or by a
+    kept folder in it, stays. Only if the freed folder is itself in a kept one
+    do its files get the mark themselves, as Explorer gives it to them: else
+    they would be downloaded again.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
   - A file that is in use while its folder is freed stays on this PC: it is not
