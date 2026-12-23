@@ -9,7 +9,7 @@ internal static class OnDemandPopulation
     /// <summary>
     /// Has Windows ask for the folder's contents when it is next opened, as
     /// versions up to 0.7.4 did for folders that held nothing local. The drive
-    /// does this to no folder now.
+    /// no longer does this to a folder that is a placeholder already.
     /// </summary>
     public static bool EnableOnDemandPopulation(this CloudPlaceholderService _, string directoryPath) =>
         CfApi.Succeeded(CloudPlaceholderService.WithWin32Handle(directoryPath, handle => CfApi.CfUpdatePlaceholder(
