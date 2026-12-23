@@ -23,21 +23,15 @@ public static class SyncStatePaths
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(localAppData))
             {
-                return FallbackRoot;
+                return Path.Combine(Path.GetTempPath(), "OpenCfDrive", "state");
             }
 
             return Path.Combine(localAppData, "OpenCfDrive", "state");
         }
     }
 
-    /// <summary>Used only when the per-user state directory cannot be written.</summary>
-    public static string FallbackRoot => Path.Combine(Path.GetTempPath(), "OpenCfDrive", "state");
-
     public static string DatabasePath(string syncRoot) =>
         Path.Combine(StateRoot, FileNameFor(syncRoot));
-
-    public static string FallbackDatabasePath(string syncRoot) =>
-        Path.Combine(FallbackRoot, FileNameFor(syncRoot));
 
     /// <summary>Accepts "e2e" or "e2e:" and always returns a valid rclone spec.</summary>
     public static string NormalizeRemote(string? remote)

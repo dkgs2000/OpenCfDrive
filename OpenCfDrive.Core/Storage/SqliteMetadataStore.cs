@@ -19,6 +19,38 @@ public sealed class SqliteMetadataStore
 
     public string DbPath => _dbPath;
 
+    /// <summary>
+    /// The state database, for the service as it starts; a new drive gets a new
+    /// one. If the folder is a drive already, its database has to be there, and
+    /// it has to open. With an empty one instead, what was downloaded here would
+    /// count as edited, and go over what the server has by now.
+    /// </summary>
+    /// <param name="dbPath">Where it is.</param>
+    /// <param name="isDrive">The folder is registered as a drive. (Windows says so of any folder inside one, too.)</param>
+    /// <exception cref="InvalidDataException">There is none, or it does not open. The message is for the user.</exception>
+    public static SqliteMetadataStore Open(string dbPath, bool isDrive)
+    {
+        const string WayOut = "choose a new, empty drive folder in Settings, outside OneDrive and other synced folders. What was downloaded or edited here stays in the old one.";
+        if (isDrive && new FileInfo(dbPath) is not { Exists: true, Length: > 0 })
+        {
+            throw new InvalidDataException($"The drive's database is missing, so nothing is synced. To go on, {WayOut} (It was '{dbPath}'.)");
+        }
+
+        try
+        {
+            var store = new SqliteMetadataStore(dbPath);
+            store.Initialize();
+            return store;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SqliteException)
+        {
+            throw new InvalidDataException(
+                $"The drive's database could not be opened, so nothing is synced. Restart OpenCfDrive to try again. If that does not help, {WayOut} " +
+                $"({ex.Message} '{dbPath}')",
+                ex);
+        }
+    }
+
     /// <summary>Deletes a state database and its SQLite side files.</summary>
     public static void Delete(string dbPath)
     {
