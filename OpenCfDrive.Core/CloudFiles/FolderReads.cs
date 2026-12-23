@@ -20,9 +20,15 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// folder that is open in a program (a window that shows it, a command prompt
 /// that is in it) cannot be held, and nothing is told of it until it is closed.
 ///
+/// Renaming a folder has Windows ask for all that are held below it, one after
+/// another, and it refuses the rename if one below is held again before it is
+/// through. So no folder is taken for a while after any was asked for to be
+/// changed; and where many are, all are let go together.
+///
 /// Windows sets no limit to how long a program waits. Where this process ends,
 /// however it does, Windows lets go for it; but one that is frozen lets go of
-/// nothing, and Windows freezes programs in Modern Standby. That begins with
+/// nothing, as does one that crashed while Windows writes the report of it,
+/// and Windows freezes programs in Modern Standby. That begins with
 /// the screen going off (<see cref="DisplayState"/>), and while it is off no
 /// folder is held.
 /// </summary>
@@ -30,12 +36,22 @@ public sealed class FolderReads : IDisposable
 {
     /// <summary>
     /// A folder that was read is held again after this: no sooner would what it
-    /// tells be of use. One that could not be held is tried again after it too.
+    /// tells be of use. That is counted from when the folder was listed on the
+    /// server, a moment after the read; a read before it would be told for
+    /// nothing, and the next one only this much later. One that could not be
+    /// held is tried again after it too.
     /// </summary>
-    internal static readonly TimeSpan AfterARead = ShownFolders.OpenedAgain;
+    internal static readonly TimeSpan AfterARead = ShownFolders.OpenedAgain + TimeSpan.FromSeconds(2);
 
     /// <summary>One let go for another reason is, after this: a program that copies files into it is asked for each.</summary>
     internal static readonly TimeSpan AfterAChange = TimeSpan.FromSeconds(1);
+
+    /// <summary>All are let go when this many are asked for to be changed within <see cref="AtOnce"/>...</summary>
+    internal const int Many = 10;
+    internal static readonly TimeSpan AtOnce = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>...and held again after this.</summary>
+    internal static readonly TimeSpan AfterMany = TimeSpan.FromSeconds(5);
 
     private readonly TimeProvider _time;
     private readonly Action<string>? _log;
@@ -62,6 +78,12 @@ public sealed class FolderReads : IDisposable
     private readonly Dictionary<string, int> _ownReadsOf = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _screenOff;
     private volatile bool _disposed;
+
+    /// <summary>No folder is taken before this (UTC ticks).</summary>
+    private long _quietUntil;
+
+    /// <summary>The changes asked for lately, and since when. Of the thread that lets go only.</summary>
+    private (int Count, DateTimeOffset Since) _changes;
 
     private readonly object _timerGate = new();
     private DateTimeOffset? _timerAt;
@@ -190,6 +212,13 @@ public sealed class FolderReads : IDisposable
                     return;
                 }
 
+                // Asked for each: it may begin while folders are taken.
+                if (new DateTimeOffset(Interlocked.Read(ref _quietUntil), TimeSpan.Zero) is var quiet && quiet > now)
+                {
+                    next = quiet - now;
+                    break;
+                }
+
                 if (_held.ContainsKey(folder) || _ownReadsOf.ContainsKey(folder))
                 {
                     continue;
@@ -257,7 +286,13 @@ public sealed class FolderReads : IDisposable
                 continue; // woken by Dispose
             }
 
-            var why = hold.LetGoAsAsked();
+            var why = hold.WantedBy();
+            if (why == Wanted.ToBeChanged)
+            {
+                KeepQuiet();
+            }
+
+            hold.LetGoAsAsked();
             if (why != Wanted.ByNone)
             {
                 _notBefore[hold.Folder] = _time.GetUtcNow() + After(why);
@@ -268,6 +303,22 @@ public sealed class FolderReads : IDisposable
             {
                 ThreadPool.QueueUserWorkItem(_ => Tell(hold.Folder, why));
             }
+        }
+    }
+
+    /// <summary>
+    /// A folder is about to be changed, and with it maybe one above it (see the
+    /// class). Before it is let go: the program goes on at once then.
+    /// </summary>
+    private void KeepQuiet()
+    {
+        var now = _time.GetUtcNow();
+        _changes = now - _changes.Since > AtOnce ? (1, now) : (_changes.Count + 1, _changes.Since);
+        var many = _changes.Count % Many == 0;
+        Interlocked.Exchange(ref _quietUntil, Math.Max(Interlocked.Read(ref _quietUntil), (now + (many ? AfterMany : AfterAChange)).UtcTicks));
+        if (many)
+        {
+            LetGoOfAll();
         }
     }
 
@@ -397,12 +448,13 @@ public sealed class FolderReads : IDisposable
             Marshal.WriteInt32(memory, InputAt + 4, OplockLevelCacheRead | OplockLevelCacheHandle);
             Marshal.WriteInt32(memory, InputAt + 8, RequestOplockInputFlagRequest);
 
-            // Known before Windows may ask for it, which waits for the gate.
+            // Known before Windows may ask for it. Whoever is to let go of it
+            // waits for the gate, until it is held.
             var hold = new Hold(folder, oplock, memory);
-            reads._holds[memory] = hold;
-            reads._held[folder] = hold;
             lock (hold._gate)
             {
+                reads._holds[memory] = hold;
+                reads._held[folder] = hold;
                 if (!DeviceIoControl(oplock, FsctlRequestOplock, memory + InputAt, 12, memory + OutputAt, 24, IntPtr.Zero, memory) &&
                     Marshal.GetLastWin32Error() != ErrorIoPending)
                 {
@@ -470,17 +522,22 @@ public sealed class FolderReads : IDisposable
             }
         }
 
-        /// <summary>Windows is done with the oplock: lets go, first of all, and says who wanted the folder.</summary>
-        public Wanted LetGoAsAsked()
+        /// <summary>Windows is done with the oplock: says why. Before <see cref="LetGoAsAsked"/>.</summary>
+        public Wanted WantedBy()
+        {
+            var access = Marshal.ReadInt32(_memory, OutputAt + 16);
+            return Volatile.Read(ref _letGo) ? Wanted.ByNone : (access & FileListDirectory) != 0 ? Wanted.ToBeRead : Wanted.ToBeChanged;
+        }
+
+        /// <summary>Windows is done with the oplock: lets go.</summary>
+        public void LetGoAsAsked()
         {
             lock (_gate)
             {
                 Close();
             }
 
-            var access = Marshal.ReadInt32(_memory, OutputAt + 16);
             Marshal.FreeHGlobal(_memory);
-            return _letGo ? Wanted.ByNone : (access & FileListDirectory) != 0 ? Wanted.ToBeRead : Wanted.ToBeChanged;
         }
 
         private void Close()

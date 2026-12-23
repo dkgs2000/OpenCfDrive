@@ -206,7 +206,7 @@ The invariants below spell out how.
     programs' windows (a file dialog, another file manager) are not known; that
     they read the folder is (next).
 - **A folder any program reads is looked at too** (`FolderReads`), once each
-  time, at most every 10 s. The program gets what is on this PC, at once, and
+  time, at most every 12 s. The program gets what is on this PC, at once, and
   Explorer is told when the look finds more. Cloud Files has no callback for it
   (`FETCH_PLACEHOLDERS` comes only for a folder not listed yet), but an oplock
   tells: each folder opened before is held open in a way that conflicts with
@@ -222,21 +222,35 @@ The invariants below spell out how.
     is the folder opened again, by the one that conflicts, with
     `FILE_COMPLETE_IF_OPLOCKED` so that it does not wait for the first. None in
     100,000 was refused since.
-  - Windows sets no limit to the wait. If the service ends or crashes, Windows
-    lets go for it. If it is frozen, nobody does, and Windows freezes desktop
+  - Renaming a folder has Windows ask for every held one below it, one after
+    another, and it refuses the rename ("access denied") if one is held again
+    before it is through. Held again after a second, that was so from some
+    1,500 up, each time. So after a change in any folder none is taken for a
+    second, and when ten are asked for within 0.2 s all are let go, for 5 s:
+    a folder with 3,000 below it is renamed in 0.1 s.
+  - Windows sets no limit to the wait. If the service ends, Windows lets go for
+    it; if it crashes, once the report of the crash is written, which programs
+    that list the folders may wait for (not tried). If it is frozen, nobody does, and Windows freezes desktop
     programs in Modern Standby, some seconds after the screen went off. So
     nothing is held while the screen is off (`DisplayState`); then only the
     windows and the background sync have folders looked at. A service that is
     suspended by hand (a debugger, Resource Monitor) does block programs that
-    list the folders, until it goes on or is ended.
+    list the folders, until it goes on or is ended. The screen is the PC's own:
+    over Remote Desktop it may be off, and nothing held (not tried).
   - Which program reads is not told, so Explorer reading the subfolders of the
-    folder it shows, a virus scanner or a backup have folders looked at as well.
-    Those come one at a time, after the folders windows show, and a folder just
-    listed is not listed again.
-  - A folder that is read is held again after 10 s. One in which something
-    changes is let go as well, which is no read, and held again after a second.
+    folder it shows, a virus scanner or a backup have folders looked at as well:
+    a program that goes through 3,000 opened folders has 3,000 listed, one after
+    the other. They come after the folders windows show, and a folder just
+    listed is not listed again. What is renamed or deleted here meanwhile is
+    sent between two of them. Asking Windows for the long name of a file
+    (`GetLongPathName`), or finding it by its exact name (`FindFirstFile`),
+    reads the folders it is in, too.
+  - A folder that is read is held again after 12 s, a little later than it may
+    be looked at again: a program that reads it all the time is not told of just
+    before that. One in which something changes is let go as well, which is no
+    read, and held again after a second; what reads it in between is not told.
     One that is open in a program (a window on it, a command prompt in it)
-    cannot be held, and is tried again every 10 s. The top folder never can:
+    cannot be held, and is tried again every 12 s. The top folder never can:
     the file watcher has it open; every run lists it.
   - What the drive itself lists is not to count. A sync run and a look go by the
     store and by file, and list no folder that is held. The hourly look at the

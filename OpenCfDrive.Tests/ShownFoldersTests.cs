@@ -122,6 +122,26 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt(); // read, not shown: no look every interval
     }
 
+    /// <summary>
+    /// The look lists the folder a moment after the read (another was being
+    /// listed). A program that reads it all the time is told of again once a
+    /// next look may be, not just before, when it would be for nothing.
+    /// </summary>
+    [Fact]
+    public void AFolderReadAllTheTime_IsLookedAtEachTimeTheReadIsTold()
+    {
+        var late = TimeSpan.FromSeconds(1.5);
+        _shown.Read(At("a"));
+        var look = Look("a");
+        _windows.Time.Pass(late);
+        _shown.Listed("a", TimeSpan.Zero);
+        look.SetResult(true);
+
+        _windows.Time.Pass(FolderReads.AfterARead - late);
+        _shown.Read(At("a"));
+        Look("a").SetResult(true);
+    }
+
     /// <summary>A program that goes through the drive reads many folders; the one a window opens on does not wait for them.</summary>
     [Fact]
     public void AFolderAWindowOpensOn_IsLookedAtBeforeThoseThatWereRead()

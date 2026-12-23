@@ -432,7 +432,9 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   check looks for changes.
 - **Many opened folders do not mean many listings.** Folders that do not change
   are listed less and less often (see above), and of those that hold nothing on
-  this computer at most ten every 30 seconds, however many you have opened.
+  this computer at most ten every 30 seconds, however many you have opened. But
+  a program that goes through the whole drive (a virus scan, a backup, a search)
+  has each folder you opened before checked on the server, one after the other.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.

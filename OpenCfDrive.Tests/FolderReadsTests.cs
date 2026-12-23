@@ -81,7 +81,7 @@ public sealed class FolderReadsTests : IDisposable
 
     /// <summary>At once it is not: what the first read has looked at need not be again, and the program may still read.</summary>
     [Fact]
-    public void AFolderThatWasRead_IsToldAgain_TenSecondsLater()
+    public void AFolderThatWasRead_IsToldAgain_ButNotAtOnce()
     {
         Follow(At("a"));
         List(At("a"));
@@ -129,6 +129,61 @@ public sealed class FolderReadsTests : IDisposable
         Follow(At("a"), At(@"a\b"));
         Directory.Delete(At("a"), recursive: true);
         Assert.False(Directory.Exists(At("a")));
+    }
+
+    /// <summary>
+    /// Renaming a folder has Windows ask for each one held below it, and it
+    /// refuses the rename where one is held again before it is through. With
+    /// the real clock, as that is what holds them again.
+    /// </summary>
+    [Fact]
+    public void AFolderAboveManyThatAreHeld_CanBeRenamed()
+    {
+        var folders = Enumerable.Range(0, 2000).Select(i => Directory.CreateDirectory(At($@"many\d{i}")).FullName).ToList();
+        using var reads = new FolderReads(whileScreenIsOff: true);
+        reads.Follow(folders);
+        Assert.All(folders, folder => Assert.True(reads.IsHeld(folder)));
+        Directory.Move(At("many"), At("renamed"));
+        Assert.Equal(folders.Count, List(At("renamed")));
+    }
+
+    /// <summary>No folder is taken for a while after one was changed: it may be a folder above both that is.</summary>
+    [Fact]
+    public void AfterAChangeInOneFolder_NoOtherIsTaken_ForAWhile()
+    {
+        Directory.CreateDirectory(At("other"));
+        Follow(At("a"));
+        File.WriteAllText(At(@"a\new.txt"), "new");
+        _reads.Follow([At("a"), At("other")]);
+        Assert.False(_reads.IsHeld(At("other")));
+
+        _time.Pass(FolderReads.AfterAChange);
+        _time.Fire();
+        Assert.True(_reads.IsHeld(At("other")));
+        Assert.True(_reads.IsHeld(At("a")));
+    }
+
+    /// <summary>...and where many are changed at once, all are let go, and stay so for longer.</summary>
+    [Fact]
+    public void ManyChangedAtOnce_HaveAllLetGo_AndHeldAgainLater()
+    {
+        var folders = Enumerable.Range(0, FolderReads.Many).Select(i => Directory.CreateDirectory(At($"d{i}")).FullName).ToList();
+        Follow([.. folders, At("a")]);
+        foreach (var folder in folders)
+        {
+            Assert.True(_reads.IsHeld(At("a")));
+            File.WriteAllText(Path.Combine(folder, "new.txt"), "new");
+        }
+
+        Assert.False(_reads.IsHeld(At("a")));
+        _time.Pass(FolderReads.AfterAChange);
+        _reads.Follow([At("a")]);
+        Assert.False(_reads.IsHeld(At("a")));
+
+        _time.Pass(FolderReads.AfterMany);
+        _time.Fire();
+        Assert.True(_reads.IsHeld(At("a")));
+        NothingWasTold();
     }
 
     /// <summary>
