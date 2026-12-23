@@ -85,9 +85,7 @@ public sealed class SyncWorker(
 
         // Which remote this folder's state belongs to (the app checks it before
         // pointing the folder at another remote).
-        store.SetConfig("OpenCfDriveRoot", syncRoot);
         store.SetConfig("RcloneFs", remote);
-        store.SetConfig("RcloneRcUrl", rcUrl);
         _store = store;
 
         _control = new ServiceControlServer(

@@ -1,82 +1,28 @@
 using OpenCfDrive.Core.CloudFiles;
-using OpenCfDrive.Core.Models;
 
 namespace OpenCfDrive.Tests;
 
 /// <summary>
-/// Pins how a flat rclone listing becomes cfapi placeholder batches. These are
+/// Pins how a listing becomes cfapi placeholder batches. These are
 /// the invariants that keep the sync root fully populated without ever relying
 /// on on-demand directory population (which nothing handles and which used to
 /// stall Explorer for the 60 s cfapi timeout).
 /// </summary>
 public class CloudNamespacePlanningTests
 {
-    private static CloudItem File(string path, long size = 7) => new()
-    {
-        Path = path,
-        Name = Path.GetFileName(path),
-        IsDirectory = false,
-        Size = size,
-        ModifiedTime = DateTimeOffset.UnixEpoch,
-    };
+    private static RcloneItemMetadata File(string path) => new(path, path, 7, DateTimeOffset.UnixEpoch, IsDirectory: false);
 
-    private static CloudItem Directory(string path) => new()
-    {
-        Path = path,
-        Name = Path.GetFileName(path.TrimEnd('/')),
-        IsDirectory = true,
-        Size = 0,
-        ModifiedTime = DateTimeOffset.UnixEpoch,
-    };
-
-    [Fact]
-    public void BuildNamespace_AddsAncestorDirectories_BeforeFiles()
-    {
-        var namespaceItems = CloudSyncEngine.BuildNamespace(new[]
-        {
-            File("top.txt"),
-            File("nested/data.txt"),
-            File("deep/a/b/c.txt"),
-        });
-
-        var directories = namespaceItems.Where(i => i.IsDirectory).Select(i => i.RelativePath).ToList();
-        Assert.Equal(new[] { "deep", "nested", "deep/a", "deep/a/b" }, directories);
-
-        // Every file comes after every directory so its parent exists first.
-        var firstFile = namespaceItems.ToList().FindIndex(i => !i.IsDirectory);
-        Assert.All(namespaceItems.Skip(firstFile), i => Assert.False(i.IsDirectory));
-
-        var files = namespaceItems.Where(i => !i.IsDirectory).Select(i => i.RelativePath).ToList();
-        Assert.Equal(new[] { "top.txt", "nested/data.txt", "deep/a/b/c.txt" }, files);
-    }
-
-    [Fact]
-    public void BuildNamespace_KeepsExplicitDirectories_AndNormalisesRemotePaths()
-    {
-        var namespaceItems = CloudSyncEngine.BuildNamespace(new[]
-        {
-            Directory("folder/"),
-            File("folder/nested.txt"),
-        });
-
-        var folder = Assert.Single(namespaceItems, i => i.IsDirectory);
-        Assert.Equal("folder", folder.RelativePath);
-        Assert.Equal("folder/", folder.RemotePath);
-
-        Assert.Contains(namespaceItems, i => !i.IsDirectory && i.RemotePath == "folder/nested.txt");
-    }
+    private static RcloneItemMetadata Directory(string path) => new(path + "/", path, 0, DateTimeOffset.UnixEpoch, IsDirectory: true);
 
     [Fact]
     public void PlanBatches_GroupsByParent_WithSingleNameEntries_DirectoriesFirst()
     {
-        var namespaceItems = CloudSyncEngine.BuildNamespace(new[]
-        {
+        var batches = CloudPlaceholderService.PlanBatches(
+        [
             File("alpha.txt"),
-            Directory("folder/"),
+            Directory("folder"),
             File("folder/nested.txt"),
-        });
-
-        var batches = CloudPlaceholderService.PlanBatches(namespaceItems);
+        ]);
 
         Assert.Equal(3, batches.Count);
 
@@ -107,12 +53,13 @@ public class CloudNamespacePlanningTests
     [Fact]
     public void PlanBatches_DirectoriesAreDepthOrdered_SoParentsExistFirst()
     {
-        var namespaceItems = CloudSyncEngine.BuildNamespace(new[]
-        {
+        var batches = CloudPlaceholderService.PlanBatches(
+        [
             File("a/b/deep.txt"),
-        });
+            Directory("a/b"),
+            Directory("a"),
+        ]);
 
-        var batches = CloudPlaceholderService.PlanBatches(namespaceItems);
         var directoryParents = batches
             .Where(b => b.Entries.Any(e => e.IsDirectory))
             .Select(b => b.ParentRelativePath)

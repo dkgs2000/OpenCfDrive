@@ -20,8 +20,7 @@ public sealed record SyncRootStatus(
 /// <summary>
 /// End-to-end orchestrator: registers the sync root, connects cfapi callbacks,
 /// populates placeholders from rclone and uploads local edits back.
-/// When the Cloud Files API is unavailable the engine falls back to an explicit
-/// simulation mode (plain empty files) and never claims to be a mount.
+/// When the Cloud Files API is unavailable nothing is synced.
 /// </summary>
 public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 {
@@ -47,7 +46,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly Guid _syncRootId = new("6f2a1f1e-6a4b-4f5b-9c2a-0d5d5c1b9e10");
     private static readonly Guid ProviderId = new("d022a580-8ff9-4d6f-9d87-2c0951d08246");
 
-    private readonly bool _forceSimulation;
     private readonly HashSet<string> _stateFiles = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -93,8 +91,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the folder above still lists it, which is reported as a problem.
     /// </summary>
     private readonly HashSet<string> _notFound = new(StringComparer.OrdinalIgnoreCase);
-
-    private volatile bool _populating;
 
     /// <summary>
     /// Local paths the provider itself just wrote: placeholders handed out by
@@ -144,7 +140,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private static readonly TimeSpan ListingsLag = TimeSpan.FromSeconds(30);
 
-    /// <summary>Whether the server answers (cloud mode); see <see cref="ServerConnection"/>.</summary>
+    /// <summary>Whether the server answers; see <see cref="ServerConnection"/>.</summary>
     private ServerConnection? _server;
 
     /// <summary>The sync runs; see <see cref="SyncScheduler"/>.</summary>
@@ -178,30 +174,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>Why the server cannot be reached, while offline.</summary>
     public string? OfflineReason => _server?.OfflineReason;
-
-    /// <summary>
-    /// Mock mode only (plain files, no in-sync state): length and write time
-    /// of each file when it last matched the server, so a change event with
-    /// nothing new is not uploaded again.
-    /// </summary>
-    private readonly ConcurrentDictionary<string, (long Length, DateTime LastWriteUtc)> _lastSyncedState =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    private void RememberSyncedState(string localPath)
-    {
-        try
-        {
-            var info = new FileInfo(localPath);
-            _lastSyncedState[localPath] = (info.Length, info.LastWriteTimeUtc);
-        }
-        catch (IOException)
-        {
-        }
-    }
-
-    /// <summary>The version that was sent, not the file as it is now: one changed meanwhile still differs from it.</summary>
-    private void RememberSyncedState(string localPath, LocalFileVersion sent) =>
-        _lastSyncedState[localPath] = sent.SizeAndTime;
 
     /// <summary>
     /// The versions whose upload ended while they were renamed here, by file
@@ -284,20 +256,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         IReadOnlyList<FileRecord> Deleted,
         IReadOnlyList<ChangedFile> Changed);
 
-    /// <param name="forceSimulation">
-    /// Runs the full remote pipeline (list, materialise, hydrate, watch, upload)
-    /// against a plain directory instead of a cfapi sync root. Used by the
-    /// mock E2E so the client-side flow can be validated without Cloud Files
-    /// registration.
-    /// </param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
         string rcUrl,
         string dbPath,
-        Action<string>? log = null,
-        bool forceSimulation = false)
-        : this(syncRootPath, remote, new RcloneEndpoint(rcUrl), dbPath, log, forceSimulation)
+        Action<string>? log = null)
+        : this(syncRootPath, remote, new RcloneEndpoint(rcUrl), dbPath, log)
     {
     }
 
@@ -326,7 +291,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         RcloneEndpoint rclone,
         string dbPath,
         Action<string>? log = null,
-        bool forceSimulation = false,
         Action<string>? folderChanged = null,
         string? driveName = null,
         Action<string>? itemChanged = null,
@@ -351,13 +315,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rclone = rclone;
         _store = new SqliteMetadataStore(dbPath);
         _log = log;
-        _forceSimulation = forceSimulation;
         _keptVersions = new KeptVersions(dbPath + "-new");
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
-        // Plain files in mock mode are outside a sync root, where the shell
-        // has no state column to fill.
-        _itemStates = new ItemStates(log, enabled: !forceSimulation, listing: folder => _reads?.LetGoOf(folder));
+        _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
 
         // The metadata DB and its SQLite side files are engine state, never
@@ -676,8 +637,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Zeroes the hydration byte counter; used by range-hydration tests.</summary>
     public void ResetBytesFetched() => _serve?.ResetBytesFetched();
 
-    public bool IsSimulated { get; private set; }
-
     private static bool IsRcStartUpTransient(Exception ex)
     {
         if (ex is HttpRequestException httpEx)
@@ -701,21 +660,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _keptVersions.Clear();
 
         var support = CloudFilesCapability.Current;
-        IsSimulated = _forceSimulation || !support.IsSupported;
 
         var registered = false;
         var connected = false;
 
-        if (_forceSimulation)
-        {
-            // Mock mode still needs the rclone clients so hydration + upload
-            // exercise the same code paths as the real mount.
-            _rc = new RcloneRcClient(_rclone);
-            _serve = new RcloneServeClient(_rclone, _remote);
-            _scheduler = new SyncScheduler(RunAsync, SyncScheduler.ConfiguredInterval());
-            _log?.Invoke("MOCK MODE: no sync root registration; using a plain directory.");
-        }
-        else if (support.IsSupported)
+        if (support.IsSupported)
         {
             var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
@@ -886,60 +835,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// Pillar 2: the namespace. In cloud mode the drive is never crawled and
-    /// nothing is listed up front: Windows asks for a folder's contents the
-    /// first time it is opened (FETCH_PLACEHOLDERS), and that request lists
-    /// the one folder. From then on the folder is fully populated and the
+    /// Pillar 2: the namespace. The drive is never crawled and nothing is
+    /// listed up front: Windows asks for a folder's contents the first time
+    /// it is opened (FETCH_PLACEHOLDERS), and that request lists the one
+    /// folder. From then on the folder is fully populated and the
     /// background sync keeps it current (see <see cref="SyncRemoteAsync"/>).
     /// A folder that cannot be listed shows what is already local, which is
-    /// nothing if it was never opened. Mock mode, a test stand-in, has no such
-    /// callback and copies the remote into a plain folder.
+    /// nothing if it was never opened.
     /// </summary>
-    public async Task<int> PopulateAsync(CancellationToken cancellationToken = default)
+    public Task<int> PopulateAsync(CancellationToken cancellationToken = default)
     {
-        if (!IsSimulated)
-        {
-            TakeListedFoldersFromDisk();
-            _log?.Invoke($"{ListedDirectories().Count()} folder(s) listed on this PC; the background sync keeps them current.");
-            return 0;
-        }
-
-        _rc ??= new RcloneRcClient(_rclone);
-
-        var items = await _rc.ListFilesAsync(_remote, cancellationToken).ConfigureAwait(false);
-        if (items.Count == 0)
-        {
-            _log?.Invoke($"Remote '{_remote}' returned no items.");
-            return 0;
-        }
-
-        // rclone's recursive listing only reports files, so the directory
-        // entries that make up the namespace are synthesised from the file
-        // paths.
-        var all = BuildNamespace(items);
-        var files = all.Where(i => !i.IsDirectory).ToList();
-
-        // Plain-directory mode: materialise the real folder tree and file
-        // contents. Directories have to be created explicitly because
-        // MaterializeFilesAsync only creates the parents of real files.
-        foreach (var directory in all.Where(i => i.IsDirectory))
-        {
-            Directory.CreateDirectory(Path.Combine(
-                _syncRootPath,
-                directory.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
-        }
-
-        // The watcher must not see the files we are writing while the
-        // namespace is being populated, or it would echo them back.
-        _populating = true;
-        try
-        {
-            return await MaterializeFilesAsync(files, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _populating = false;
-        }
+        TakeListedFoldersFromDisk();
+        _log?.Invoke($"{ListedDirectories().Count()} folder(s) listed on this PC; the background sync keeps them current.");
+        return Task.FromResult(0);
     }
 
     /// <summary>
@@ -1120,7 +1028,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 continue;
             }
 
-            // Same identity convention as BuildNamespace: directories end in '/'.
+            // Identity convention: directories end in '/'.
             var remotePath = item.IsDirectory ? relative + "/" : relative;
             listedPaths.Add(remotePath);
 
@@ -1359,10 +1267,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
-                if (!IsSimulated)
-                {
-                    DiscoverLocalChanges();
-                }
+                DiscoverLocalChanges();
             }
             catch (Exception ex)
             {
@@ -1370,7 +1275,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             // Explorer may hang, and holds up no sync.
-            if (_shown is { } shown && !IsSimulated)
+            if (_shown is { } shown)
             {
                 _ = Task.Run(shown.Find);
             }
@@ -1451,8 +1356,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// One sync run, as Nextcloud's: the local changes since the last run go
     /// to the server as one plan, then what listings found changed on the
-    /// server is applied. A full run then looks at every listed folder too
-    /// (cloud mode; mock mode never looks at the server after startup).
+    /// server is applied. A full run then looks at every listed folder too.
     /// One run at a time, so none of this runs beside another part of it; a
     /// look at a folder a window shows comes in between (see
     /// <see cref="_listingGate"/>).
@@ -1476,7 +1380,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        if (full && !IsSimulated)
+        if (full)
         {
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -1542,14 +1446,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         SetWaiting(0);
 
         // Explorer shows an item, and the folder it is in, as syncing until it
-        // is told that they are done (in mock mode it shows no states).
-        var underWay = new ItemsUnderWay(path =>
-        {
-            if (!IsSimulated)
-            {
-                _itemChanged(path);
-            }
-        });
+        // is told that they are done.
+        var underWay = new ItemsUnderWay(_itemChanged);
 
         // "Waiting to upload" is shown where the plan has something to send,
         // not for every file event: most of those are the client's own writes,
@@ -1581,7 +1479,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var sentTo = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         void UploadOver(string localPath)
         {
-            if (underWay.Done(localPath) && Path.GetDirectoryName(localPath) is { } folder && sentTo.ContainsKey(folder) && !IsSimulated)
+            if (underWay.Done(localPath) && Path.GetDirectoryName(localPath) is { } folder && sentTo.ContainsKey(folder))
             {
                 _shown?.UploadsOver(folder);
             }
@@ -1758,11 +1656,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void FinishFolderDeletes(IReadOnlyList<LocalChange> pending)
     {
-        if (IsSimulated)
-        {
-            return;
-        }
-
         // One still being deleted now is looked at again by the next run.
         foreach (var folder in LocalChangePlanner.LeftBehind(pending, _leftBehind))
         {
@@ -1805,7 +1698,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // made a placeholder; the upload step makes it one (and sends it
             // only if it changed since).
             if (!moved || (File.Exists(move.NewLocalPath) &&
-                           (_retries.Has(move.OldLocalPath) || (!IsSimulated && HasUnsyncedLocalChanges(move.NewLocalPath)))))
+                           (_retries.Has(move.OldLocalPath) || HasUnsyncedLocalChanges(move.NewLocalPath))))
             {
                 follow(move.NewLocalPath);
                 if (File.Exists(move.NewLocalPath))
@@ -2086,12 +1979,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (Directory.Exists(localPath))
         {
-            return new LocalItem(true, _placeholders.QueryState(localPath).FileId, 0, default);
+            return new LocalItem(true, _placeholders.QueryState(localPath).FileId);
         }
 
-        var info = new FileInfo(localPath);
-        return info.Exists
-            ? new LocalItem(false, _placeholders.QueryState(localPath).FileId, info.Length, info.LastWriteTimeUtc)
+        return File.Exists(localPath)
+            ? new LocalItem(false, _placeholders.QueryState(localPath).FileId)
             : null;
     }
 
@@ -2247,7 +2139,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// edited file, a plain local file, or a change made here not sent yet.
     /// Any depth, so a server delete or rename of a folder above a downloaded
     /// file is still seen. Worked out once per run (see
-    /// <see cref="LocalDirectories(SqliteMetadataStore, string, bool, Func{string, bool})"/>).
+    /// <see cref="LocalDirectories(SqliteMetadataStore, Func{string, bool})"/>).
     /// A pinned folder counts too; that is checked per listed folder
     /// (<see cref="IsPinnedFolder"/>).
     /// </summary>
@@ -2256,7 +2148,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         var missing = new List<string>();
         var keptFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        var local = LocalDirectories(_store, _syncRootPath, IsSimulated, path =>
+        var local = LocalDirectories(_store, path =>
         {
             if (CloudPlaceholderService.AttributesOf(path) is not { } attributes)
             {
@@ -2297,17 +2189,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// store: a file the provider downloaded (also "Always keep"), or one
     /// whose data is on this PC by its attributes (one lookup each, no handle
     /// opened), which also takes in edits and plain files the store knows.
-    /// In mock mode also plain files the store does not know yet.
     /// </summary>
     internal static HashSet<string> LocalDirectories(
         SqliteMetadataStore store,
-        string syncRootPath,
-        bool simulated,
         Func<string, bool> hasLocalData)
     {
         // The root is always kept current: it is what Explorer opens first.
         var local = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { string.Empty };
-        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in store.GetAll())
         {
             if (row.IsDirectory)
@@ -2315,25 +2203,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 continue;
             }
 
-            known.Add(row.LocalPath);
             if ((row.IsHydrated && File.Exists(row.LocalPath)) || hasLocalData(row.LocalPath))
             {
                 AddWithParents(local, FolderPollSchedule.ParentOf(row.RemotePath));
-            }
-        }
-
-        if (simulated && Directory.Exists(syncRootPath))
-        {
-            try
-            {
-                foreach (var file in Directory.EnumerateFiles(syncRootPath, "*", SearchOption.AllDirectories).Where(f => !known.Contains(f)))
-                {
-                    AddWithParents(local, FolderPollSchedule.ParentOf(Path.GetRelativePath(syncRootPath, file).Replace('\\', '/')));
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Unreadable: the folders found so far stand.
             }
         }
 
@@ -2345,13 +2217,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         SqliteMetadataStore store,
         string syncRootPath,
         string directory,
-        bool simulated = false,
         Func<string, bool>? hasLocalData = null)
     {
         var relative = directory.Trim('/');
         return relative.Length == 0 ||
                IsPinned(Path.Combine(syncRootPath, relative.Replace('/', Path.DirectorySeparatorChar))) ||
-               LocalDirectories(store, syncRootPath, simulated, hasLocalData ?? CloudPlaceholderService.HasLocalData).Contains(relative);
+               LocalDirectories(store, hasLocalData ?? CloudPlaceholderService.HasLocalData).Contains(relative);
     }
 
     /// <summary>
@@ -2735,7 +2606,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _applyGate.Release();
         }
 
-        if (applied && !IsSimulated)
+        if (applied)
         {
             _folderChanged(LocalPathOf(relativeDirectory));
         }
@@ -3013,10 +2884,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// The local copy is replaced by the server's version. A local change
     /// not yet sent is kept first as a conflict copy, and if it cannot be,
     /// nothing is replaced; unless it is the server's content already, which
-    /// is no conflict (Nextcloud compares content hashes the same way). In
-    /// cloud mode the file becomes a dehydrated placeholder with the server's
-    /// size and time (a plain local file is made a placeholder first); in mock
-    /// mode the server's bytes are written over it.
+    /// is no conflict (Nextcloud compares content hashes the same way). The
+    /// file becomes a dehydrated placeholder with the server's size and time
+    /// (a plain local file is made a placeholder first).
     /// What the file holds goes only if it is still as it was when this was
     /// decided: the step that replaces it checks the file's size and write
     /// time while no other program can open it, so a save made meanwhile is
@@ -3060,7 +2930,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // is being downloaded is left to that: replacing it would wait for all
         // of it, and the run with it.
         string? newVersion = null;
-        var isKept = !IsSimulated && IsKept(localPath);
+        var isKept = IsKept(localPath);
         if (isKept && (_keptHydrations.ContainsKey(localPath) || _connection?.IsHydrating(localPath) == true))
         {
             _log?.Invoke($"Server changed '{remotePath}' while it is being downloaded; it is looked at again.");
@@ -3087,44 +2957,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _providerWrites[localPath] = DateTimeOffset.UtcNow;
-        Replacement replaced;
-        if (IsSimulated)
+        if (!_placeholders.QueryState(localPath).IsPlaceholder &&
+            !_placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: false))
         {
-            replaced = DownloadOver(localPath, remotePath, seen);
+            ReportProblem($"Server changed '{remotePath}', but the local file could not be made a placeholder to take it.");
+            return false;
         }
-        else
+
+        int hr;
+        var pinned = HasPin(localPath);
+        lock (PinLockOf(localPath))
         {
-            if (!_placeholders.QueryState(localPath).IsPlaceholder &&
-                !_placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: false))
-            {
-                ReportProblem($"Server changed '{remotePath}', but the local file could not be made a placeholder to take it.");
-                return false;
-            }
+            using var placing = newVersion is null ? null : _keptVersions.Placing(remotePath, newVersion);
+            hr = _placeholders.UpdateFromRemote(
+                localPath, size, modifiedUtc, discardLocalChanges: true, unchangedFrom: seen, evenKept: true,
+                refilling: newVersion is null ? null : () => _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: true, hash));
+        }
 
-            int hr;
-            var pinned = HasPin(localPath);
-            lock (PinLockOf(localPath))
-            {
-                using var placing = newVersion is null ? null : _keptVersions.Placing(remotePath, newVersion);
-                hr = _placeholders.UpdateFromRemote(
-                    localPath, size, modifiedUtc, discardLocalChanges: true, unchangedFrom: seen, evenKept: true,
-                    refilling: newVersion is null ? null : () => _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: true, hash));
-            }
+        if (pinned && !HasPin(localPath))
+        {
+            KeepAgain(localPath);
+        }
 
-            if (pinned && !HasPin(localPath))
-            {
-                KeepAgain(localPath);
-            }
-
-            replaced = CfApi.Succeeded(hr) ? Replacement.Done
-                : hr == CloudPlaceholderService.ChangedSinceLookedAt ? Replacement.ChangedMeanwhile
-                : Replacement.Failed;
-            if (replaced == Replacement.Failed)
-            {
-                // Typically open in another program. The row keeps the old
-                // metadata, so the next listing retries.
-                ReportProblem($"Server changed '{remotePath}', but the local copy could not be updated: {HResult.Describe(hr)}.");
-            }
+        var replaced = CfApi.Succeeded(hr) ? Replacement.Done
+            : hr == CloudPlaceholderService.ChangedSinceLookedAt ? Replacement.ChangedMeanwhile
+            : Replacement.Failed;
+        if (replaced == Replacement.Failed)
+        {
+            // Typically open in another program. The row keeps the old
+            // metadata, so the next listing retries.
+            ReportProblem($"Server changed '{remotePath}', but the local copy could not be updated: {HResult.Describe(hr)}.");
         }
 
         if (replaced == Replacement.ChangedMeanwhile)
@@ -3143,7 +3005,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
-        var isHere = IsSimulated || (newVersion is not null && CloudPlaceholderService.HasLocalData(localPath));
+        var isHere = newVersion is not null && CloudPlaceholderService.HasLocalData(localPath);
         _store.UpdateRemoteMetadata(remotePath, size, modifiedUtc, dehydrated: !isHere, hash);
         ClearState(localPath);
         _keptVersions.Drop(remotePath);
@@ -3415,7 +3277,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Downloads a kept file that is online-only, if it is one.</summary>
     private void DownloadIfKept(string localPath)
     {
-        if (IsSimulated || !IsKept(localPath) || CloudPlaceholderService.HasLocalData(localPath))
+        if (!IsKept(localPath) || CloudPlaceholderService.HasLocalData(localPath))
         {
             return;
         }
@@ -3602,7 +3464,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (_capabilities.HashType is not { } hashType || serverHash is null ||
             CloudPlaceholderService.AttributesOf(localPath) is not { } attributes ||
-            (!IsSimulated && (attributes & RecallOnDataAccessAttribute) != 0))
+            (attributes & RecallOnDataAccessAttribute) != 0)
         {
             return null;
         }
@@ -3639,7 +3501,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localPath: localPath,
             fileIdentity: remotePath,
             fileId: state.FileId != 0 ? state.FileId : _store.GetByRemotePath(remotePath)?.FileId ?? 0,
-            isPlaceholder: !IsSimulated,
+            isPlaceholder: true,
             isDirectory: false,
             size: size,
             modifiedUtc: modifiedUtc,
@@ -3648,19 +3510,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localWriteUtc: compared.WriteUtc,
             hash: hash);
         _localChangeAt[remotePath] = DateTimeOffset.UtcNow;
-        _lastSyncedState[localPath] = compared;
 
-        if (!IsSimulated)
+        var identity = CloudPlaceholderService.BuildFileIdentity(remotePath);
+        if (state.IsPlaceholder)
         {
-            var identity = CloudPlaceholderService.BuildFileIdentity(remotePath);
-            if (state.IsPlaceholder)
-            {
-                _placeholders.MarkInSync(localPath, identity, compared.Length);
-            }
-            else
-            {
-                _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true);
-            }
+            _placeholders.MarkInSync(localPath, identity, compared.Length);
+        }
+        else
+        {
+            _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true);
         }
 
         _log?.Invoke($"'{remotePath}' changed here and on the server to the same content: no conflict, nothing to send.");
@@ -3674,43 +3532,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         /// <summary>The file changed since it was looked at, and was left as it is.</summary>
         ChangedMeanwhile,
-    }
-
-    /// <summary>
-    /// Mock mode: writes the server's current bytes over the local file, if
-    /// it still has the size and write time it had when this was decided. It
-    /// is opened sharing nothing, so no other program has it open or can open
-    /// it while it is checked and written.
-    /// </summary>
-    private Replacement DownloadOver(string localPath, string remotePath, (long Length, DateTime WriteUtc) unchangedFrom)
-    {
-        if (_serve is null)
-        {
-            return Replacement.Failed;
-        }
-
-        try
-        {
-            using (var source = _serve.OpenRangeAsync(remotePath, 0, -1).GetAwaiter().GetResult())
-            using (var target = new FileStream(localPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-            {
-                if (target.Length != unchangedFrom.Length || File.GetLastWriteTimeUtc(target.SafeFileHandle) != unchangedFrom.WriteUtc)
-                {
-                    return Replacement.ChangedMeanwhile;
-                }
-
-                target.SetLength(0);
-                source.CopyTo(target);
-            }
-
-            RememberSyncedState(localPath);
-            return Replacement.Done;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException)
-        {
-            ReportProblem($"Server changed '{remotePath}', but the local file could not be replaced: {ex.Message}");
-            return Replacement.Failed;
-        }
     }
 
     /// <summary>
@@ -3920,21 +3741,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// True when the local file holds something the server does not have: a
-    /// placeholder edited since it was last in sync, or a plain local file
-    /// (mock mode: a file that differs from when it last matched the server).
+    /// placeholder edited since it was last in sync, or a plain local file.
     /// </summary>
     private bool HasUnsyncedLocalChanges(string localPath)
     {
         if (!File.Exists(localPath))
         {
             return false;
-        }
-
-        if (IsSimulated)
-        {
-            var info = new FileInfo(localPath);
-            return !(_lastSyncedState.TryGetValue(localPath, out var synced) &&
-                     synced == (info.Length, info.LastWriteTimeUtc));
         }
 
         var state = _placeholders.QueryState(localPath);
@@ -3999,130 +3812,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return false;
     }
 
-    /// <summary>
-    /// Turns a flat remote listing into the full namespace: every file plus
-    /// every ancestor directory, parents before children. Directories reported
-    /// by the listing are kept as-is; missing ones are synthesised because
-    /// rclone's recursive listing omits them.
-    /// </summary>
-    public static IReadOnlyList<RcloneItemMetadata> BuildNamespace(IReadOnlyList<CloudItem> items)
-    {
-        var directories = new Dictionary<string, RcloneItemMetadata>(StringComparer.OrdinalIgnoreCase);
-        var files = new List<RcloneItemMetadata>();
-
-        foreach (var item in items)
-        {
-            var relative = item.RelativePath.Replace('\\', '/').Trim('/');
-            if (relative.Length == 0)
-            {
-                continue;
-            }
-
-            if (item.IsDirectory)
-            {
-                directories[relative] = new RcloneItemMetadata(
-                    item.Path.TrimEnd('/') + "/",
-                    relative,
-                    0,
-                    item.ModifiedTime,
-                    IsDirectory: true);
-                continue;
-            }
-
-            files.Add(new RcloneItemMetadata(
-                item.Path,
-                relative,
-                item.Size,
-                item.ModifiedTime,
-                IsDirectory: false));
-
-            // Add every ancestor so CfCreatePlaceholders can create the file
-            // inside a directory placeholder instead of a plain directory.
-            var separator = relative.LastIndexOf('/');
-            while (separator > 0)
-            {
-                var parent = relative[..separator];
-                directories.TryAdd(parent, new RcloneItemMetadata(
-                    parent + "/",
-                    parent,
-                    0,
-                    ModifiedUtc: null,
-                    IsDirectory: true));
-                separator = parent.LastIndexOf('/');
-            }
-        }
-
-        return directories.Values
-            .OrderBy(d => d.RelativePath.Count(c => c == '/'))
-            .ThenBy(d => d.RelativePath, StringComparer.OrdinalIgnoreCase)
-            .Concat(files)
-            .ToList();
-    }
-
-    /// <summary>
-    /// Mock-mode materialisation: writes the remote bytes to a real file so the
-    /// E2E can read them back, instead of creating dehydrated placeholders.
-    /// </summary>
-    private async Task<int> MaterializeFilesAsync(
-        IReadOnlyList<RcloneItemMetadata> files,
-        CancellationToken cancellationToken)
-    {
-        var created = 0;
-        foreach (var file in files)
-        {
-            var localPath = Path.Combine(
-                _syncRootPath,
-                file.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-
-            var parent = Path.GetDirectoryName(localPath);
-            if (!string.IsNullOrEmpty(parent))
-            {
-                Directory.CreateDirectory(parent);
-            }
-
-            var downloaded = false;
-            if (_serve is not null && file.Size > 0)
-            {
-                try
-                {
-                    await using var source = await _serve
-                        .OpenRangeAsync(file.RelativePath, 0, -1, cancellationToken)
-                        .ConfigureAwait(false);
-                    await using var target = File.Create(localPath);
-                    await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
-                    downloaded = true;
-                }
-                catch (Exception ex)
-                {
-                    ReportProblem($"Mock download failed for '{file.RelativePath}': {ex.Message}");
-                }
-            }
-
-            if (!downloaded && !File.Exists(localPath))
-            {
-                using var stream = File.Create(localPath);
-                stream.SetLength(0);
-            }
-
-            _store.UpsertFile(
-                file.RemotePath,
-                localPath,
-                file.RemotePath,
-                fileId: 0,
-                isPlaceholder: false,
-                isDirectory: false,
-                size: file.Size,
-                modifiedUtc: file.ModifiedUtc);
-
-            _store.MarkHydrated(file.RemotePath);
-            RememberSyncedState(localPath);
-            created++;
-        }
-
-        _log?.Invoke($"MOCK: materialised {created} file(s).");
-        return created;
-    }
-
     /// <summary>Pillar 4: watch the sync root and push local edits back to rclone.</summary>
     public void StartWatcher()
     {
@@ -4137,8 +3826,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             IncludeSubdirectories = true,
             // Attributes: "Always keep on this device" / "Free up space" only
             // set the pinned / unpinned attribute; acting on it is up to us.
-            // DirectoryName: folder deletes and renames (in mock mode the
-            // watcher is the only source of them).
+            // DirectoryName: folder deletes and renames.
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
                            NotifyFilters.Size | NotifyFilters.Attributes,
             InternalBufferSize = 64 * 1024,
@@ -4165,7 +3853,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         };
 
         // Cloud Files reports deletes and renames of placeholders itself; the
-        // watcher covers mock mode and items that are not placeholders yet.
+        // watcher covers items that are not placeholders yet.
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
         _watcher.Renamed += (_, e) =>
         {
@@ -4216,7 +3904,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void QueuePinChange(string localPath)
     {
-        if (IsSimulated || _populating || IsStateFile(localPath))
+        if (IsStateFile(localPath))
         {
             return;
         }
@@ -4409,10 +4097,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>A file written or made, or a folder made: for the next run to look at.</summary>
     private void RecordChanged(string localPath)
     {
-        // Namespace population writes local files; never echo those back.
         // Its state is set by the run that plans it (see SendLocalChangesAsync):
         // many events are the client's own writes, which carry no state.
-        if (!_populating && !IsStateFile(localPath))
+        if (!IsStateFile(localPath))
         {
             _conflicts.Found(localPath); // one not sent yet, moved to another folder, is only told as made there
             _changes.Changed(localPath);
@@ -4432,10 +4119,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Cloud Files reports every delete of a placeholder (NOTIFY_DELETE),
         // and reports a move to another folder as a rename. The watcher sees
         // that same move as delete-old + create-new. It only matters for
-        // files that are not placeholders yet, and in mock mode; there the
-        // run tells a move by the size and write time the file had when last
-        // in sync (a move keeps both; the time is exact to 100 ns).
-        if (!IsSimulated && record is { IsPlaceholder: true })
+        // files that are not placeholders yet.
+        if (record is { IsPlaceholder: true })
         {
             return;
         }
@@ -4443,8 +4128,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remotePath = record?.RemotePath ?? RelativeOf(localPath);
         if (!IsServerDelete(remotePath))
         {
-            var synced = _lastSyncedState.TryGetValue(localPath, out var state) ? state : ((long, DateTime)?)null;
-            _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true, synced);
+            _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true);
             ClearState(localPath);
         }
     }
@@ -4458,8 +4142,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Cloud Files reports every rename of a placeholder (NOTIFY_RENAME,
         // with its state from before the rename). Files that are not
-        // placeholders yet, and mock mode, are the watcher's.
-        if (!IsSimulated && _placeholders.QueryState(newLocalPath).IsPlaceholder)
+        // placeholders yet are the watcher's.
+        if (_placeholders.QueryState(newLocalPath).IsPlaceholder)
         {
             return;
         }
@@ -4539,12 +4223,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         switch (result.Outcome)
         {
-            case ServerChangeOutcome.Conflict when IsSimulated && record is null && result.Found is { IsDirectory: true }:
-                // Mock mode keeps no folder rows: a folder deleted here goes if
-                // nothing is left in it.
-                await Rc.RemoveEmptyDirectoriesAsync(fs, remoteFile).ConfigureAwait(false);
-                _log?.Invoke($"Removed remote folder '{fs}{remoteFile}' if it was empty.");
-                break;
             case ServerChangeOutcome.Conflict:
                 _log?.Invoke($"'{relative}' was deleted here, but the server has a version this client did not see: the server's is kept and comes back.");
                 break;
@@ -4658,7 +4336,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // The server has it under its new name already (moved by a run
             // that was stopped, or put back here): the placeholder is told.
-            if (!IsSimulated && _store.GetByLocalPath(move.NewLocalPath) is { } row && row.RemotePath.TrimEnd('/') == newRelative)
+            if (_store.GetByLocalPath(move.NewLocalPath) is { } row && row.RemotePath.TrimEnd('/') == newRelative)
             {
                 UpdateMovedPlaceholders(move.NewLocalPath, newRelative, row.IsDirectory, move.Source);
             }
@@ -4734,10 +4412,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         _log?.Invoke($"'{RelativeOf(here)}' is '{oldRelative}' here again, as on the server.");
         _changes.AlsoWrittenAt(here, back);
-        if (!IsSimulated)
-        {
-            UpdateMovedPlaceholders(back, oldRelative, isDirectory, move.Source);
-        }
+        UpdateMovedPlaceholders(back, oldRelative, isDirectory, move.Source);
 
         return true;
     }
@@ -4785,7 +4460,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             result = await MoveOnServerAsync(oldRelative, newRelative, record, replaced, isDirectory).ConfigureAwait(false);
             if (!IsTakenOnServer(result, newRelative))
             {
-                RecordMove(oldRelative, newRelative, oldLocalPath, newLocalPath, isDirectory);
+                RecordMove(oldRelative, newRelative, newLocalPath, isDirectory);
             }
         }
         finally
@@ -4814,11 +4489,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? $"'{oldRelative}' was moved here to '{newRelative}', but the server no longer has it; it is gone there."
             : $"Renamed remote {(isDirectory ? "folder " : "")}'{fs}{oldRemote}' -> '{newRemote}'.");
         ClearState(newLocalPath);
-
-        if (!IsSimulated)
-        {
-            UpdateMovedPlaceholders(newLocalPath, newRelative, isDirectory, source);
-        }
+        UpdateMovedPlaceholders(newLocalPath, newRelative, isDirectory, source);
     }
 
     /// <summary>
@@ -4916,7 +4587,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>The store and what is kept in memory follow a move the server has made.</summary>
-    private void RecordMove(string oldRelative, string newRelative, string oldLocalPath, string newLocalPath, bool isDirectory)
+    private void RecordMove(string oldRelative, string newRelative, string newLocalPath, bool isDirectory)
     {
         var now = DateTimeOffset.UtcNow;
         if (isDirectory)
@@ -4927,23 +4598,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _localChangeAt[row.RemotePath] = now;
             }
 
-            foreach (var key in _lastSyncedState.Keys.Where(k => k.StartsWith(oldLocalPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)).ToList())
-            {
-                if (_lastSyncedState.TryRemove(key, out var kept))
-                {
-                    _lastSyncedState[newLocalPath + key[oldLocalPath.Length..]] = kept;
-                }
-            }
-
             return;
         }
 
         _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
         _localChangeAt[newRelative] = now;
-        if (_lastSyncedState.TryRemove(oldLocalPath, out var state))
-        {
-            _lastSyncedState[newLocalPath] = state;
-        }
     }
 
     /// <summary>
@@ -5102,7 +4761,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? row.RemotePath.TrimEnd('/')
             : ServerPathFor(localPath, LocalFileVersion.NameAt(localPath));
         var remotePath = relative + "/";
-        if (_store.GetByRemotePath(remotePath) is not null && (IsSimulated || _placeholders.QueryState(localPath).IsPlaceholder))
+        if (_store.GetByRemotePath(remotePath) is not null && _placeholders.QueryState(localPath).IsPlaceholder)
         {
             return []; // a folder the server already has
         }
@@ -5130,7 +4789,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localPath: localPath,
             fileIdentity: remotePath,
             fileId: 0,
-            isPlaceholder: !IsSimulated,
+            isPlaceholder: true,
             isDirectory: true,
             size: 0,
             modifiedUtc: null,
@@ -5139,7 +4798,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Everything in it is here, so it is fully populated: listed, and
         // kept current by the background sync from now on.
-        if (!IsSimulated && !_placeholders.QueryState(localPath).IsPlaceholder)
+        if (!_placeholders.QueryState(localPath).IsPlaceholder)
         {
             _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: true);
         }
@@ -5160,12 +4819,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// What the watch of the drive missed is found by reading the whole
     /// drive, as Nextcloud does: after the watch lost changes, and every
-    /// <see cref="WholeDriveInterval"/>. Not in mock mode, where the watch is
-    /// all there is (as at start).
+    /// <see cref="WholeDriveInterval"/>.
     /// </summary>
     private void LookAtWholeDriveIfDue(bool full)
     {
-        if (IsSimulated || !(_wholeDriveDue || (full && DateTimeOffset.UtcNow - _wholeDriveLookedAt >= WholeDriveInterval)))
+        if (!(_wholeDriveDue || (full && DateTimeOffset.UtcNow - _wholeDriveLookedAt >= WholeDriveInterval)))
         {
             return;
         }
@@ -5259,31 +4917,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Nothing new to send? Size alone cannot tell (a same-size edit is
         // still an edit).
         var state = _placeholders.QueryState(localPath);
-        if (!IsSimulated)
-        {
-            // Unchanged means in sync and still as it was synced (see
-            // MatchesLastSync): downloading, freeing space and server updates
-            // keep both, and a rename is marked in sync again once it reaches
-            // the server. A dehydrated placeholder is unchanged, so its empty
-            // local copy is never sent over good server data.
-            if (state is { IsPlaceholder: true, InSync: true } && MatchesLastSync(localPath, record))
-            {
-                ClearState(localPath);
-                return false;
-            }
 
-            // A plain file still as it was last synced (unregistering leaves
-            // downloaded files so): made a placeholder again, not sent again.
-            if (!state.IsPlaceholder && record is { IsDirectory: false, SyncedLocalState: not null } && MatchesLastSync(localPath, record))
-            {
-                _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(record.RemotePath), markInSync: true);
-                ClearState(localPath);
-                return false;
-            }
-        }
-        else if (_lastSyncedState.TryGetValue(localPath, out var synced) &&
-                 synced == (info.Length, info.LastWriteTimeUtc))
+        // Unchanged means in sync and still as it was synced (see
+        // MatchesLastSync): downloading, freeing space and server updates
+        // keep both, and a rename is marked in sync again once it reaches
+        // the server. A dehydrated placeholder is unchanged, so its empty
+        // local copy is never sent over good server data.
+        if (state is { IsPlaceholder: true, InSync: true } && MatchesLastSync(localPath, record))
         {
+            ClearState(localPath);
+            return false;
+        }
+
+        // A plain file still as it was last synced (unregistering leaves
+        // downloaded files so): made a placeholder again, not sent again.
+        if (!state.IsPlaceholder && record is { IsDirectory: false, SyncedLocalState: not null } && MatchesLastSync(localPath, record))
+        {
+            _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(record.RemotePath), markInSync: true);
             ClearState(localPath);
             return false;
         }
@@ -5403,18 +5053,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             localWriteUtc: sent.WriteUtc,
             hash: arrived?.Hash);
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
-        RememberSyncedState(localPath, sent);
         ClearState(localPath);
 
         _log?.Invoke(alreadyThere
             ? $"'{relative}' is on the server already, with the same content: nothing to send."
             : $"Uploaded '{relative}' ({sent.Length} bytes) to {fs}{remoteDirectory}.");
 
-        if (!IsSimulated)
-        {
-            MarkSent(localPath, relative, state.IsPlaceholder, sent);
-        }
-
+        MarkSent(localPath, relative, state.IsPlaceholder, sent);
         return !alreadyThere;
     }
 
@@ -5464,7 +5109,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // then finds nothing.
             if (!wasPlaceholder && !_changes.IsPendingAt(localPath))
             {
-                _changes.Deleted(localPath, relative, sent.FileId, isDirectory: false, sent.SizeAndTime);
+                _changes.Deleted(localPath, relative, sent.FileId, isDirectory: false);
             }
         }
         else if (there != sent)

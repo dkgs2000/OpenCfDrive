@@ -505,11 +505,11 @@ The invariants below spell out how.
   folder's server path, under the name the drive has it by. For the same
   reason a delete is done with by what replaced the file only if that has
   exactly its name.
-- **Mock mode has only the file watcher, which reports a move between folders
-  as delete + create.** A file appearing elsewhere with the size and exact
-  write time the deleted one last had in sync (or the same file id) is the
-  same file moved, and becomes one server move instead of a delete and an
-  upload. A renamed item the server never had is sent under its new name.
+- **A file moved out of the drive and back in elsewhere is reported as a
+  delete and a new file.** A file appearing elsewhere with the file id of the
+  deleted one is the same file moved, and becomes one server move instead of a
+  delete and an upload. A renamed item the server never had is sent under its
+  new name.
 - **In-sync alone does not prove a file unchanged.** The platform clears
   in-sync on most writes, but not all: an append that starts on a page boundary
   (to a downloaded 4 KiB file, say) leaves it set. So, like other sync clients
@@ -796,11 +796,6 @@ The invariants below spell out how.
   - A file that comes to a kept folder later, from the server or moved in
     online-only, is downloaded by the next full run.
 
-Mock mode alone uses a recursive listing, to copy the server into its plain
-folder at startup. That listing only reports files, so ancestor directories are
-synthesised from file paths (`CloudSyncEngine.BuildNamespace`); directories the
-remote does report are kept.
-
 ## Detecting conflicts
 
 The rules are Nextcloud's, and OneDrive keeps both versions the same way. The
@@ -927,7 +922,7 @@ in between must not be thrown away, so the client notes the file's size and
 write time when it looks at it, and the step that replaces the file checks
 them again:
 
-- **Cloud mode:** the check and `CfUpdatePlaceholder` run through one handle
+- The check and `CfUpdatePlaceholder` run through one handle
   from `CfOpenFileWithOplock(EXCLUSIVE)`, which shares nothing. The platform
   gives none while another program has the file open (then the file is "in
   use" and a later run tries again). While it's held, another program's open
@@ -937,7 +932,6 @@ them again:
   the file is open elsewhere. The update's own USN check (`UpdateUsn`) can't
   serve: the platform refuses even the USN read just before the call, and
   Explorer states written on the file change it too.
-- **Mock mode:** the file is opened sharing nothing, checked, then written.
 - A file that changed meanwhile is left as it is and recorded as a local
   change again. The check before its upload then finds the server's newer
   version and keeps this one as a conflict copy too.
@@ -1079,8 +1073,7 @@ move exist on only some remotes, so they aren't used either.
 - A program that opens a file in the few milliseconds while the client works
   on it (makes it a placeholder, frees up its space) can get "being used by
   another process". Opening it again works. While a server change is put in
-  place, an open waits for those milliseconds instead (mock mode: it is
-  refused).
+  place, an open waits for those milliseconds instead.
 - **Only a remote's root is opened as an fs.** rclone opens a path given as
   the root of an fs by asking for it as a file first (WebDAV: a PROPFIND
   without a trailing slash). A server behind a TLS proxy can answer that with

@@ -10,7 +10,7 @@ elevated shell.
 - [What every run does](#what-every-run-does)
 - [Backend-agnostic by construction](#backend-agnostic-by-construction)
 - [Scenario matrix](#scenario-matrix)
-- [Cloud-only mount checks](#cloud-only-mount-checks)
+- [Mount checks](#mount-checks)
 - [Where runs keep their files](#where-runs-keep-their-files)
 - [Code coverage](#code-coverage)
   - [How the end-to-end suite is measured](#how-the-end-to-end-suite-is-measured)
@@ -58,16 +58,12 @@ a picture of each page there.
 ## End-to-end tests
 
 The end-to-end tests live in `scripts\tests`. All runs share one implementation
-(`E2E-Common.ps1`) and one scenario matrix (`E2E-Scenarios.ps1`). Runs differ in
-two ways:
+(`E2E-Common.ps1`) and one scenario matrix (`E2E-Scenarios.ps1`). Each run
+(`E2E-Run.ps1`) registers a real Cloud Files sync root with Explorer. Runs
+differ in the server: `-Backend webdav` (the default), `-Backend s3` (a plain
+S3 server with a bucket mapped to the drive), or one of those below.
 
-- **Mode:** a real Cloud Files sync root registered with Explorer
-  (`E2E-Run.ps1`), or the engine in mock mode over a plain folder
-  (`E2E-Run-Mock.ps1`).
-- **Backend:** `-Backend webdav` (the default) or `-Backend s3` (a plain S3
-  server with a bucket mapped to the drive).
-
-The server is rclone's own: `rclone serve webdav` or `rclone serve s3` over a
+For these two the server is rclone's own: `rclone serve webdav` or `rclone serve s3` over a
 folder in the run's temp folder, in a process of its own. It isn't the
 client's rclone. The client reaches it only over HTTP, through its own rclone,
 as it would any server.
@@ -81,17 +77,16 @@ way). The scenarios' own server-side rclone goes to the server itself. Its
 log is `proxy.log` in the run's temp folder.
 
 ```powershell
-.\scripts\tests\E2E-Run.ps1                  # cloud mode, WebDAV
-.\scripts\tests\E2E-Run.ps1 -Backend s3      # cloud mode, S3
-.\scripts\tests\E2E-Run.ps1 -Backend webdav-apache  # cloud mode, Apache in Docker
-.\scripts\tests\E2E-Run.ps1 -Backend sftp-openssh   # cloud mode, SFTP (OpenSSH) in Docker
-.\scripts\tests\E2E-Run-Mock.ps1             # mock mode, WebDAV (add -Backend s3 for S3)
+.\scripts\tests\E2E-Run.ps1                  # WebDAV
+.\scripts\tests\E2E-Run.ps1 -Backend s3      # S3
+.\scripts\tests\E2E-Run.ps1 -Backend webdav-apache  # Apache in Docker
+.\scripts\tests\E2E-Run.ps1 -Backend sftp-openssh   # SFTP (OpenSSH) in Docker
 .\scripts\tests\E2E-Run.ps1 -Only "S0*,C11"  # only some scenarios
 ```
 
 ### Against Apache
 
-`-Backend webdav-apache` (both modes) runs against Apache's own WebDAV server instead:
+`-Backend webdav-apache` runs against Apache's own WebDAV server instead:
 the official image, with its stock configuration and only what WebDAV and a
 login need added. It needs Docker, and the image has to be there already
 (`docker pull httpd:2.4`); a run downloads nothing. The container is paused for
@@ -104,7 +99,7 @@ Windows machines come with, since they can't run Linux containers.
 
 ### Against SFTP
 
-Two backends (both modes) run against an SFTP server in Docker. A run downloads
+Two backends run against an SFTP server in Docker. A run downloads
 nothing, so the image has to be there already:
 
 - **`-Backend sftp-openssh`:** OpenSSH from Ubuntu's packages, with the
@@ -128,7 +123,7 @@ Docker:
 
 ### Against a real server
 
-`-Backend remote -Remote "myremote:"` runs the cloud scenarios against an
+`-Backend remote -Remote "myremote:"` runs the scenarios against an
 rclone remote you already use, with your rclone config (`-RcloneConfig` picks
 another file). The config is only read. Nothing outside one new folder,
 `opencfdrive-e2e-<date>-<time>`, is touched, and that folder is deleted at
@@ -165,7 +160,7 @@ While it runs, a drive of yours on that remote shows the folder too.
 4. Runs the scenario matrix and prints a PASS / FAIL / SKIP table. Every
    scenario uses its own names, and all of them run even if some fail.
 5. Checks the service log markers, and that engine state stays outside the sync
-   root and off the server. In cloud mode it also checks that:
+   root and off the server. It also checks that:
    - unregistering and registering the folder again (which drops online-only
      placeholders but keeps the store) lists a folder from the server again
      when it's opened;
@@ -212,7 +207,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S44`, cloud mode only).** Another app changes the server.
+**Server side (`S01`–`S44`).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -269,22 +264,19 @@ Explorer does, and expects the local side to match:
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 
-Mock mode skips these. It's a test stand-in over a plain folder, with no way
-to know when a folder is opened, so it copies the server once at startup.
-
-**Client side (`C01`–`C36`, both modes unless noted).** A local action in the
+**Client side (`C01`–`C36`).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
 - edit a file never opened; save a file by replacing it, the same size and
   shorter
 - edit a downloaded file in place, as Notepad does, the same size, shorter
-  and longer: it's uploaded, and after Free up space (cloud mode) it opens
+  and longer: it's uploaded, and after Free up space it opens
   whole, not cut at its old size
 - delete a file; delete a folder with files
 - rename a file; move a file to another folder; rename a folder (files inside
   still open); rename a folder never opened and list it at once, as Explorer
-  can (cloud mode): it and the folder inside it show their files, and a file
+  can: it and the folder inside it show their files, and a file
   in it opens, before the rename has reached the server
 - move a file out of the drive, like the Recycle Bin does (a server delete)
 - save through a temp file that replaces the original
@@ -302,12 +294,11 @@ drive, after which the server is expected to match:
   uploaded
 - create an empty folder; create one and rename it right away (Explorer's New
   folder: only the final name reaches the server); create one, let a sync run
-  pass, then rename it (cloud
-  mode): the server has it under the new name; move a folder with files
-  and a subfolder in from outside the drive. On S3, which keeps no empty
-  folders, an empty folder stays here and is never taken for deleted
+  pass, then rename it: the server has it under the new name; move a folder
+  with files and a subfolder in from outside the drive. On S3, which keeps no
+  empty folders, an empty folder stays here and is never taken for deleted
 - folders and files with Arabic names, and a rename
-- offline (cloud mode): a delete and a rename made while the server can't be
+- offline: a delete and a rename made while the server can't be
   reached are kept and reach the server once it answers; nothing comes back
   meanwhile. An edit saved in place offline is uploaded once it answers
 - a folder once opened gets what the server changes from "sync now", also when
@@ -326,7 +317,7 @@ drive, after which the server is expected to match:
   on plain folders, also on a PC in use
 - a folder with subfolders, opened before, deleted as Explorer deletes (the
   shell's file operation, which does other than `Remove-Item`): gone here and
-  on the server, and it stays gone (C36, cloud mode). `FolderDeleteContractTests`
+  on the server, and it stays gone (C36). `FolderDeleteContractTests`
   has the other cases: flat, empty, never opened, with a downloaded or a
   read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
   earlier version, and renamed after a refused delete, with a restart in between
@@ -336,9 +327,9 @@ drive, after which the server is expected to match:
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one
-- Free up space on a file with an unsynced edit (cloud mode): it's uploaded
+- Free up space on a file with an unsynced edit: it's uploaded
   first, then freed, and opens whole again
-- what the app's icon shows (cloud mode), read the way the app reads it: the
+- what the app's icon shows, read the way the app reads it: the
   service's `watch` answer on its control pipe, a line at every change. While
   a new file is sent (the server paused mid-upload) the service reports it
   as sending, and once it's on the server, nothing left to do. Offline, an
@@ -359,7 +350,7 @@ up the time of each file it finds new or changed (a listing with times would
 pay a request per file, changed or not), and a conflict hashes the local file
 first (`Get-Budget -TimeLookups`, `-HashesLocal`).
 
-## Cloud-only mount checks
+## Mount checks
 
 `E2E-Run.ps1` also checks the mount itself:
 
@@ -379,7 +370,7 @@ file downloaded a moment after the read that downloaded it returns.
 
 ## Where runs keep their files
 
-The sync root defaults to `%TEMP%\opencfdrive-e2e[-mock][-s3]\drive` and is
+The sync root defaults to `%TEMP%\opencfdrive-e2e[-<backend>]\drive` and is
 removed at the end, so the tests never touch your own folders. Pass `-SyncRoot`
 to mount somewhere else, or `-KeepRegistration` to leave the mount in place.
 
@@ -387,11 +378,11 @@ Artifacts (the service log, rclone log and summary, and with `-Coverage` the
 coverage report) stay in that `%TEMP%` folder. The harness only stops rclone processes it started itself, matched by
 that folder, never another rclone running on the machine.
 
-On CI, the Test workflow runs the suite in all six combinations (cloud and mock,
-on WebDAV, S3 and Apache) and keeps each
+On CI, the Test workflow runs the suite on every server its `e2e` job names
+(`.github/workflows/test.yml`) and keeps each
 job's logs as an artifact (see [Development](development.md#ci-and-releases)).
 
-If the service, the mock or the unit tests' host crashes on CI, the job keeps a
+If the service or the unit tests' host crashes on CI, the job keeps a
 full dump of it (`scripts\tests\CI-CrashDumps.ps1`, through Windows Error
 Reporting's LocalDumps) with that build, as the `crash-dumps-<job>` artifact,
 and prints what Windows logged: the faulting module and exception code, and for
@@ -408,8 +399,8 @@ and no percentage fails CI. CI measures it for both kinds of tests:
   and branches. The job sums them up on the run's page and keeps the report
   (`coverage.cobertura.xml`) in its `unit-test-results` artifact.
 - **End-to-end suite:** Microsoft's `dotnet-coverage` counts the lines of the
-  service each of the four jobs runs. Each job keeps its report in its
-  `e2e-<mode>-<backend>-logs` artifact.
+  service each end-to-end job runs. Each job keeps its report in its
+  `e2e-<backend>-logs` artifact.
 
 The **Code coverage** job runs after the others and combines their reports on
 the run's page. For each assembly it shows the lines the unit tests run, the
@@ -423,11 +414,11 @@ To measure it yourself:
 ```powershell
 dotnet test .\OpenCfDrive.slnx --settings coverage.runsettings
 .\scripts\tests\Coverage-Summary.ps1
-.\scripts\tests\E2E-Run-Mock.ps1 -Coverage    # or E2E-Run.ps1 -Coverage
+.\scripts\tests\E2E-Run.ps1 -Coverage
 ```
 
 An end-to-end run with `-Coverage` prints its own summary at the end and
-leaves its report in its temp folder (`%TEMP%\opencfdrive-e2e-mock` above). To
+leaves its report in its temp folder (`%TEMP%\opencfdrive-e2e` above). To
 combine reports, name a group for each with `Name=`. Each group gets a column,
 and folders give their newest report:
 

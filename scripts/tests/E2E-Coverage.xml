@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Code coverage of the end-to-end suite (E2E-Run.ps1 and E2E-Run-Mock.ps1 with
-  -Coverage), measured by Microsoft's dotnet-coverage, the tool pinned in
+  Code coverage of the end-to-end suite (E2E-Run.ps1 with -Coverage),
+  measured by Microsoft's dotnet-coverage, the tool pinned in
   .config\dotnet-tools.json. The scripts instrument the service's own DLLs on
   disk and run a collector beside it (see E2E-Common.ps1). How to read the
   report is in docs/testing.md.

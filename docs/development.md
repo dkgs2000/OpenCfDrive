@@ -154,7 +154,6 @@ answer is one line of JSON.
 | `OpenCfDrive.Core` | Cloud Files interop, rclone clients, the sync engine, SQLite metadata, settings, the status channel and the updater |
 | `OpenCfDrive.App` | The app (`OpenCfDrive.exe`): settings and status behind a notification area icon. It starts and stops the service. |
 | `OpenCfDrive.Service` | The background service that registers and serves the sync root |
-| `OpenCfDrive.MockService` | Test host: the same engine in mock mode, over a plain folder |
 | `OpenCfDrive.Tests` | Unit and contract tests: interop layout, Cloud Files behaviour, SQLite, the rclone API |
 | `scripts\tests` | The end-to-end tests (see [Testing](testing.md)) |
 | `scripts\assets` | `Build-Icon.ps1`, which rebuilds the icons from `logo.svg` |
@@ -260,7 +259,7 @@ Two GitHub Actions workflows run on Windows runners:
 
 - **Test** (`.github/workflows/test.yml`) runs on every push to `main`, every
   pull request, and by hand. It runs the unit and contract tests, and the E2E
-  suite in all six combinations (cloud and mock mode, WebDAV, S3 and Apache), with the
+  suite on every server its `e2e` job names, one job each, with the
   servers as local processes. Each job keeps its logs and its code coverage
   report as an artifact, and a last job shows the coverage of all of them
   together on the run's page ([Testing](testing.md#code-coverage)). Every

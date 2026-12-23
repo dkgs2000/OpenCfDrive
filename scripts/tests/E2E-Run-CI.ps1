@@ -1,13 +1,12 @@
-# One end-to-end job of CI (.github/workflows/test.yml): a mode, and a backend
-# or one of the ways -Backend remote can run. Those run against a server this
-# script starts, which the suite treats as it does a user's own.
+# One end-to-end job of CI (.github/workflows/test.yml): a backend, or one of
+# the ways -Backend remote can run. Those run against a server this script
+# starts, which the suite treats as it does a user's own.
 #
 #   remote         the remote as it is
 #   remote-path    with -RemoteAsPath: the drive's remote has a path
 #   remote-chunks  with -ChunkSize: through rclone's chunker
 
 param(
-    [Parameter(Mandatory = $true)][ValidateSet("cloud", "mock")][string]$Mode,
     [Parameter(Mandatory = $true)][string]$Backend,
     [Parameter(Mandatory = $true)][string]$TempRoot,
     [string]$Only = "",
@@ -17,7 +16,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$run = Join-Path $PSScriptRoot $(if ($Mode -eq "cloud") { "E2E-Run.ps1" } else { "E2E-Run-Mock.ps1" })
+$run = Join-Path $PSScriptRoot "E2E-Run.ps1"
 $arguments = @{ Backend = $Backend; TempRoot = $TempRoot; Only = $Only; Coverage = $Coverage }
 if ($Backend -notlike "remote*") {
     & $run @arguments
