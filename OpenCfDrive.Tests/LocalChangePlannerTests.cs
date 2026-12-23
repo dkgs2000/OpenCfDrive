@@ -10,7 +10,6 @@ namespace OpenCfDrive.Tests;
 public class LocalChangePlannerTests
 {
     private static readonly string Root = Path.Combine(Path.GetPathRoot(Path.GetTempPath())!, "drive");
-    private static readonly DateTime Written = new(2026, 11, 4, 1, 2, 3, DateTimeKind.Utc);
 
     // Every change below is reported a second before the run plans it.
     private static readonly DateTimeOffset Now = new(2026, 11, 4, 2, 0, 0, TimeSpan.Zero);
@@ -22,15 +21,15 @@ public class LocalChangePlannerTests
         public HashSet<string> Hydrating { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> OwnWrites { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        public Drive File(string relative, long fileId = 0, long length = 1, DateTime? written = null)
+        public Drive File(string relative, long fileId = 0)
         {
-            _items[Local(relative)] = new LocalItem(false, fileId, length, written ?? Written);
+            _items[Local(relative)] = new LocalItem(false, fileId);
             return this;
         }
 
         public Drive Folder(string relative, long fileId = 0)
         {
-            _items[Local(relative)] = new LocalItem(true, fileId, 0, default);
+            _items[Local(relative)] = new LocalItem(true, fileId);
             return this;
         }
 
@@ -48,8 +47,8 @@ public class LocalChangePlannerTests
 
     private static LocalChange Changed(string relative) => new(0, LocalChangeKind.Changed, Local(relative));
 
-    private static LocalChange Deleted(string remotePath, long fileId = 0, (long, DateTime)? synced = null) =>
-        new(0, LocalChangeKind.Deleted, Local(remotePath.TrimEnd('/')), null, remotePath, fileId, remotePath.EndsWith('/'), synced);
+    private static LocalChange Deleted(string remotePath, long fileId = 0) =>
+        new(0, LocalChangeKind.Deleted, Local(remotePath.TrimEnd('/')), null, remotePath, fileId, remotePath.EndsWith('/'));
 
     private static LocalChange Renamed(string remotePath, string newRelative) =>
         new(0, LocalChangeKind.Renamed, Local(remotePath.TrimEnd('/')), Local(newRelative), remotePath, 0, remotePath.EndsWith('/'));
@@ -180,27 +179,27 @@ public class LocalChangePlannerTests
         Assert.Contains("was not renamed after all", Assert.Single(plan.Dropped).Reason);
     }
 
-    [Theory]
-    [InlineData(0L)]
-    [InlineData(7L)]
-    public void AMoveTheWatcherReportsAsDeleteAndCreate_IsOneMove(long fileId)
+    [Fact]
+    public void AMoveReportedAsDeleteAndCreate_IsOneMove()
     {
-        // Mock mode's C09: told by the file id, or else by size and write time.
+        // Moved out of the drive and back in elsewhere: told by the file id.
         var plan = LocalChangePlanner.Plan(
-            InOrder(Deleted("client/move-me.txt", fileId, synced: (7, Written)), Changed("docs/moved.txt")),
-            new Drive().File("docs/moved.txt", fileId, length: 7), Now);
+            InOrder(Deleted("client/move-me.txt", 7), Changed("docs/moved.txt")),
+            new Drive().File("docs/moved.txt", 7), Now);
 
         var move = Assert.Single(plan.Moves);
         Assert.Equal((Local("client/move-me.txt"), Local("docs/moved.txt")), (move.OldLocalPath, move.NewLocalPath));
         Assert.Empty(plan.Deletes);
     }
 
-    [Fact]
-    public void ADeleteAndAnUnrelatedNewFile_StayADeleteAndAnUpload()
+    [Theory]
+    [InlineData(7L, 9L)]
+    [InlineData(0L, 0L)] // neither id is known
+    public void ADeleteAndAnUnrelatedNewFile_StayADeleteAndAnUpload(long deletedId, long newId)
     {
         var plan = LocalChangePlanner.Plan(
-            InOrder(Deleted("old.txt", synced: (7, Written)), Changed("new.txt")),
-            new Drive().File("new.txt", length: 9), Now);
+            InOrder(Deleted("old.txt", deletedId), Changed("new.txt")),
+            new Drive().File("new.txt", newId), Now);
 
         Assert.Empty(plan.Moves);
         Assert.Equal(Local("old.txt"), Assert.Single(plan.Deletes).LocalPath);
@@ -316,7 +315,7 @@ public class LocalChangePlannerTests
         private long _seq;
 
         public LocalItem? Find(string localPath) =>
-            _drive.TryGetValue(localPath, out var node) ? new LocalItem(node.IsFolder, node.Id, node.Version, default) : null;
+            _drive.TryGetValue(localPath, out var node) ? new LocalItem(node.IsFolder, node.Id) : null;
 
         public string? NameOf(string localPath) => Path.GetFileName(_drive.Keys.FirstOrDefault(path => LocalChanges.Same(path, localPath)));
 

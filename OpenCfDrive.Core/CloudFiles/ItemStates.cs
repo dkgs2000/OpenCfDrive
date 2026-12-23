@@ -43,14 +43,12 @@ internal interface IItemStateWriter
 /// A conflict copy is told by its name (<see cref="ConflictCopies"/>) and is
 /// shown as one until it is renamed or deleted, across restarts too. A state
 /// that cannot be applied is logged once per path; it never fails a sync step.
-/// The files marked as not synced are counted too, for the app's icon, in
-/// mock mode as well (where nothing is shown).
+/// The files marked as not synced are counted too, for the app's icon.
 /// </summary>
 public sealed class ItemStates : IDisposable
 {
     private readonly IItemStateWriter _writer;
     private readonly Action<string>? _log;
-    private readonly bool _enabled;
 
     private readonly object _gate = new();
     private readonly Dictionary<string, ItemState?> _pending = new(StringComparer.OrdinalIgnoreCase);
@@ -63,16 +61,15 @@ public sealed class ItemStates : IDisposable
     private TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
-    public ItemStates(Action<string>? log = null, bool enabled = true)
-        : this(new ShellItemStateWriter(), log, enabled)
+    public ItemStates(Action<string>? log = null)
+        : this(new ShellItemStateWriter(), log)
     {
     }
 
-    internal ItemStates(IItemStateWriter writer, Action<string>? log = null, bool enabled = true)
+    internal ItemStates(IItemStateWriter writer, Action<string>? log = null)
     {
         _writer = writer;
         _log = log;
-        _enabled = enabled;
         _worker = Task.Run(RunAsync);
     }
 
@@ -178,7 +175,7 @@ public sealed class ItemStates : IDisposable
             FailingChanged?.Invoke();
         }
 
-        if (!Wanted(localPath))
+        if (_disposed)
         {
             return;
         }
@@ -190,8 +187,6 @@ public sealed class ItemStates : IDisposable
 
         Wake();
     }
-    private bool Wanted(string localPath) =>
-        _enabled && !_disposed && !string.IsNullOrEmpty(localPath);
 
     /// <summary>Must be called under <see cref="_gate"/>.</summary>
     private void Request(string localPath, ItemState? state)

@@ -1,9 +1,9 @@
 name: Test
 
-# Every kind of test: the unit and contract tests, and the end-to-end suite in
-# both modes (a real Cloud Files drive, and mock mode) on every server it has:
-# rclone's own WebDAV, S3 and SFTP (rclone serve), Apache's WebDAV, and OpenSSH.
-# And as against a user's own server (-Backend remote, cloud mode only), in each
+# Every kind of test: the unit and contract tests, and the end-to-end suite on
+# every server it has: rclone's own WebDAV, S3 and SFTP (rclone serve),
+# Apache's WebDAV, and OpenSSH.
+# And as against a user's own server (-Backend remote), in each
 # of its ways. The servers are local processes: Apache comes with the runner,
 # and OpenSSH runs on Ubuntu in WSL 1, since it cannot run Linux containers.
 # And the installers: both built (x64 and arm64), and the x64 one installed,
@@ -76,24 +76,18 @@ jobs:
           path: ${{ runner.temp }}/crash-dumps
 
   e2e:
-    name: E2E (${{ matrix.mode }}, ${{ matrix.backend }})
+    name: E2E (${{ matrix.backend }})
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [cloud, mock]
-        backend: [webdav, s3, webdav-apache, sftp-openssh, sftp-rclone]
-        include:
-          - { mode: cloud, backend: remote }
-          - { mode: cloud, backend: remote-path }
-          - { mode: cloud, backend: remote-chunks }
+        backend: [webdav, s3, webdav-apache, sftp-openssh, sftp-rclone, remote, remote-path, remote-chunks]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
 
       - name: Show the Cloud Files driver
-        if: matrix.mode == 'cloud'
         shell: powershell
         run: fltmc filters
 
@@ -116,13 +110,11 @@ jobs:
       # the volume at this time"), and the run had no drive. The unit tests'
       # drives, in %TEMP% on C:, never were. Not %TEMP% itself: on these
       # machines it is a short 8.3 path, and callbacks give the long one.
-      # A dump of the service (or the mock) if it crashes: it now and then
-      # dies without a word (scripts/tests/CI-CrashDumps.ps1).
+      # A dump of the service if it crashes: it now and then dies without a
+      # word (scripts/tests/CI-CrashDumps.ps1).
       - name: Keep crash dumps
         shell: powershell
-        run: |
-          .\scripts\tests\CI-CrashDumps.ps1 -Setup -Folder (Join-Path $env:RUNNER_TEMP "crash-dumps") `
-            -Program OpenCfDrive.Service.exe, OpenCfDrive.MockService.exe
+        run: .\scripts\tests\CI-CrashDumps.ps1 -Setup -Folder (Join-Path $env:RUNNER_TEMP "crash-dumps") -Program OpenCfDrive.Service.exe
 
       - name: Choose the folder
         shell: powershell
@@ -134,34 +126,31 @@ jobs:
       - name: Run
         shell: powershell
         env:
-          MODE: ${{ matrix.mode }}
           BACKEND: ${{ matrix.backend }}
           OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'webdav-apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
           OPENCFDRIVE_E2E_WSL: ${{ matrix.backend == 'sftp-openssh' && 'opencfdrive-openssh' || '' }}
           OPENCFDRIVE_E2E_RCLONE_SFTP: ${{ matrix.backend == 'sftp-rclone' && '1' || '' }}
-        run: .\scripts\tests\E2E-Run-CI.ps1 -Mode $env:MODE -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage
+        run: .\scripts\tests\E2E-Run-CI.ps1 -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage
 
       - name: Look for crashes
         id: crashes
         if: always()
         shell: powershell
-        run: |
-          .\scripts\tests\CI-CrashDumps.ps1 -Collect -Folder (Join-Path $env:RUNNER_TEMP "crash-dumps") `
-            -Build OpenCfDrive.Service\bin\Debug, OpenCfDrive.MockService\bin\Debug
+        run: .\scripts\tests\CI-CrashDumps.ps1 -Collect -Folder (Join-Path $env:RUNNER_TEMP "crash-dumps") -Build OpenCfDrive.Service\bin\Debug
 
       # Named apart from the logs: the coverage job takes e2e-* artifacts.
       - name: Keep the crash dumps
         if: always() && steps.crashes.outputs.found == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: crash-dumps-${{ matrix.mode }}-${{ matrix.backend }}
+          name: crash-dumps-${{ matrix.backend }}
           path: ${{ runner.temp }}/crash-dumps
 
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-${{ matrix.mode }}-${{ matrix.backend }}-logs
+          name: e2e-${{ matrix.backend }}-logs
           path: |
             ${{ env.E2E_ROOT }}/*.log
             ${{ env.E2E_ROOT }}/*.err

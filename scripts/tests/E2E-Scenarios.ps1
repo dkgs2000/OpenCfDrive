@@ -6,11 +6,10 @@
 #                    the client for the background sync run it makes every
 #                    30 s (Sync-Remote), lists the folder the way Explorer
 #                    does, and expects the local side to match the server
-#                    afterwards. Cloud mode only: mock mode never looks at the
-#                    server after startup.
+#                    afterwards.
 #   C## client side  A local action in the drive. The scenario expects the
 #                    server to match, checked through the separate rclone
-#                    process. Runs in both modes.
+#                    process.
 #
 # Every scenario also declares the most work the client may do for it
 # (-Budget: uploads, bytes downloaded, server renames and deletes). After it
@@ -29,8 +28,7 @@ $script:E2ERcloneLog = ""
 $script:E2EServiceProcess = $null
 
 # Files the client-side scenarios start from. They are on the server before
-# the service starts, so they exist in both modes (cloud: placeholders that
-# were never opened; mock: plain files).
+# the service starts: placeholders that were never opened.
 function Initialize-E2EScenarioFixtures {
     Set-RemoteFile "client/edit-me.txt" "edit-me-v1"
     Set-RemoteFile "client/same-size.txt" "aaaa"
@@ -393,7 +391,6 @@ function New-E2EScenario {
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][scriptblock]$Run,
         [hashtable]$Budget = @{},
-        [switch]$CloudOnly,
         # Takes the server offline (Suspend-E2EBackend): only a server the run
         # started can be, so it is skipped against a real one.
         [switch]$PausesServer,
@@ -405,7 +402,7 @@ function New-E2EScenario {
         [switch]$LoadsServer
     )
     [pscustomobject]@{
-        Id = $Id; Name = $Name; Run = $Run; Budget = $Budget; CloudOnly = [bool]$CloudOnly
+        Id = $Id; Name = $Name; Run = $Run; Budget = $Budget
         PausesServer = [bool]$PausesServer; SlowsServer = [bool]$SlowsServer; LoadsServer = [bool]$LoadsServer
     }
 }
@@ -533,25 +530,25 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
 function Get-E2EScenarios {
     @(
         # ---------------- server side -> client ----------------
-        New-E2EScenario "S01" "server adds a file" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S01" "server adds a file" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s01.txt" "s01"
             Wait-Local "" { Test-Local "s01.txt" } "s01.txt did not appear locally."
             Assert-Local "s01.txt" "s01"
             Assert-NoStateShown "s01.txt"
         }
-        New-E2EScenario "S02" "server adds a file in an existing folder" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S02" "server adds a file in an existing folder" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "docs/s02.txt" "s02"
             Wait-Local "docs" { Test-Local "docs/s02.txt" } "docs\s02.txt did not appear locally."
             Assert-Local "docs/s02.txt" "s02"
         }
-        New-E2EScenario "S03" "server adds nested folders with a file" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S03" "server adds nested folders with a file" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s03-dir/sub/s03.txt" "s03"
             Wait-Local "" { Test-Local "s03-dir" } "s03-dir did not appear locally."
             Wait-Local "s03-dir" { Test-Local "s03-dir/sub" } "s03-dir\sub did not appear locally."
             Wait-Local "s03-dir/sub" { Test-Local "s03-dir/sub/s03.txt" } "s03-dir\sub\s03.txt did not appear locally."
             Assert-Local "s03-dir/sub/s03.txt" "s03"
         }
-        New-E2EScenario "S04" "server updates a file that is downloaded" -Budget @{ DownloadBytes = 21 } -CloudOnly {
+        New-E2EScenario "S04" "server updates a file that is downloaded" -Budget @{ DownloadBytes = 21 } {
             Set-RemoteFile "s04.txt" "s04-v1"
             Wait-Local "" { Test-Local "s04.txt" } "s04.txt did not appear locally."
             Assert-Local "s04.txt" "s04-v1"
@@ -560,14 +557,14 @@ function Get-E2EScenarios {
             Assert-Local "s04.txt" "s04-version-two"
             Assert-NoStateShown "s04.txt"
         }
-        New-E2EScenario "S05" "server updates a file that was never opened" -Budget @{ DownloadBytes = 15 } -CloudOnly {
+        New-E2EScenario "S05" "server updates a file that was never opened" -Budget @{ DownloadBytes = 15 } {
             Set-RemoteFile "s05.txt" "s05-v1"
             Wait-Local "" { Test-Local "s05.txt" } "s05.txt did not appear locally."
             Set-RemoteFile "s05.txt" "s05-version-two"
             Wait-Local "" { (Get-LocalLength "s05.txt") -eq 15 } "s05.txt did not get the server's new size."
             Assert-Local "s05.txt" "s05-version-two"
         }
-        New-E2EScenario "S06" "server updates a file, same size (only the time changes)" -Budget @{ DownloadBytes = 16 } -CloudOnly {
+        New-E2EScenario "S06" "server updates a file, same size (only the time changes)" -Budget @{ DownloadBytes = 16 } {
             Set-RemoteFile "s06.txt" "s06-aaaa"
             Wait-Local "" { Test-Local "s06.txt" } "s06.txt did not appear locally."
             Assert-Local "s06.txt" "s06-aaaa"
@@ -575,20 +572,20 @@ function Get-E2EScenarios {
             Set-RemoteFile "s06.txt" "s06-bbbb"
             Wait-Local "" { (Read-Local "s06.txt") -eq "s06-bbbb" } "s06.txt still has the old content."
         }
-        New-E2EScenario "S07" "server deletes a file that was never opened" -Budget @{} -CloudOnly {
+        New-E2EScenario "S07" "server deletes a file that was never opened" -Budget @{} {
             Set-RemoteFile "s07.txt" "s07"
             Wait-Local "" { Test-Local "s07.txt" } "s07.txt did not appear locally."
             Remove-RemoteFile "s07.txt"
             Wait-Local "" { -not (Test-Local "s07.txt") } "s07.txt is still there locally."
         }
-        New-E2EScenario "S08" "server deletes a file that is downloaded" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S08" "server deletes a file that is downloaded" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s08.txt" "s08"
             Wait-Local "" { Test-Local "s08.txt" } "s08.txt did not appear locally."
             Assert-Local "s08.txt" "s08"
             Remove-RemoteFile "s08.txt"
             Wait-Local "" { -not (Test-Local "s08.txt") } "s08.txt is still there locally."
         }
-        New-E2EScenario "S09" "server deletes a folder with files" -Budget @{ DownloadBytes = 1 } -CloudOnly {
+        New-E2EScenario "S09" "server deletes a folder with files" -Budget @{ DownloadBytes = 1 } {
             Set-RemoteFile "s09-dir/a.txt" "a"
             Set-RemoteFile "s09-dir/b.txt" "b"
             Wait-Local "" { Test-Local "s09-dir" } "s09-dir did not appear locally."
@@ -597,14 +594,14 @@ function Get-E2EScenarios {
             Remove-RemoteFolder "s09-dir"
             Wait-Local "" { -not (Test-Local "s09-dir") } "s09-dir is still there locally."
         }
-        New-E2EScenario "S10" "server renames a file" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S10" "server renames a file" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s10-old.txt" "s10"
             Wait-Local "" { Test-Local "s10-old.txt" } "s10-old.txt did not appear locally."
             Move-RemoteFile "s10-old.txt" "s10-new.txt"
             Wait-Local "" { (-not (Test-Local "s10-old.txt")) -and (Test-Local "s10-new.txt") } "The rename did not reach the local side."
             Assert-Local "s10-new.txt" "s10"
         }
-        New-E2EScenario "S11" "server moves a file to another folder" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S11" "server moves a file to another folder" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s11.txt" "s11"
             Wait-Local "" { Test-Local "s11.txt" } "s11.txt did not appear locally."
             Move-RemoteFile "s11.txt" "docs/s11.txt"
@@ -612,7 +609,7 @@ function Get-E2EScenarios {
             Wait-Local "docs" { Test-Local "docs/s11.txt" } "docs\s11.txt did not appear locally."
             Assert-Local "docs/s11.txt" "s11"
         }
-        New-E2EScenario "S12" "server renames a folder" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S12" "server renames a folder" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s12-old/f.txt" "s12"
             Wait-Local "" { Test-Local "s12-old" } "s12-old did not appear locally."
             Wait-Local "s12-old" { Test-Local "s12-old/f.txt" } "s12-old\f.txt did not appear locally."
@@ -621,7 +618,7 @@ function Get-E2EScenarios {
             Wait-Local "s12-new" { Test-Local "s12-new/f.txt" } "s12-new\f.txt did not appear locally."
             Assert-Local "s12-new/f.txt" "s12"
         }
-        New-E2EScenario "S13" "server adds a 3 MB binary file" -Budget @{ DownloadBytes = 3MB } -CloudOnly {
+        New-E2EScenario "S13" "server adds a 3 MB binary file" -Budget @{ DownloadBytes = 3MB } {
             $bytes = New-RandomBytes (3 * 1024 * 1024) 13
             Set-RemoteBytes "s13.bin" $bytes
             Wait-Local "" { Test-Local "s13.bin" } "s13.bin did not appear locally."
@@ -630,7 +627,7 @@ function Get-E2EScenarios {
                 throw "s13.bin downloaded $($local.Length) bytes that differ from the server's $($bytes.Length)."
             }
         }
-        New-E2EScenario "S14" "server adds 40 files at once" -Budget @{ DownloadBytes = 6 } -CloudOnly {
+        New-E2EScenario "S14" "server adds 40 files at once" -Budget @{ DownloadBytes = 6 } {
             $staging = New-StagingDirectory
             1..40 | ForEach-Object { [System.IO.File]::WriteAllText((Join-Path $staging "f$_.txt"), "s14-$_") }
             Invoke-ServerRclone @("copy", $staging, (Join-RemoteFolder "s14-many")) | Out-Null
@@ -643,7 +640,7 @@ function Get-E2EScenarios {
         # version keeps the name, the local edit is kept beside it as a
         # conflict copy and uploaded as a file of its own (its two lookups,
         # plus the check that found the conflict).
-        New-E2EScenario "S15" "both sides edit the same file: both versions are kept" -Budget (Get-Budget @{ DownloadBytes = 33; Uploads = 1; Lookups = 3 } -TimeLookups 1 -HashesLocal) -CloudOnly {
+        New-E2EScenario "S15" "both sides edit the same file: both versions are kept" -Budget (Get-Budget @{ DownloadBytes = 33; Uploads = 1; Lookups = 3 } -TimeLookups 1 -HashesLocal) {
             Set-RemoteFile "s15.txt" "s15-server-v1"
             Wait-Local "" { Test-Local "s15.txt" } "s15.txt did not appear locally."
             Assert-Local "s15.txt" "s15-server-v1"
@@ -656,7 +653,7 @@ function Get-E2EScenarios {
             Assert-RemoteText "s15.txt" "s15-server-v2-longer"
         }
         # Nextcloud restores it: the edit is the only copy left.
-        New-E2EScenario "S16" "server deletes a file that has an unsynced local edit: the edit is kept and uploaded again" -Budget (Get-Budget @{ DownloadBytes = 6; Uploads = 1; Lookups = 2 } -TimeLookups 1) -CloudOnly {
+        New-E2EScenario "S16" "server deletes a file that has an unsynced local edit: the edit is kept and uploaded again" -Budget (Get-Budget @{ DownloadBytes = 6; Uploads = 1; Lookups = 2 } -TimeLookups 1) {
             Set-RemoteFile "s16.txt" "s16-v1"
             Wait-Local "" { Test-Local "s16.txt" } "s16.txt did not appear locally."
             Assert-Local "s16.txt" "s16-v1"
@@ -666,7 +663,7 @@ function Get-E2EScenarios {
             Sync-Remote
             Assert-Local "s16.txt" "s16-local-edit"
         }
-        New-E2EScenario "S17" "client pins a 300 MB server file (Always keep on this device)" -Budget @{ DownloadBytes = 300MB + 1234 } -CloudOnly {
+        New-E2EScenario "S17" "client pins a 300 MB server file (Always keep on this device)" -Budget @{ DownloadBytes = 300MB + 1234 } {
             # Pinning asks for the whole file in one request. It is larger
             # than the service may buffer, so it only works if the bytes are
             # handed over in chunks. The odd size gives an unaligned last chunk.
@@ -710,7 +707,7 @@ function Get-E2EScenarios {
         # drive offline; from then on, as in Nextcloud and OneDrive, folders
         # show what is local at once. Using the drive checks the server again,
         # so back online opening it lists it.
-        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is empty, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -CloudOnly -PausesServer {
+        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is empty, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -PausesServer {
             Set-RemoteFile "s18-seen/cached.txt" "seen"
             Set-RemoteFile "s18-unseen/later.txt" "later"
             Wait-Local "" { (Test-Local "s18-seen") -and (Test-Local "s18-unseen") } "s18-seen and s18-unseen did not appear locally."
@@ -740,7 +737,7 @@ function Get-E2EScenarios {
             Assert-Local "s18-unseen/later.txt" "later"
         }
         # Nextcloud keeps the edited file, and its folder, and uploads it again.
-        New-E2EScenario "S19" "server deletes a folder while a file in it has an unsynced local edit: that file stays and goes back, the rest goes" -Budget (Get-Budget @{ DownloadBytes = 6; Uploads = 1; Lookups = 2 } -TimeLookups 1) -CloudOnly {
+        New-E2EScenario "S19" "server deletes a folder while a file in it has an unsynced local edit: that file stays and goes back, the rest goes" -Budget (Get-Budget @{ DownloadBytes = 6; Uploads = 1; Lookups = 2 } -TimeLookups 1) {
             Set-RemoteFile "s19-dir/edited.txt" "s19-v1"
             Set-RemoteFile "s19-dir/other.txt" "other"
             Wait-Local "" { Test-Local "s19-dir" } "s19-dir did not appear locally."
@@ -755,7 +752,7 @@ function Get-E2EScenarios {
         }
         # A delete here does not throw away a change the server made since
         # this client last saw the file: that version comes back instead.
-        New-E2EScenario "S20" "client deletes a file the server changed meanwhile: the server's version comes back" -Budget (Get-Budget @{ DownloadBytes = 15; Lookups = 1 } -TimeLookups 2) -CloudOnly {
+        New-E2EScenario "S20" "client deletes a file the server changed meanwhile: the server's version comes back" -Budget (Get-Budget @{ DownloadBytes = 15; Lookups = 1 } -TimeLookups 2) {
             Set-RemoteFile "s20.txt" "s20-v1"
             Wait-Local "" { Test-Local "s20.txt" } "s20.txt did not appear locally."
             Set-RemoteFile "s20.txt" "s20-version-two"
@@ -767,7 +764,7 @@ function Get-E2EScenarios {
         # The same new path on both sides, different files (Nextcloud's
         # new/new conflict): the server's file keeps the name, this PC's is
         # kept as a conflict copy and uploaded.
-        New-E2EScenario "S21" "client and server add different files at the same new path: both are kept" -Budget (Get-Budget @{ DownloadBytes = 10; Uploads = 1; Lookups = 3 } -HashesLocal) -CloudOnly {
+        New-E2EScenario "S21" "client and server add different files at the same new path: both are kept" -Budget (Get-Budget @{ DownloadBytes = 10; Uploads = 1; Lookups = 3 } -HashesLocal) {
             Set-RemoteFile "s21.txt" "s21-server"
             Write-Local "s21.txt" "s21-local"
             Wait-Local "" { (Read-Local "s21.txt") -eq "s21-server" } "s21.txt did not take the server's file."
@@ -779,7 +776,7 @@ function Get-E2EScenarios {
         # A folder Windows has listed stays fully populated: Explorer shows it
         # as available, not with the cloud icon, and the background sync
         # keeps it current.
-        New-E2EScenario "S22" "a folder once listed shows as available, not online-only, and gets what the server adds" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S22" "a folder once listed shows as available, not online-only, and gets what the server adds" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s22-dir/f.txt" "s22"
             Wait-Local "" { Test-Local "s22-dir" } "s22-dir did not appear locally."
             if (-not (Test-OnlineOnlyFolder "s22-dir")) { throw "s22-dir shows as available before it was ever listed." }
@@ -793,7 +790,7 @@ function Get-E2EScenarios {
             Wait-Local "s22-dir" { Test-Local "s22-dir/g.txt" } "s22-dir\g.txt, added on the server later, did not appear."
             if (Test-OnlineOnlyFolder "s22-dir") { throw "s22-dir went back to online-only." }
         }
-        New-E2EScenario "S23" "server adds and renames files with Arabic names" -Budget @{ DownloadBytes = 20 } -CloudOnly {
+        New-E2EScenario "S23" "server adds and renames files with Arabic names" -Budget @{ DownloadBytes = 20 } {
             $folder = "s23-" + (Get-ArabicName 0x0645, 0x062C, 0x0644, 0x062F)          # "folder"
             $file = (Get-ArabicName 0x062A, 0x0642, 0x0631, 0x064A, 0x0631) + ".txt"     # "report"
             $renamed = (Get-ArabicName 0x0645, 0x0644, 0x0641) + ".txt"                 # "file"
@@ -809,7 +806,7 @@ function Get-E2EScenarios {
         # S15 and S16 with the edit saved in place (Edit-Local), as Notepad
         # does: the file is still a placeholder, not a plain file, when the
         # server's change meets it.
-        New-E2EScenario "S24" "both sides edit the same file, the local edit saved in place: both versions are kept" -Budget (Get-Budget @{ DownloadBytes = 33; Uploads = 1; Lookups = 3 } -TimeLookups 1 -HashesLocal) -CloudOnly {
+        New-E2EScenario "S24" "both sides edit the same file, the local edit saved in place: both versions are kept" -Budget (Get-Budget @{ DownloadBytes = 33; Uploads = 1; Lookups = 3 } -TimeLookups 1 -HashesLocal) {
             Set-RemoteFile "s24.txt" "s24-server-v1"
             Wait-Local "" { Test-Local "s24.txt" } "s24.txt did not appear locally."
             Assert-Local "s24.txt" "s24-server-v1"
@@ -821,7 +818,7 @@ function Get-E2EScenarios {
             Assert-RemoteText $copy "s24-local-edit"
             Assert-RemoteText "s24.txt" "s24-server-v2-longer"
         }
-        New-E2EScenario "S25" "server deletes a file with an unsynced edit saved in place: the edit is uploaded again, and opens whole after Free up space" -Budget (Get-Budget @{ DownloadBytes = 20; Uploads = 1; Lookups = 2 } -TimeLookups 1) -CloudOnly {
+        New-E2EScenario "S25" "server deletes a file with an unsynced edit saved in place: the edit is uploaded again, and opens whole after Free up space" -Budget (Get-Budget @{ DownloadBytes = 20; Uploads = 1; Lookups = 2 } -TimeLookups 1) {
             Set-RemoteFile "s25.txt" "s25-v1"
             Wait-Local "" { Test-Local "s25.txt" } "s25.txt did not appear locally."
             Assert-Local "s25.txt" "s25-v1"
@@ -837,7 +834,7 @@ function Get-E2EScenarios {
         # the others the edit is kept as a conflict copy, which is safe.
         New-E2EScenario "S26" "both sides make the same edit: no conflict copy where the server keeps hashes" -Budget $(
             if (Test-ServerHasHashes) { @{ DownloadBytes = 6; Lookups = 3; LocalHashes = 1 } }
-            else { @{ DownloadBytes = 6; Uploads = 1; Lookups = 3 } }) -CloudOnly {
+            else { @{ DownloadBytes = 6; Uploads = 1; Lookups = 3 } }) {
             Set-RemoteFile "s26.txt" "s26-v1"
             Wait-Local "" { Test-Local "s26.txt" } "s26.txt did not appear locally."
             Assert-Local "s26.txt" "s26-v1"
@@ -857,7 +854,7 @@ function Get-E2EScenarios {
         # not changed the file: where the remote keeps hashes it stays here.
         # Elsewhere only the new time can tell, and the file goes online-only.
         New-E2EScenario "S27" "server writes a file again with the same content: still local where the server keeps hashes" -Budget $(
-            if (Test-ServerHasHashes) { @{ DownloadBytes = 8 } } else { @{ DownloadBytes = 16 } }) -CloudOnly {
+            if (Test-ServerHasHashes) { @{ DownloadBytes = 8 } } else { @{ DownloadBytes = 16 } }) {
             Set-RemoteFile "s27.txt" "s27-same"
             Wait-Local "" { Test-Local "s27.txt" } "s27.txt did not appear locally."
             Assert-Local "s27.txt" "s27-same"
@@ -868,7 +865,7 @@ function Get-E2EScenarios {
         # On S3 a listing with times costs one request per file (a HEAD).
         # A folder listed before is listed without them: its unchanged files
         # are told by their MD5, so a sync run asks none of them anything.
-        New-E2EScenario "S28" "a sync run of a folder listed before asks no unchanged file for its time" -Budget @{ DownloadBytes = 1 } -CloudOnly {
+        New-E2EScenario "S28" "a sync run of a folder listed before asks no unchanged file for its time" -Budget @{ DownloadBytes = 1 } {
             Set-RemoteFile "s28-dir/a.txt" "a"
             Set-RemoteFile "s28-dir/b.txt" "b"
             Set-RemoteFile "s28-dir/c.txt" "c"
@@ -886,7 +883,7 @@ function Get-E2EScenarios {
 
         # A folder nobody ever opened stays online-only: no sync run lists it,
         # and opening it for the first time lists it from the server.
-        New-E2EScenario "S29" "a folder never opened is not listed by sync runs, then listed when it is opened" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S29" "a folder never opened is not listed by sync runs, then listed when it is opened" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s29-dir/f.txt" "s29"
             # Do not probe the directory with Test-Path/Get-Item before the
             # listing check: Cloud Files may interpret that probe as opening
@@ -906,7 +903,7 @@ function Get-E2EScenarios {
 
         # A folder holding a downloaded file is listed every run, so a server
         # change reaches it without waiting for the folder to be opened again.
-        New-E2EScenario "S30" "a downloaded-file folder still gets a server change from a sync run" -Budget @{ DownloadBytes = 9 } -CloudOnly {
+        New-E2EScenario "S30" "a downloaded-file folder still gets a server change from a sync run" -Budget @{ DownloadBytes = 9 } {
             Set-RemoteFile "s30-dir/f.txt" "s30"
             Wait-Local "" { Test-Local "s30-dir" } "s30-dir did not appear locally."
             Wait-Local "s30-dir" { Test-Local "s30-dir/f.txt" } "s30-dir\f.txt did not appear locally."
@@ -919,7 +916,7 @@ function Get-E2EScenarios {
 
         # Offline, a folder listed before shows its local files at once and a
         # new file made there reaches the server once it answers.
-        New-E2EScenario "S31" "offline: a listed folder opens with its files and a new file made there is uploaded" -Budget @{ DownloadBytes = 3; Uploads = 1 } -CloudOnly -PausesServer {
+        New-E2EScenario "S31" "offline: a listed folder opens with its files and a new file made there is uploaded" -Budget @{ DownloadBytes = 3; Uploads = 1 } -PausesServer {
             Set-RemoteFile "s31-dir/f.txt" "s31"
             Wait-Local "" { Test-Local "s31-dir" } "s31-dir did not appear locally."
             Wait-Local "s31-dir" { Test-Local "s31-dir/f.txt" } "s31-dir\f.txt did not appear locally."
@@ -951,7 +948,7 @@ function Get-E2EScenarios {
 
         # A folder opened once is not re-listed on every sync run (a run may
         # mark it to be listed when next opened), and keeps its files.
-        New-E2EScenario "S32" "a folder opened once is not re-listed by sync runs and keeps its files" -Budget @{ DownloadBytes = 3 } -CloudOnly {
+        New-E2EScenario "S32" "a folder opened once is not re-listed by sync runs and keeps its files" -Budget @{ DownloadBytes = 3 } {
             Set-RemoteFile "s32-dir/f.txt" "s32"
             Wait-Local "" { Test-Local "s32-dir" } "s32-dir did not appear locally."
             Wait-Local "s32-dir" { Test-Local "s32-dir/f.txt" } "s32-dir\f.txt did not appear locally."
@@ -966,7 +963,7 @@ function Get-E2EScenarios {
         # An offline edit is shown as "Waiting to upload" until it reaches the
         # server, then the state is cleared. Sync root state is a custom item
         # property the shell reports (Change 3).
-        New-E2EScenario "S33" "offline: an edit shows 'waiting to upload' until uploaded, then clears" -Budget @{ DownloadBytes = 3; Uploads = 1 } -CloudOnly -PausesServer {
+        New-E2EScenario "S33" "offline: an edit shows 'waiting to upload' until uploaded, then clears" -Budget @{ DownloadBytes = 3; Uploads = 1 } -PausesServer {
             Set-RemoteFile "s33.txt" "s33"
             Wait-Local "" { Test-Local "s33.txt" } "s33.txt did not appear locally."
             Assert-Local "s33.txt" "s33"
@@ -1007,7 +1004,7 @@ function Get-E2EScenarios {
 
         # A conflict copy is marked "Conflict copy" in the shell. The server's
         # version keeps the name; this PC's edit is kept beside it and uploaded.
-        New-E2EScenario "S34" "a conflict copy is marked 'conflict copy'" -Budget (Get-Budget @{ DownloadBytes = 15; Uploads = 1 } -HashesLocal) -CloudOnly {
+        New-E2EScenario "S34" "a conflict copy is marked 'conflict copy'" -Budget (Get-Budget @{ DownloadBytes = 15; Uploads = 1 } -HashesLocal) {
             Set-RemoteFile "s34.txt" "s34-server-v1"
             Wait-Local "" { Test-Local "s34.txt" } "s34.txt did not appear locally."
             Assert-Local "s34.txt" "s34-server-v1"
@@ -1041,7 +1038,7 @@ function Get-E2EScenarios {
         # A folder holding nothing local is not listed by sync runs: a run
         # marks it to be listed when it is next opened, and opening it shows
         # what changed on the server meanwhile.
-        New-E2EScenario "S35" "an online-only folder is marked by a sync run, and opening it shows the server's change" -Budget @{ DownloadBytes = 15 } -CloudOnly {
+        New-E2EScenario "S35" "an online-only folder is marked by a sync run, and opening it shows the server's change" -Budget @{ DownloadBytes = 15 } {
             Set-RemoteFile "s35-dir/f.txt" "s35-v1"
             Wait-Local "" { Test-Local "s35-dir" } "s35-dir did not appear locally."
             Wait-Local "s35-dir" { Test-Local "s35-dir/f.txt" } "s35-dir\f.txt did not appear locally."
@@ -1062,7 +1059,7 @@ function Get-E2EScenarios {
         # about at every scheduled run once its listing has come back the
         # same: on a server without folder ETags that would be a request per
         # such folder every 30 s for good. "Sync now" asks about it at once.
-        New-E2EScenario "S36" "a scheduled sync run does not list again a downloaded-file folder that did not change; sync now does" -Budget @{ DownloadBytes = 21 } -CloudOnly {
+        New-E2EScenario "S36" "a scheduled sync run does not list again a downloaded-file folder that did not change; sync now does" -Budget @{ DownloadBytes = 21 } {
             Set-RemoteFile "s36-dir/f.txt" "s36-v1"
             Wait-Local "" { Test-Local "s36-dir" } "s36-dir did not appear locally."
             Wait-Local "s36-dir" { Test-Local "s36-dir/f.txt" } "s36-dir\f.txt did not appear locally."
@@ -1096,7 +1093,7 @@ function Get-E2EScenarios {
         # is opened too: a big folder opens as fast as its listing. Its files
         # show the time of that listing instead (never 1970, a placeholder
         # made without a time). Other servers give their times for free.
-        New-E2EScenario "S40" "opening a folder for the first time asks none of its files for its time" -Budget @{} -CloudOnly {
+        New-E2EScenario "S40" "opening a folder for the first time asks none of its files for its time" -Budget @{} {
             Set-RemoteFile "s40-dir/a.txt" "a"
             Set-RemoteFile "s40-dir/b.txt" "b"
             Set-RemoteFile "s40-dir/c.txt" "c"
@@ -1114,7 +1111,7 @@ function Get-E2EScenarios {
         # "Always keep on this device": the server's new version replaces the
         # old one only once it is here, and nothing has to open the file for
         # it. What the server adds to a kept folder is downloaded as well.
-        New-E2EScenario "S41" "server updates a file that is always kept on this device, and adds one to a kept folder" -Budget (Get-Budget @{ DownloadBytes = 34 } -HashesLocal) -CloudOnly {
+        New-E2EScenario "S41" "server updates a file that is always kept on this device, and adds one to a kept folder" -Budget (Get-Budget @{ DownloadBytes = 34 } -HashesLocal) {
             Set-RemoteFile "s41-dir/kept.txt" "s41-v1"
             Wait-Local "" { Test-Local "s41-dir" } "s41-dir did not appear locally."
             Wait-Local "s41-dir" { Test-Local "s41-dir/kept.txt" } "s41-dir\kept.txt did not appear locally."
@@ -1143,7 +1140,7 @@ function Get-E2EScenarios {
 
         # No sync run in this one: the folder holds a downloaded file, so
         # opening it has Windows ask for nothing either.
-        New-E2EScenario "S42" "a folder open in Explorer shows what the server adds, after F5" -Budget @{ DownloadBytes = 6 } -CloudOnly {
+        New-E2EScenario "S42" "a folder open in Explorer shows what the server adds, after F5" -Budget @{ DownloadBytes = 6 } {
             Set-RemoteFile "s42-dir/here.txt" "s42-v1"
             Wait-Local "" { Test-Local "s42-dir" } "s42-dir did not appear locally."
             Assert-Local "s42-dir/here.txt" "s42-v1"
@@ -1179,7 +1176,7 @@ function Get-E2EScenarios {
         # it is next opened, and nothing here opens it: only the download can
         # find the change. A sync run after the reads sends nothing back and
         # keeps no conflict copy: neither file was edited here.
-        New-E2EScenario "S43" "a file changed on the server is read whole at its new size, and an edit of it is no conflict" -Budget @{ DownloadBytes = 43; Uploads = 1 } -CloudOnly {
+        New-E2EScenario "S43" "a file changed on the server is read whole at its new size, and an edit of it is no conflict" -Budget @{ DownloadBytes = 43; Uploads = 1 } {
             Set-RemoteFile "s43-dir/grows.txt" "s43-v1"
             Set-RemoteFile "s43-dir/same.txt" "s43-same-v1"
             Wait-Local "" { Test-Local "s43-dir" } "s43-dir did not appear locally."
@@ -1277,7 +1274,7 @@ function Get-E2EScenarios {
             Move-Item -LiteralPath (Get-LocalPath "client/safe-save.txt.tmp") -Destination (Get-LocalPath "client/safe-save.txt") -Force
             Assert-RemoteText "client/safe-save.txt" "safe-save-v2"
             # A sync run sends every local change reported before it.
-            if ($script:E2EIsCloud) { Sync-Remote } else { Wait-ServiceQuiet }
+            Sync-Remote
             if (Test-RemoteItem "client/safe-save.txt.tmp") { throw "The temp file was left on the server." }
         }
         New-E2EScenario "C14" "client copies a file in from outside the drive" -Budget @{ Uploads = 1; Lookups = 2 } {
@@ -1313,8 +1310,7 @@ function Get-E2EScenarios {
         # new version first, and be taken as an edit of it: S43.)
         # The wait reads only the file's size, through its folder: a read of
         # the file at the moment the client puts the server's version in
-        # place makes that fail ("in use by another process"), and in mock
-        # mode nothing tries it again.
+        # place makes that fail ("in use by another process").
         New-E2EScenario "C18" "the server changes a file that is open locally, then it is saved: both versions are kept" -Budget (Get-Budget @{ DownloadBytes = 29; Uploads = 1; Lookups = 3 } -HashesLocal) {
             Wait-Local "client" { Test-Local "client/conflict.txt" } "client\conflict.txt did not appear locally."
             $c18File = Get-LocalPath "client/conflict.txt"
@@ -1397,7 +1393,7 @@ function Get-E2EScenarios {
         # Offline the way a lost network is (see S18). A sync run finds the
         # server gone, then a delete and a rename made here are kept, in the
         # order made, and sent once it answers; nothing comes back meanwhile.
-        New-E2EScenario "C24" "offline: the client deletes and renames files; both reach the server once it answers" -Budget @{ ServerDeletes = 1; ServerRenames = 1; DownloadBytes = 14; Lookups = 2 } -CloudOnly -PausesServer {
+        New-E2EScenario "C24" "offline: the client deletes and renames files; both reach the server once it answers" -Budget @{ ServerDeletes = 1; ServerRenames = 1; DownloadBytes = 14; Lookups = 2 } -PausesServer {
             Wait-Local "client" { (Test-Local "client/offline-delete.txt") -and (Test-Local "client/offline-rename.txt") } "The offline fixtures did not appear locally."
             Suspend-E2EBackend
             try {
@@ -1422,7 +1418,7 @@ function Get-E2EScenarios {
         # Never the only copy of a change: OneDrive uploads it first, then frees it.
         # Opened again, it comes back whole: the edit grew it in place, and the
         # platform's record of its size is the one the download fills.
-        New-E2EScenario "C25" "free up space on a file with an unsynced edit: it is uploaded first, then freed, and opens whole" -Budget @{ DownloadBytes = 47; Uploads = 1; Lookups = 2 } -CloudOnly {
+        New-E2EScenario "C25" "free up space on a file with an unsynced edit: it is uploaded first, then freed, and opens whole" -Budget @{ DownloadBytes = 47; Uploads = 1; Lookups = 2 } {
             $path = Get-LocalPath "client/free-after-upload.txt"
             Assert-Local "client/free-after-upload.txt" "free-after-upload-v1"
             [System.IO.File]::AppendAllText($path, "-edited")
@@ -1458,23 +1454,23 @@ function Get-E2EScenarios {
             Assert-Local "client/edit-same.txt" "same-v1"
             Edit-Local "client/edit-same.txt" "same-v2"
             Assert-RemoteText "client/edit-same.txt" "same-v2"
-            if ($script:E2EIsCloud) { Assert-FreedAndOpened "client/edit-same.txt" "same-v2" }
+            Assert-FreedAndOpened "client/edit-same.txt" "same-v2"
         }
         New-E2EScenario "C28" "client edits a downloaded file in place, shorter: it is uploaded, and opens whole after Free up space" -Budget @{ DownloadBytes = 28; Uploads = 1; Lookups = 2 } {
             Assert-Local "client/edit-shorter.txt" "edit-shorter-original"
             Edit-Local "client/edit-shorter.txt" "shorter"
             Assert-RemoteText "client/edit-shorter.txt" "shorter"
-            if ($script:E2EIsCloud) { Assert-FreedAndOpened "client/edit-shorter.txt" "shorter" }
+            Assert-FreedAndOpened "client/edit-shorter.txt" "shorter"
         }
         New-E2EScenario "C29" "client edits a downloaded file in place, longer: it is uploaded, and opens whole after Free up space" -Budget @{ DownloadBytes = 23; Uploads = 1; Lookups = 2 } {
             Assert-Local "client/edit-longer.txt" "grow-v1"
             Edit-Local "client/edit-longer.txt" "grow-v1-and-more"
             Assert-RemoteText "client/edit-longer.txt" "grow-v1-and-more"
-            if ($script:E2EIsCloud) { Assert-FreedAndOpened "client/edit-longer.txt" "grow-v1-and-more" }
+            Assert-FreedAndOpened "client/edit-longer.txt" "grow-v1-and-more"
         }
         # Offline the way a lost network is (see S18): the edit waits, as in
         # Nextcloud and OneDrive, and is uploaded once the server answers.
-        New-E2EScenario "C30" "offline: the client edits a file in place; it is uploaded once the server answers" -Budget @{ DownloadBytes = 15; Uploads = 1; Lookups = 2 } -CloudOnly -PausesServer {
+        New-E2EScenario "C30" "offline: the client edits a file in place; it is uploaded once the server answers" -Budget @{ DownloadBytes = 15; Uploads = 1; Lookups = 2 } -PausesServer {
             Assert-Local "client/offline-edit.txt" "offline-edit-v1"
             Suspend-E2EBackend
             try {
@@ -1495,7 +1491,7 @@ function Get-E2EScenarios {
         # the rename has reached the server. Listed from where the server
         # still has it, the folder and the one inside it show their files;
         # answered with nothing, they would stay empty (CI's C11 failure).
-        New-E2EScenario "C31" "client renames a folder never opened and lists it at once, as Explorer can: its files are there" -Budget @{ ServerRenames = 1; ServerDeletes = 1; DownloadBytes = 2 } -CloudOnly {
+        New-E2EScenario "C31" "client renames a folder never opened and lists it at once, as Explorer can: its files are there" -Budget @{ ServerRenames = 1; ServerDeletes = 1; DownloadBytes = 2 } {
             Rename-Item -LiteralPath (Get-LocalPath "client-folder-listed") -NewName "client-folder-listed-renamed"
             $names = @(Get-ChildItem -LiteralPath (Get-LocalPath "client-folder-listed-renamed") -Force | ForEach-Object { $_.Name })
             $inside = @(Get-ChildItem -LiteralPath (Get-LocalPath "client-folder-listed-renamed/sub") -Force | ForEach-Object { $_.Name })
@@ -1517,7 +1513,7 @@ function Get-E2EScenarios {
         # sync run in between marks it to be listed from the server when next
         # opened (it holds nothing local). The rename must still reach the
         # server as a rename, not delete the folder there first.
-        New-E2EScenario "C32" "client creates a folder, a sync run passes, then it is renamed: the server has it under the new name" -Budget @{ ServerFolders = 1; ServerRenames = 1; ServerDeletes = 1 } -CloudOnly {
+        New-E2EScenario "C32" "client creates a folder, a sync run passes, then it is renamed: the server has it under the new name" -Budget @{ ServerFolders = 1; ServerRenames = 1; ServerDeletes = 1 } {
             New-Item -ItemType Directory -Path (Get-LocalPath "c32-New folder") | Out-Null
             if (Test-ServerKeepsEmptyFolders) {
                 Wait-Remote { Test-RemoteItem "c32-New folder" } "c32-New folder did not reach the server."
@@ -1541,7 +1537,7 @@ function Get-E2EScenarios {
         # as it happens ("watch" on its control pipe): syncing while a change
         # is on its way, up to date once it is there. The server is paused
         # while the file is sent, so the upload is caught under way.
-        New-E2EScenario "C33" "while a new file is sent the service reports it as sending, then nothing left to do" -Budget @{ Uploads = 1; Lookups = 2 } -CloudOnly -PausesServer {
+        New-E2EScenario "C33" "while a new file is sent the service reports it as sending, then nothing left to do" -Budget @{ Uploads = 1; Lookups = 2 } -PausesServer {
             Suspend-E2EBackend
             try {
                 Write-Local "c33.txt" "c33"
@@ -1556,7 +1552,7 @@ function Get-E2EScenarios {
                 $pulse.State -eq "Syncing" -and $pulse.Activity.Sending -eq 0 -and $pulse.Activity.Waiting -eq 0 -and $pulse.Activity.Downloading -eq 0
             } "The service still reports activity after c33.txt reached the server." | Out-Null
         }
-        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 5; ServerFolders = 1 } -CloudOnly {
+        New-E2EScenario "C34" "the service lists the files lately sent, newest first" -Budget @{ Uploads = 2; Lookups = 5; ServerFolders = 1 } {
             New-Item -ItemType Directory -Path (Get-LocalPath "c34-folder") | Out-Null
             Write-Local "c34-folder\first.txt" "first"
             Assert-RemoteText "c34-folder/first.txt" "first"
@@ -1596,7 +1592,7 @@ function Get-E2EScenarios {
         # once the listing has gone 10 s without an answer. The server answers
         # the check, so the listing is waited for: the folder opens with its
         # files, and the drive stays online.
-        New-E2EScenario "S37" "the server is slow to list a folder (past 10 s): it is checked, answers, and the folder opens with its files" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -CloudOnly -SlowsServer {
+        New-E2EScenario "S37" "the server is slow to list a folder (past 10 s): it is checked, answers, and the folder opens with its files" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
             Set-RemoteFile "s37-slow/a.txt" "a"
             Set-RemoteFile "s37-slow/b.txt" "b"
             Wait-Local "" { Test-Local "s37-slow" } "s37-slow did not appear locally."
@@ -1625,7 +1621,7 @@ function Get-E2EScenarios {
         # nothing from the server, and the listing goes on: when it ends, the
         # folder fills in from it, without being listed again, and Explorer is
         # told. The drive stays online throughout.
-        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it opens empty, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -CloudOnly -SlowsServer {
+        New-E2EScenario "S38" "the server lists a folder past Windows' wait (50 s): it opens empty, the drive stays online, and the folder fills in when the listing ends" -Budget @{ ServerChecks = 1; DownloadBytes = 1 } -SlowsServer {
             Set-RemoteFile "s38-slow/a.txt" "a"
             Set-RemoteFile "s38-slow/b.txt" "b"
             Wait-Local "" { Test-Local "s38-slow" } "s38-slow did not appear locally."
@@ -1665,7 +1661,7 @@ function Get-E2EScenarios {
         # Issue #33: a folder of about 10,000 files opened empty. It opens in
         # full, from one listing, within Windows' wait. Nothing in it is
         # downloaded, so sync runs leave it alone afterwards.
-        New-E2EScenario "S39" "a folder of 10,000 files opens in full, from one listing" -Budget @{} -CloudOnly -LoadsServer {
+        New-E2EScenario "S39" "a folder of 10,000 files opens in full, from one listing" -Budget @{} -LoadsServer {
             $staging = New-StagingDirectory
             for ($i = 1; $i -le 10000; $i++) {
                 [System.IO.File]::WriteAllText((Join-Path $staging ("f{0:D5}.txt" -f $i)), "$i")
@@ -1696,7 +1692,6 @@ function Get-E2EScenarios {
 function Invoke-E2EScenarios {
     param(
         [Parameter(Mandatory = $true)][string]$SyncRoot,
-        [switch]$IsCloud,
         [string]$Only = "",
         [string]$ServiceLog = "",
         [System.Diagnostics.Process]$ServiceProcess = $null,
@@ -1717,10 +1712,6 @@ function Invoke-E2EScenarios {
             continue
         }
 
-        if ($scenario.CloudOnly -and -not $IsCloud) {
-            $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "mock mode does not list the server after startup" })
-            continue
-        }
         if ($scenario.PausesServer -and $script:E2EBackend -eq "remote") {
             $results.Add([pscustomobject]@{ Id = $scenario.Id; Result = "SKIP"; Ms = 0; Name = $scenario.Name; Activity = ""; Detail = "a real server cannot be taken offline by the test" })
             continue

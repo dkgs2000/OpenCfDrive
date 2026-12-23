@@ -39,9 +39,10 @@ problem, so we can agree on the cause before working on a fix.
     Windows, the .NET 10 SDK and rclone (see [Development](docs/development.md)).
   - A change to how files sync comes with a test that fails without it: a unit
     or contract test, or an end-to-end scenario (see [Testing](docs/testing.md)).
-  - CI runs the end-to-end suites on WebDAV and S3 for every pull request. For
-    a first-time contributor, it runs once a maintainer approves it. Running
-    the suites yourself is welcome but not required.
+  - CI runs the end-to-end suite on every server the
+    [Test workflow](.github/workflows/test.yml) names for every pull request.
+    For a first-time contributor, it runs once a maintainer approves it.
+    Running the suite yourself is welcome but not required.
   - Say in the pull request what you ran.
 - **Docs.** When behavior changes, update the [user guide](docs/user-guide.md)
   or [architecture](docs/architecture.md) to match.
@@ -57,7 +58,7 @@ problem, so we can agree on the cause before working on a fix.
   are kept.
 - **Only rclone talks to the storage.** All server access goes through rclone's
   remote control API. There's no code for one particular server or protocol,
-  and a change has to work on WebDAV and on S3.
+  and a change has to work on every server the end-to-end suite runs on.
 - **Few server requests.** Every end-to-end scenario declares the most it may
   cost: uploads, downloads, renames, deletes and lookups. A change that costs
   more raises the limit and says why.

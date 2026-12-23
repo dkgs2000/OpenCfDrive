@@ -13,9 +13,7 @@ public enum LocalChangeKind
 /// <summary>
 /// A local change reported and not sent yet. <paramref name="RemotePath"/> is
 /// the item's server path when it was reported (folders end in '/'); null for
-/// <see cref="LocalChangeKind.Changed"/>. <paramref name="Synced"/> is the size
-/// and write time a deleted file had when last in sync, which a move reported
-/// as delete + create is told by. <paramref name="FileId"/> is the deleted or
+/// <see cref="LocalChangeKind.Changed"/>. <paramref name="FileId"/> is the deleted or
 /// renamed item's NTFS file id, 0 when unknown (the watcher reports none, and
 /// the journal keeps none). <paramref name="JournalId"/> is its row in
 /// the store's journal (deletes and renames), 0 when it has none.
@@ -28,7 +26,6 @@ public sealed record LocalChange(
     string? RemotePath = null,
     long FileId = 0,
     bool IsDirectory = false,
-    (long Length, DateTime LastWriteUtc)? Synced = null,
     SyncRootConnection.RenameSource? Source = null,
     long JournalId = 0,
     DateTimeOffset RecordedAt = default);
@@ -90,7 +87,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     /// replaced by a rename is, by the rename and by its own delete) counts
     /// once, where it was first: later, the name is another item's.
     /// </summary>
-    public void Deleted(string localPath, string remotePath, long fileId, bool isDirectory, (long Length, DateTime LastWriteUtc)? synced = null)
+    public void Deleted(string localPath, string remotePath, long fileId, bool isDirectory)
     {
         lock (_gate)
         {
@@ -101,13 +98,13 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
 
         var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath);
-        Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, synced, null, journal));
+        Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, null, journal));
     }
 
     public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
     {
         var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath);
-        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), null, source, journal));
+        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal));
 
         AlsoWrittenAt(oldLocalPath, newLocalPath);
     }
@@ -144,8 +141,8 @@ public sealed class LocalChanges(SqliteMetadataStore store)
                 }
 
                 _changes.Add(row.Kind == PendingChangeKind.Delete
-                    ? new LocalChange(++_seq, LocalChangeKind.Deleted, row.LocalPath, null, row.RemotePath, 0, row.RemotePath.EndsWith('/'), null, null, row.Id, DateTimeOffset.UtcNow)
-                    : new LocalChange(++_seq, LocalChangeKind.Renamed, row.LocalPath, row.NewLocalPath, row.RemotePath, 0, row.RemotePath.EndsWith('/'), null, null, row.Id, DateTimeOffset.UtcNow));
+                    ? new LocalChange(++_seq, LocalChangeKind.Deleted, row.LocalPath, null, row.RemotePath, 0, row.RemotePath.EndsWith('/'), null, row.Id, DateTimeOffset.UtcNow)
+                    : new LocalChange(++_seq, LocalChangeKind.Renamed, row.LocalPath, row.NewLocalPath, row.RemotePath, 0, row.RemotePath.EndsWith('/'), null, row.Id, DateTimeOffset.UtcNow));
             }
         }
     }
@@ -299,7 +296,7 @@ public interface ILocalSide
 }
 
 /// <param name="FileId">The NTFS file id, 0 when unknown.</param>
-public sealed record LocalItem(bool IsDirectory, long FileId, long Length, DateTime LastWriteUtc);
+public sealed record LocalItem(bool IsDirectory, long FileId);
 
 /// <summary>
 /// One move or delete to make on the server. Its local paths are the ones the
@@ -513,13 +510,12 @@ public static class LocalChangePlanner
             }
         }
 
-        // A move the watcher reports as a delete and a new file (mock mode,
-        // plain files): the same file id, else the size and write time it had
-        // when last in sync (a move keeps both), preferring the same name.
+        // A move reported as a delete and a new file (moved out of the drive
+        // and back in elsewhere): the same file id, preferring the same name.
         foreach (var step in steps.Where(s => s is { NewPath: null, IsDirectory: false }).ToList())
         {
-            var (fileId, synced) = (step.From.Max(c => c.FileId), step.From.Select(c => c.Synced).FirstOrDefault(s => s is not null));
-            if (side.Find(step.DeletedAt) is not null || (synced is null && fileId == 0))
+            var fileId = step.From.Max(c => c.FileId);
+            if (fileId == 0 || side.Find(step.DeletedAt) is not null)
             {
                 continue;
             }
@@ -527,9 +523,7 @@ public static class LocalChangePlanner
             var target = changed
                 .Where(i => !LocalChanges.Same(i.LocalPath, step.DeletedAt))
                 .Select(i => (Item: i, Found: side.Find(i.LocalPath)))
-                .Where(x => x.Found is { IsDirectory: false } found &&
-                            ((fileId != 0 && found.FileId == fileId) ||
-                             (synced is not null && (found.Length, found.LastWriteUtc) == synced)))
+                .Where(x => x.Found is { IsDirectory: false } found && found.FileId == fileId)
                 .OrderByDescending(x => string.Equals(Path.GetFileName(x.Item.LocalPath), Path.GetFileName(step.DeletedAt), StringComparison.OrdinalIgnoreCase))
                 .Select(x => x.Item)
                 .FirstOrDefault();

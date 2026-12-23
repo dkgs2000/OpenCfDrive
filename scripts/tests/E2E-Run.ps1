@@ -1,11 +1,11 @@
-# Cloud E2E: a real Cloud Files sync root, registered with Explorer.
+# E2E: a real Cloud Files sync root, registered with Explorer.
 #
-# Runs the same flow as E2E-Run-Mock.ps1 (server process -> rclone rcd
-# --rc-serve -> sync engine -> download / edit / upload -> the server-side and
-# client-side scenario matrix in E2E-Scenarios.ps1) and adds the part that
-# needs Cloud Files: the service registers a real sync root, Explorer shows it,
-# items are dehydrated placeholders, a normal file read hydrates them, and
-# server-side changes are picked up when a folder is listed.
+# Runs the flow of E2E-Common.ps1 (server process -> rclone rcd --rc-serve ->
+# sync engine -> download / edit / upload -> the server-side and client-side
+# scenario matrix in E2E-Scenarios.ps1) and adds the mount checks: the service
+# registers a real sync root, Explorer shows it, items are dehydrated
+# placeholders, a normal file read hydrates them, and server-side changes are
+# picked up when a folder is listed.
 #
 # No elevation is needed. The sync root is created under %TEMP% and removed
 # on exit, so nothing of the user's own folders is touched.
@@ -53,7 +53,7 @@ $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "E2E-Common.ps1")
 
-# Cloud-only checks. Everything before this point is identical to the mock run.
+# The checks of the mount itself, run once the namespace is there.
 $mountCheck = {
     param([string]$Root)
 
@@ -222,7 +222,6 @@ $mountCheck = {
 }
 
 Invoke-OpenCfDriveE2E `
-    -Mode "cloud" `
     -Backend $Backend `
     -Remote $Remote `
     -RcloneConfig $RcloneConfig `

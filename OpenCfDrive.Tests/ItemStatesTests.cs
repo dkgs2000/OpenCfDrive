@@ -181,8 +181,7 @@ public class ItemStatesTests
             File.WriteAllText(a, "a");
             File.WriteAllText(b, "b");
 
-            // Counted in mock mode too, where Explorer shows nothing.
-            using var states = new ItemStates(new RecordingWriter(), enabled: false);
+            using var states = new ItemStates(new RecordingWriter());
             var told = 0;
             states.FailingChanged += () => told++;
 
@@ -228,7 +227,7 @@ public class ItemStatesTests
                 File.WriteAllText(file, "x");
             }
 
-            using var states = new ItemStates(new RecordingWriter(), enabled: false);
+            using var states = new ItemStates(new RecordingWriter());
             states.CouldNotSync(a, "<html>413</html>", "Upload failed. The server answered 413 Payload Too Large.");
             states.CouldNotSync(b, "refused");
             states.CouldNotSync(c, "locked", "Renaming it on the server failed. Locked.");

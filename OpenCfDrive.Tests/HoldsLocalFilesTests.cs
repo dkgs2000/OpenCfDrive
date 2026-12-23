@@ -94,7 +94,7 @@ public class HoldsLocalFilesTests : IDisposable
         _store.UpsertFile("a/sibling/g.txt", other, "a/sibling/g.txt", 0, isPlaceholder: true, isDirectory: false, size: 1, modifiedUtc: DateTimeOffset.UtcNow, inSync: true);
 
         // Only f.txt's data is here.
-        var local = CloudSyncEngine.LocalDirectories(_store, _root, simulated: false, hasLocalData: path => path == file);
+        var local = CloudSyncEngine.LocalDirectories(_store, hasLocalData: path => path == file);
 
         Assert.Equal(["", "a", "a/b", "a/b/c"], local.Order(StringComparer.Ordinal));
     }
@@ -108,16 +108,6 @@ public class HoldsLocalFilesTests : IDisposable
         Assert.True(CloudPlaceholderService.HasLocalData(file));
         Assert.False(CloudPlaceholderService.HasLocalData(Path.Combine(_root, "missing.txt")));
         Assert.False(CloudPlaceholderService.HasLocalData(_root));
-    }
-
-    [Fact]
-    public void APlainFileTheStoreDoesNotKnowMakesItsFolderLocal()
-    {
-        var directory = Path.Combine(_root, "plain");
-        Directory.CreateDirectory(directory);
-        File.WriteAllText(Path.Combine(directory, "new.txt"), "z");
-
-        Assert.True(CloudSyncEngine.HoldsLocalFiles(_store, _root, "plain", simulated: true));
     }
 
     public void Dispose()

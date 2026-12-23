@@ -1,14 +1,10 @@
 ﻿# Shared implementation for every OpenCfDrive end-to-end run.
 #
-# Do not run this file directly. The entry points are:
+# Do not run this file directly. The entry point is E2E-Run.ps1: it registers a
+# real Cloud Files sync root through OpenCfDrive.Service (shown in Explorer)
+# and adds the mount/Explorer assertions on top of the flow here.
 #
-#   E2E-Run.ps1       Registers a real Cloud Files sync root through
-#                     OpenCfDrive.Service (shown in Explorer) and adds the
-#                     mount/Explorer assertions on top of the common flow.
-#   E2E-Run-Mock.ps1  The same flow with the engine in forced mock mode over a
-#                     plain directory (no Cloud Files registration).
-#
-# All of them take -Backend webdav|s3. The backend is only a server process
+# It takes -Backend webdav|s3|... The backend is only a server process
 # (rclone serve webdav / s3) plus an rclone remote, and the same scenarios run
 # against each, which shows the client depends on rclone only, not on a
 # particular protocol. Nothing but rclone and the .NET SDK is needed.
@@ -204,7 +200,7 @@ function Remove-IfExists([string]$PathToDelete) {
 function Stop-StaleProcesses {
     $binRoot = $script:E2ERoot.TrimEnd('\') + '\'
     $processes = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        ($_.Name -in @("OpenCfDrive.Service.exe", "OpenCfDrive.MockService.exe") -and
+        ($_.Name -eq "OpenCfDrive.Service.exe" -and
          "$($_.ExecutablePath)" -like "$binRoot*\bin\*") -or
         ($_.Name -eq "rclone.exe" -and "$($_.CommandLine)" -like "*opencfdrive-e2e*") -or
         ($_.Name -eq "E2E-Proxy.exe" -and "$($_.ExecutablePath)" -like "*opencfdrive-e2e*") -or
@@ -216,9 +212,9 @@ function Stop-StaleProcesses {
     Start-Sleep -Milliseconds 400
 }
 
-# Asks the cloud service to look at the server now, the way its background
+# Asks the service to look at the server now, the way its background
 # sync does every 30 s, and returns once that run has finished (the service
-# answers on its control pipe only then). Mock mode never looks at the server.
+# answers on its control pipe only then).
 $script:E2ESyncRoot = ""
 # What the service answers one request of its control pipe, read from JSON.
 function Get-ServiceAnswer([string]$Request) {
@@ -236,7 +232,6 @@ function Get-ServiceAnswer([string]$Request) {
 }
 
 function Sync-Remote([int]$TimeoutSeconds = 120, [string]$Request = "sync") {
-    if (-not $script:E2EIsCloud) { return }
     $pipeName = [System.IO.Path]::GetFileNameWithoutExtension((Get-StateDbPath $script:E2ESyncRoot))
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
     try {
@@ -261,7 +256,7 @@ function Sync-Scheduled([int]$TimeoutSeconds = 120) {
     Sync-Remote -TimeoutSeconds $TimeoutSeconds -Request "sync-scheduled"
 }
 
-# Watches the cloud service the way the app does for its notification area
+# Watches the service the way the app does for its notification area
 # icon: the service's "watch" answer is a line at once and one at every change
 # (its state and what it is doing: sending, downloading, waiting offline,
 # failed). Returns the first that meets $Condition (given the line, parsed),
@@ -1003,7 +998,7 @@ function Resume-E2EBackend {
     [void][OpenCfDriveE2E.ProcessControl]::NtResumeProcess($script:E2EBackendProcess.Handle)
 }
 
-# Starts the service (or the mock) and waits for its ready line. Returns the process.
+# Starts the service and waits for its ready line. Returns the process.
 function Start-E2EService {
     param(
         [Parameter(Mandatory = $true)][string]$ServiceExe,
@@ -1054,7 +1049,7 @@ function Start-E2EService {
     return $service
 }
 
-# --- sync root registration (cloud mode only) -----------------------------
+# --- sync root registration ------------------------------------------------
 
 function Invoke-ServiceUnregister([string]$ServiceExe, [string]$SyncRoot) {
     $previous = $env:OPENCFDRIVE_ROOT
@@ -1180,7 +1175,6 @@ function Stop-E2ECoverage {
 
 function Invoke-OpenCfDriveE2E {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("cloud", "mock")][string]$Mode,
         [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend = "webdav",
         # -Backend remote: the rclone remote to test against, and its config.
         [string]$Remote = "",
@@ -1192,20 +1186,17 @@ function Invoke-OpenCfDriveE2E {
         [int]$RcPort = 0,
         [string]$TempRoot = "",
         [string]$SummaryLog = "",
-        [scriptblock]$MountCheck = $null,
+        [Parameter(Mandatory = $true)][scriptblock]$MountCheck,
         [string]$Only = "",
         [switch]$KeepRegistration,
         # Measure which of the service's code the run executes (see Start-E2ECoverage).
         [switch]$Coverage
     )
 
-    $isCloud = $Mode -eq "cloud"
-    $script:E2EIsCloud = $isCloud
     $script:E2EBackend = $Backend
 
     if ([string]::IsNullOrWhiteSpace($TempRoot)) {
-        $suffix = if ($isCloud) { "" } else { "-mock" }
-        if ($Backend -ne "webdav") { $suffix += "-$Backend" }
+        $suffix = if ($Backend -ne "webdav") { "-$Backend" } else { "" }
         $TempRoot = Join-Path $env:TEMP "opencfdrive-e2e$suffix"
     }
     if ([string]::IsNullOrWhiteSpace($SyncRoot)) {
@@ -1228,18 +1219,12 @@ function Invoke-OpenCfDriveE2E {
     $script:E2EProxyProcess = $null
     $script:E2EClientVariables = @{}
 
-    $serviceDir = if ($isCloud) { "OpenCfDrive.Service" } else { "OpenCfDrive.MockService" }
-    $serviceExeName = if ($isCloud) { "OpenCfDrive.Service.exe" } else { "OpenCfDrive.MockService.exe" }
-    $serviceExe = Join-Path $script:E2ERoot "$serviceDir\bin\Debug\net10.0-windows10.0.19041.0\$serviceExeName"
+    $serviceExe = Join-Path $script:E2ERoot "OpenCfDrive.Service\bin\Debug\net10.0-windows10.0.19041.0\OpenCfDrive.Service.exe"
 
-    $readyPattern = if ($isCloud) { "Mode: cloud" } else { "MOCK: READY" }
-    $failurePattern = if ($isCloud) { "Sync engine initialisation failed" } else { "MOCK: FAILED" }
+    $readyPattern = "Mode: cloud"
+    $failurePattern = "Sync engine initialisation failed"
 
-    $markers = if ($isCloud) {
-        @("Registered sync root", "Connected sync root callbacks", "FETCH_DATA", "FETCH_PLACEHOLDERS", "Uploaded 'alpha.txt'")
-    } else {
-        @("MOCK MODE", "MOCK: materialised", "MOCK: watching", "Uploaded 'alpha.txt'")
-    }
+    $markers = @("Registered sync root", "Connected sync root callbacks", "FETCH_DATA", "FETCH_PLACEHOLDERS", "Uploaded 'alpha.txt'")
 
     $stateDb = Get-StateDbPath $SyncRoot
     $serviceLog = Join-Path $TempRoot "service.log"
@@ -1249,13 +1234,13 @@ function Invoke-OpenCfDriveE2E {
 
     try {
         $script:E2ESummaryLog = ""
-        Write-E2ELog "=== OpenCfDrive $Mode E2E on $Backend ==="
+        Write-E2ELog "=== OpenCfDrive E2E on $Backend ==="
         Write-E2ELog "Sync root: $SyncRoot"
         Write-E2ELog "Temp root: $TempRoot"
         Stop-StaleProcesses
 
         # --- build ---------------------------------------------------------
-        # Built first so cloud mode can unregister a stale registration below.
+        # Built first, to unregister a stale registration below.
         Write-E2ELog "Building solution"
         $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
         if (-not $dotnet) { $dotnet = Join-Path $env:ProgramFiles "dotnet\dotnet.exe" }
@@ -1278,9 +1263,7 @@ function Invoke-OpenCfDriveE2E {
         # deleting the old drive folder: while it is registered some files can
         # survive the delete, and unregistering afterwards turns them into
         # plain files that the new run would pick up instead of placeholders.
-        if ($isCloud) {
-            Invoke-ServiceUnregister -ServiceExe $serviceExe -SyncRoot $SyncRoot
-        }
+        Invoke-ServiceUnregister -ServiceExe $serviceExe -SyncRoot $SyncRoot
         Remove-IfExists $TempRoot
         Remove-IfExists $SyncRoot
         if ((Test-Path -LiteralPath $SyncRoot) -or (Test-Path -LiteralPath $TempRoot)) {
@@ -1290,7 +1273,7 @@ function Invoke-OpenCfDriveE2E {
         New-Item -ItemType Directory -Path $SyncRoot -Force | Out-Null
 
         $script:E2ESummaryLog = $SummaryLog
-        "OpenCfDrive $Mode/$Backend E2E summary" | Set-Content -Path $SummaryLog -Encoding UTF8
+        "OpenCfDrive $Backend E2E summary" | Set-Content -Path $SummaryLog -Encoding UTF8
 
         # --- code coverage (-Coverage) ---------------------------------------
         # From here on every start of the service runs instrumented code. The
@@ -1298,7 +1281,7 @@ function Invoke-OpenCfDriveE2E {
         # the session's name is never one of the run's folders.
         if ($Coverage) {
             Start-E2ECoverage -BinFolder (Split-Path -Parent $serviceExe) `
-                -Assemblies @("OpenCfDrive.Core.dll", "$serviceDir.dll") -Session "opencfdrive-coverage-$Mode-$Backend"
+                -Assemblies @("OpenCfDrive.Core.dll", "OpenCfDrive.Service.dll") -Session "opencfdrive-coverage-$Backend"
         }
 
         # --- state reset ---------------------------------------------------
@@ -1391,10 +1374,8 @@ function Invoke-OpenCfDriveE2E {
         }
         Write-E2ELog "Namespace populated: alpha.txt, beta.txt, docs\, docs\readme.txt ($($clock.ElapsedMilliseconds) ms)"
 
-        # --- cloud-only: real Explorer mount checks ------------------------
-        if ($null -ne $MountCheck) {
-            & $MountCheck $SyncRoot
-        }
+        # --- real Explorer mount checks ------------------------------------
+        & $MountCheck $SyncRoot
 
         # --- download ------------------------------------------------------
         $clock.Restart()
@@ -1437,7 +1418,7 @@ function Invoke-OpenCfDriveE2E {
         Write-E2ELog "Nested upload verified: docs\readme.txt is now 'readme-from-e2e-edited' on the remote ($($clock.ElapsedMilliseconds) ms)"
 
         # --- scenario matrix: server-side and client-side actions -----------
-        $scenarioFailures = Invoke-E2EScenarios -SyncRoot $SyncRoot -IsCloud:$isCloud -Only $Only `
+        $scenarioFailures = Invoke-E2EScenarios -SyncRoot $SyncRoot -Only $Only `
             -ServiceLog $serviceLog -ServiceProcess $proc -RcloneLog $rcloneLog
 
         # --- log markers ----------------------------------------------------
@@ -1485,7 +1466,7 @@ function Invoke-OpenCfDriveE2E {
         # again, opening a folder must still show what the server has: the
         # remote is the source of truth, nothing is crawled at startup, and
         # what went missing is never taken for deleted here.
-        if ($isCloud -and -not $KeepRegistration) {
+        if (-not $KeepRegistration) {
             $restartDir = Join-Path $SyncRoot "restart"
             $restartFile = Join-Path $restartDir "never-opened.txt"
             Get-ChildItem -LiteralPath $SyncRoot -Force | Out-Null
@@ -1523,21 +1504,19 @@ function Invoke-OpenCfDriveE2E {
         }
 
         # --- never a crawl ------------------------------------------------------
-        # Cloud mode lists one folder at a time, when it is opened. Every call
+        # The client lists one folder at a time, when it is opened. Every call
         # the client made is in rclone's debug log.
-        if ($isCloud) {
-            $crawls = @(Select-String -LiteralPath $rcloneLog -Pattern 'rc: "operations/list": with parameters.*recurse:true')
-            if ($crawls.Count -gt 0) {
-                throw "The client listed the remote recursively $($crawls.Count) time(s); it must only list one folder at a time."
-            }
-            Write-E2ELog "No recursive listing: the client only ever listed one folder at a time"
+        $crawls = @(Select-String -LiteralPath $rcloneLog -Pattern 'rc: "operations/list": with parameters.*recurse:true')
+        if ($crawls.Count -gt 0) {
+            throw "The client listed the remote recursively $($crawls.Count) time(s); it must only list one folder at a time."
         }
+        Write-E2ELog "No recursive listing: the client only ever listed one folder at a time"
 
         # --- uninstall leaves a usable folder ---------------------------------
         # What Uninstall does: stop the service, unregister. Afterwards the
         # folder must be an ordinary folder the user can delete: no orphaned
         # placeholders that can no longer be opened or removed.
-        if ($isCloud -and -not $KeepRegistration) {
+        if (-not $KeepRegistration) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             $proc.WaitForExit(10000) | Out-Null
             Invoke-ServiceUnregister -ServiceExe $serviceExe -SyncRoot $SyncRoot
@@ -1554,14 +1533,14 @@ function Invoke-OpenCfDriveE2E {
         }
 
         # --- result -----------------------------------------------------------
-        Write-E2ELog "E2E RESULT: OK ($Mode on $Backend)"
+        Write-E2ELog "E2E RESULT: OK ($Backend)"
         Write-E2ELog "SyncRoot : $SyncRoot"
         Write-E2ELog "Remote   : $script:E2ERemoteSpec ($script:E2EBackendUrl)"
         Write-E2ELog "Service  : $($proc.Id)"
         Write-E2ELog "Log      : $serviceLog"
         Write-E2ELog "Summary  : $SummaryLog"
     } catch {
-        Write-E2ELog "E2E FAILED ($Mode on $Backend): $($_.Exception.Message)"
+        Write-E2ELog "E2E FAILED ($Backend): $($_.Exception.Message)"
         throw
     } finally {
         if ($null -ne $proc -and -not $proc.HasExited) {
@@ -1569,7 +1548,7 @@ function Invoke-OpenCfDriveE2E {
         }
         Start-Sleep -Milliseconds 500
 
-        if ($isCloud -and -not $KeepRegistration -and (Test-Path $serviceExe)) {
+        if (-not $KeepRegistration -and (Test-Path $serviceExe)) {
             Invoke-ServiceUnregister -ServiceExe $serviceExe -SyncRoot $SyncRoot
         }
 
