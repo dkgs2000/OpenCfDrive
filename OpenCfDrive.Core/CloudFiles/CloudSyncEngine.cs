@@ -4325,7 +4325,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _log?.Invoke($"'{RelativeOf(here)}' could not be put back as '{oldRelative}': {ex.Message}");
-            if (isDirectory || !File.Exists(here) || _placeholders.QueryState(here).Partial)
+            if (isDirectory || !HasUnsyncedLocalChanges(here) || _placeholders.QueryState(here).Partial)
             {
                 return false;
             }

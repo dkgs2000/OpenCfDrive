@@ -58,8 +58,8 @@ problem, so we can agree on the cause before working on a fix.
 - **No retries, except for uploads and downloads.** Anything else that fails,
   such as a rename or a delete, isn't tried again on its own. Whatever fails,
   the user is told. What is done while offline isn't a failure: it's sent once
-  the server is back. (One exception: a renamed folder that can't get its old
-  name back here waits for the server.)
+  the server is back. (One exception: a renamed folder, or a renamed file that
+  isn't downloaded, waits for the server if it can't get its old name back here.)
 - **Sync behaves like Nextcloud's and OneDrive's clients.** A change to how
   conflicts, deletes, renames or offline edits are handled says what those
   clients do in the same case, and matches it.

@@ -345,9 +345,10 @@ settles it on all.
 When a rename, a move or a delete fails on the server (in a folder you can only
 read there, say), the app tells you once and doesn't try again. The item goes
 back to where it was: a renamed or moved one at once, a deleted one with the
-next look at the folder. A renamed folder that can't go back, because something
-else has its old name by now or a program has it open, keeps its new name. It
-waits, with what is in it, until the server takes the rename. (Some remotes, S3
+next look at the folder. A renamed folder, or file that isn't downloaded, that
+can't go back, because something else has its old name by now or a program has it
+open, keeps its new name. It waits, with what is in it, until the server takes
+the rename. (Some remotes, S3
 for one, move a folder file by file. If that stops half way, the files already
 moved stay under the new name.)
 

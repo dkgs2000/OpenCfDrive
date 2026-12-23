@@ -718,18 +718,24 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     /// a folder waits with it until the server takes the rename.
     /// </summary>
     /// <param name="commands">Done offline, with docs\note.txt, docs\other.txt and docs\sub\a.txt in the drive.</param>
-    /// <param name="refused">The files with the server refusing, here and there, by then.</param>
+    /// <param name="refused">The files and their text with the server refusing, here and there, by then.</param>
     /// <param name="taken">And once it takes the rename.</param>
     [SkippableTheory]
     // Put back into docs, the file would be deleted with it; so would the folder.
-    [InlineData(@"move docs\note.txt . & rd /s /q docs & md docs", "note.txt", "note.txt")]
-    [InlineData(@"move docs\sub . & rd /s /q docs & md docs", null, "sub/a.txt")]
+    [InlineData(@"move docs\note.txt . & rd /s /q docs & md docs", "note.txt:note", "note.txt:note")]
+    [InlineData(@"move docs\sub . & rd /s /q docs & md docs", null, "sub/a.txt:a")]
     // Saved with a backup of the old one.
     [InlineData(@"echo new> docs\new.tmp & ren docs\note.txt note.bak & ren docs\new.tmp note.txt",
-        "docs/note.bak docs/note.txt docs/other.txt docs/sub/a.txt", "docs/note.bak docs/note.txt docs/other.txt docs/sub/a.txt")]
+        "docs/note.bak:note docs/note.txt:new docs/other.txt:other docs/sub/a.txt:a",
+        "docs/note.bak:note docs/note.txt:new docs/other.txt:other docs/sub/a.txt:a")]
+    // Another file moved over the renamed one: it does not go back in its place.
+    [InlineData(@"ren docs\note.txt b.txt & move /y docs\other.txt docs\b.txt",
+        "docs/b.txt:other docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a",
+        "docs/b.txt:other docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
     // What was deleted in the folder comes back, as after any delete that failed.
-    [InlineData(@"ren docs papers & del papers\other.txt", "docs/note.txt docs/other.txt docs/sub/a.txt", "docs/note.txt docs/other.txt docs/sub/a.txt")]
-    [InlineData(@"ren docs papers & ren papers\other.txt more.txt", null, "papers/more.txt papers/note.txt papers/sub/a.txt")]
+    [InlineData(@"ren docs papers & del papers\other.txt",
+        "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a", "docs/note.txt:note docs/other.txt:other docs/sub/a.txt:a")]
+    [InlineData(@"ren docs papers & ren papers\other.txt more.txt", null, "papers/more.txt:other papers/note.txt:note papers/sub/a.txt:a")]
     public async Task ARefusedRename_WithMoreDoneAfter_LosesNothing(string commands, string? refused, string taken)
     {
         Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
@@ -742,7 +748,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         string[] files = ["docs/note.txt", "docs/other.txt", "docs/sub/a.txt"];
         var sent = Task.WhenAll(files.Select(file => drive.Next($"Uploaded '{file}'")));
         Directory.CreateDirectory(drive.PathOf("docs/sub"));
-        Array.ForEach(files, file => File.WriteAllText(drive.PathOf(file), file));
+        Array.ForEach(files, file => File.WriteAllText(drive.PathOf(file), Path.GetFileNameWithoutExtension(file)));
         await sent.WaitAsync(Timeout);
         await drive.RestAsync();
 
@@ -777,13 +783,11 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             await drive.RestAsync();
         }
 
-        // The names, once every file was read whole.
-        string Here() => NamesIn(drive.Root, File.ReadAllText);
-        string OnServer() => NamesIn(Path.Combine(env.TempRoot, "server-data"), File.ReadAllText);
-        string NamesIn(string root, Func<string, string> read) => string.Join(' ', Directory
+        string Here() => FilesIn(drive.Root);
+        string OnServer() => FilesIn(Path.Combine(env.TempRoot, "server-data"));
+        string FilesIn(string root) => string.Join(' ', Directory
             .EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Where(file => read(file).Length > 0)
-            .Select(file => Path.GetRelativePath(root, file).Replace('\\', '/'))
+            .Select(file => $"{Path.GetRelativePath(root, file).Replace('\\', '/')}:{File.ReadAllText(file).Trim()}")
             .Order(StringComparer.Ordinal));
     }
 
