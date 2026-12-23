@@ -6,7 +6,9 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// </summary>
 public static class ServerNames
 {
-    // No folder can have this name, so nothing on the disk has a say in it.
+    // Stands for any folder on any drive: Windows gives the same answer for
+    // every drive letter. No folder can be called "|", so nothing on a disk has
+    // a say in it.
     private const string AnyFolder = @"C:\|\";
 
     private static readonly char[] Refused = Path.GetInvalidFileNameChars();
