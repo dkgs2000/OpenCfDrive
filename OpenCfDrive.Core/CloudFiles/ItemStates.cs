@@ -76,6 +76,7 @@ public sealed class ItemStates : IDisposable
         _writer = writer;
         _log = log;
         _enabled = enabled;
+        _idle.SetResult(); // nothing to apply yet
         _worker = Task.Run(RunAsync);
     }
 
@@ -199,9 +200,9 @@ public sealed class ItemStates : IDisposable
     /// <summary>Must be called under <see cref="_gate"/>.</summary>
     private void Request(string localPath, ItemState? state)
     {
-        // A new batch starts a new idle signal; one still being applied keeps
-        // the old one until its batch is done.
-        if (_pending.Count == 0)
+        // The first request after all were applied starts a new idle signal;
+        // one made while others are being applied is waited for with them.
+        if (_idle.Task.IsCompleted)
         {
             _idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -268,8 +269,7 @@ public sealed class ItemStates : IDisposable
                     }
                 }
 
-                // Under the lock: a request made meanwhile starts a new idle
-                // signal, which this one must not complete.
+                // Under the lock: with a request made meanwhile it is not idle yet.
                 lock (_gate)
                 {
                     if (_pending.Count == 0)
