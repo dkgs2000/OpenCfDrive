@@ -214,6 +214,22 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
+    /// <summary>
+    /// A delete or rename other than these is waiting for the server, of
+    /// something at, above or under one of the paths.
+    /// </summary>
+    public bool IsAnotherPending(IEnumerable<LocalChange> than, params string[] localPaths)
+    {
+        var these = than.Select(c => c.Seq).ToHashSet();
+        bool Meets(string? changed) => changed is not null &&
+                                       localPaths.Any(path => IsAtOrUnder(path, changed) || IsAtOrUnder(changed, path));
+        lock (_gate)
+        {
+            return _changes.Any(c => c.Kind != LocalChangeKind.Changed && !these.Contains(c.Seq) &&
+                                     (Meets(c.LocalPath) || Meets(c.NewLocalPath)));
+        }
+    }
+
     /// <summary>A delete or rename of something in the folder, at any depth, is waiting for the server.</summary>
     public bool IsPendingIn(string localDirectory)
     {

@@ -345,7 +345,8 @@ settles it on all.
 When a rename, a move or a delete fails on the server (in a folder you can only
 read there, say), the app tells you once and doesn't try again. The item goes
 back to where it was: a renamed or moved one at once, a deleted one with the
-next look at the folder.
+next look at the folder. (Some remotes, S3 for one, move a folder file by file.
+If that stops half way, the files already moved stay under the new name.)
 
 Where the remote keeps content hashes (S3, Google Drive, OneDrive, Dropbox, B2
 and others), OpenCfDrive uses them to tell whether a file really changed. On

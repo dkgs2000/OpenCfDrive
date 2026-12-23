@@ -1355,12 +1355,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// were made (a folder's delete as one), new folders (parents first), then
     /// uploads, a few at a time. Offline nothing is sent and everything waits;
     /// a server that stops answering midway stops the run, and what is left
-    /// waits for the next one. A step that fails otherwise is tried again
-    /// later, each time after a longer wait (<see cref="UploadRetries"/>). A
-    /// move or delete keeps its changes meanwhile (the journal keeps them
-    /// across a restart), and what is at or under its names waits with it:
-    /// sent before it, an upload there would go to the old place, or be
-    /// deleted by it.
+    /// waits for the next one. A delete that fails otherwise is over; another
+    /// step is tried again later, each time after a longer wait
+    /// (<see cref="UploadRetries"/>). A move keeps its changes meanwhile (the
+    /// journal keeps them across a restart), and what is at or under its names
+    /// waits with it: sent before it, an upload there would go to the old place.
     /// </summary>
     private async Task SendLocalChangesAsync(CancellationToken cancellationToken)
     {
@@ -4127,13 +4126,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             failed = ex;
         }
 
-        // Either way: what the server still has comes back here with the next
-        // listing.
+        // What the server still has comes back here with the next listing. A
+        // file's row stays then: one saved under its name meanwhile is sent
+        // over that version, and is no conflict with it.
         if (isDirectory)
         {
             _store.DeleteTree(relative);
         }
-        else if (record is not null)
+        else if (record is not null && failed is null)
         {
             _store.DeleteByRemotePath(record.RemotePath);
         }
@@ -4299,11 +4299,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// item has the name here by now, its folder is gone, a program has it
     /// open), a file that is all on this PC goes its own way, sent as a new
     /// one. False for anything else, which this PC may not have all of: it
-    /// waits, and is tried again.
+    /// waits, and is tried again. So does one that more was done to since
+    /// (its old folder deleted, something deleted in it under its new name):
+    /// that was done where the item is now, and would hit what is put back.
     /// </summary>
     private bool UndoMoveHere(PlannedMove move, string oldRelative, bool isDirectory)
     {
         var (here, back) = (move.NewLocalPath, move.OldLocalPath);
+        if (_changes.IsAnotherPending(move.From, here, back))
+        {
+            return false;
+        }
+
         _conflicts.Renamed(here, back); // Windows does not report the service's own
         try
         {
