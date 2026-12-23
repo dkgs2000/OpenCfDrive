@@ -7,9 +7,9 @@ namespace OpenCfDrive.App;
 /// <summary>
 /// The Status page: how the drive is doing, in the notification area icon's
 /// picture and words, with what can be done about it; the files that could
-/// not be synced, and why; the conflicts to settle; what the drive is and
-/// holds; and what it did lately, in a list that takes the rest of the
-/// window.
+/// not be synced, and why; the conflicts to settle; the files on their way
+/// and those lately sent or downloaded; what the drive is and holds; and what
+/// it did lately, in a list that takes the rest of the window.
 /// </summary>
 internal sealed partial class MainForm
 {
@@ -32,8 +32,9 @@ internal sealed partial class MainForm
     private readonly Label _space = Theme.Text();
     private readonly Label _items = Theme.Text();
     private readonly Label _serverChecks = Theme.Text();
-    private readonly ProblemList _notSynced = new("Files not synced");
-    private readonly ProblemList _conflicts = new("Conflicts");
+    private readonly FileList _notSynced = new("Files not synced", shown: 3);
+    private readonly FileList _conflicts = new("Conflicts", shown: 3);
+    private readonly FileList _files = new("Files", shown: 5);
 
     private readonly Card _activityCard = new() { Padding = new Padding(1, 4, 1, 4) };
     private readonly ListView _activity = new()
@@ -49,6 +50,7 @@ internal sealed partial class MainForm
     };
 
     private TableLayoutPanel _statusColumn = null!;
+    private TransferList? _transfers;
     private (int Count, DateTimeOffset Last) _shownActivity = (-1, default);
     private bool _fittingActivity;
 
@@ -100,12 +102,13 @@ internal sealed partial class MainForm
         // The files that could not be synced, while there are: which, what
         // went wrong, where, and when it is tried again; as the window at the
         // icon lists them. Then the conflicts the same way, each with what
-        // settles it. A click shows one in Explorer.
-        foreach (var problems in new[] { _notSynced, _conflicts })
+        // settles it. Then the files on their way and the last that ended. A
+        // click shows one in Explorer.
+        foreach (var files in new[] { _notSynced, _conflicts, _files })
         {
-            problems.List.Chosen += transfer => _app.ShowItem(transfer.Path);
-            problems.Heading = Heading("");
-            problems.Heading.Visible = false;
+            files.List.Chosen += transfer => _app.ShowItem(transfer.Path);
+            files.Heading = Heading("");
+            files.Heading.Visible = false;
         }
 
         _activity.Columns.Add("Time");
@@ -114,7 +117,8 @@ internal sealed partial class MainForm
         UseExplorerLook(_activity);
         _activityCard.AddRow(_activity);
 
-        Add(column, _updateBar, hero, _notSynced.Heading, _notSynced.Card, _conflicts.Heading, _conflicts.Card, Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
+        Add(column, _updateBar, hero, _notSynced.Heading, _notSynced.Card, _conflicts.Heading, _conflicts.Card, _files.Heading, _files.Card,
+            Heading("Drive"), drive, Heading("Recent activity"), _activityCard);
 
         // The list takes the height the rest leaves, but keeps a few lines:
         // below that, the page scrolls.
@@ -204,22 +208,40 @@ internal sealed partial class MainForm
         var conflicts = snapshot.Status?.Conflicts ?? [];
         _notSynced.Show(notSynced.Count, TransferListBox.HeadingOf(notSynced), list => list.ShowTransfers(null, notSynced, headings: false));
         _conflicts.Show(conflicts.Count, TransferListBox.HeadingOf(conflicts), list => list.ShowTransfers(null, conflicts: conflicts, headings: false));
+        ShowFiles();
         ShowActivity(snapshot.Status?.RecentActivity ?? []);
     }
 
+    /// <summary>Whether the page that lists the drive's files is on screen: only then are they asked for.</summary>
+    public bool ShowsFiles => Visible && WindowState != FormWindowState.Minimized && _statusPage.Visible;
+
+    /// <summary>The files on their way and the last that ended; null when the service does not say.</summary>
+    public void ShowTransfers(TransferList? transfers)
+    {
+        _transfers = transfers;
+        ShowFiles();
+    }
+
+    private void ShowFiles()
+    {
+        // One that could not be synced is listed above, not twice.
+        var files = _transfers?.Without(_snapshot?.Status?.NotSynced ?? []) ?? TransferList.Empty;
+        _files.Show(files.Active.Count + files.Recent.Count, "Files", list => list.ShowTransfers(files));
+    }
+
     /// <summary>
-    /// One kind of problem on the page, as the window at the icon lists it:
-    /// a heading, and a card with the files, each with its name, what is
-    /// wrong in red, the folder and when it is tried again. Hidden while
-    /// there are none.
+    /// Files on the page, as the window at the icon lists them: a heading,
+    /// and a card with the files, each with its name and what became of it.
+    /// Hidden while there are none.
     /// </summary>
-    private sealed class ProblemList
+    private sealed class FileList
     {
         /// <summary>Most files it shows before it scrolls.</summary>
-        private const int Shown = 3;
+        private readonly int _shown;
 
-        public ProblemList(string name)
+        public FileList(string name, int shown)
         {
+            _shown = shown;
             List = new TransferListBox { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = name };
             List.Measured += Fit;
             Card.AddRow(List);
@@ -240,14 +262,14 @@ internal sealed partial class MainForm
         }
 
         /// <summary>
-        /// As high as the first <see cref="Shown"/> files; more scroll. Fitted
+        /// As high as the first <see cref="_shown"/> files; more scroll. Fitted
         /// again whenever the list measures its lines anew: narrower, a
         /// problem may take more lines (never fewer, so a page that gets a
         /// scroll bar for it keeps it, and this ends).
         /// </summary>
         private void Fit()
         {
-            var height = Math.Max(1, List.HeightOfLines(Shown));
+            var height = Math.Max(1, List.HeightOfLines(_shown));
             if (Math.Abs(List.Height - height) > 1)
             {
                 List.Height = height;

@@ -559,7 +559,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         CloseFlyout();
         var flyout = _flyout = new TrayFlyout(this);
-        flyout.VisibleChanged += (_, _) => _transfersTimer.Enabled = flyout.Visible;
+        flyout.VisibleChanged += (_, _) => FollowTransfers();
         if (Monitor.Latest is { } latest)
         {
             flyout.ShowSnapshot(latest);
@@ -574,14 +574,21 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     private void CloseFlyout()
     {
-        _transfersTimer.Stop();
         _flyout?.Dispose();
         _flyout = null;
+        FollowTransfers();
     }
+
+    private bool FlyoutListsFiles => _flyout is { IsDisposed: false, Visible: true };
+
+    private bool WindowListsFiles => _window is { IsDisposed: false, ShowsFiles: true };
+
+    /// <summary>The files are asked for while a window that can list them is open.</summary>
+    private void FollowTransfers() => _transfersTimer.Enabled = FlyoutListsFiles || _window is { IsDisposed: false, Visible: true };
 
     private async Task RefreshTransfersAsync()
     {
-        if (_readingTransfers || _flyout is not { IsDisposed: false, Visible: true } flyout || Monitor.Latest is not { } latest)
+        if (_readingTransfers || !(FlyoutListsFiles || WindowListsFiles) || Monitor.Latest is not { } latest)
         {
             return;
         }
@@ -592,9 +599,14 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             var transfers = latest.Running
                 ? await ServiceControl.GetTransfersAsync(latest.Settings.SyncRoot.Value, TimeSpan.FromSeconds(5), _closing.Token)
                 : null;
-            if (flyout is { IsDisposed: false, Visible: true })
+            if (FlyoutListsFiles)
             {
-                flyout.ShowTransfers(transfers);
+                _flyout!.ShowTransfers(transfers);
+            }
+
+            if (WindowListsFiles)
+            {
+                _window!.ShowTransfers(transfers);
             }
         }
         catch (OperationCanceledException)
@@ -641,7 +653,12 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         if (_window is null || _window.IsDisposed)
         {
             _window = new MainForm(this);
-            _window.VisibleChanged += async (_, _) => await RefreshAsync(probeRclone: _window.Visible);
+            _window.VisibleChanged += async (_, _) =>
+            {
+                FollowTransfers();
+                _ = RefreshTransfersAsync();
+                await RefreshAsync(probeRclone: _window.Visible);
+            };
         }
 
         // The first time, where the icon was clicked.

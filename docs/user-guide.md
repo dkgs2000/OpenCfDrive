@@ -178,6 +178,9 @@ choose **Theme** in Settings. Windows 10 has no dark mode for them.
   synced, what went wrong, and when each is tried again.
 - **Conflicts,** while there are any: the [conflict copies](#conflicts) you
   haven't renamed or deleted yet. Click one to show it in Explorer.
+- **Files,** once there are any: those being uploaded or downloaded now, with
+  how far they are, and the last 50, newest first, as a click on the icon shows
+  them. Click one to show it in Explorer.
 - **Drive:** the folder, the remote, what kind of storage it is and where it
   points (for example `s3 (AWS), region eu-west-1` or
   `crypt over gdrive:secret`), the space used and free, if the server
