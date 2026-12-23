@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Microsoft.Data.Sqlite;
 using OpenCfDrive.Core.Storage;
 
@@ -30,20 +29,27 @@ public enum PinMark
 /// not here). One from before is, and is left alone. Were nothing kept, the
 /// first change after each start would have to count either as a request, which
 /// frees what was opened since, or as none, which loses the one made meanwhile.
+/// It is kept only once it was acted on (<see cref="ActedOn"/>): where the
+/// service stops before that, the rest is done at the first change after.
 /// A folder no mark is known of, as all are after an update from a version that
 /// kept none, counts as not marked: its mark is acted on once.
+///
+/// Windows gives a folder the mark of the one it is made in or moved to (a file
+/// only "Always keep"). That is no request (<see cref="Came"/>).
 /// </summary>
 internal sealed class PinMarks
 {
     private readonly SqliteMetadataStore _store;
+    private readonly object _gate = new();
 
-    /// <summary>The marked folders by local path; any other has no mark.</summary>
-    private readonly ConcurrentDictionary<string, PinMark> _seen;
+    /// <summary>What is known of folders, by local path; any other has no mark.</summary>
+    private readonly Dictionary<string, Seen> _seen;
 
     public PinMarks(SqliteMetadataStore store)
     {
         _store = store;
-        _seen = new(store.GetPinMarks(), StringComparer.OrdinalIgnoreCase);
+        _seen = store.GetPinMarks().ToDictionary(
+            row => row.Key, row => new Seen(row.Value) { ActedOn = true, Kept = true }, StringComparer.OrdinalIgnoreCase);
     }
 
     public static PinMark Of(FileAttributes attributes) =>
@@ -54,61 +60,142 @@ internal sealed class PinMarks
             _ => PinMark.None,
         };
 
-    /// <summary>The folder has this mark now. True where it had another when it was last seen.</summary>
+    /// <summary>
+    /// The folder has this mark now. True where it had another when it was last
+    /// seen: a request, until <see cref="ActedOn"/>.
+    /// </summary>
     public bool Changed(string folder, PinMark mark)
     {
-        if (_seen.GetValueOrDefault(folder) == mark)
+        lock (_gate)
         {
-            return false;
-        }
+            if (LastSeen(folder) == mark)
+            {
+                return false;
+            }
 
-        if (mark == PinMark.None)
-        {
-            _seen.TryRemove(folder, out _);
-        }
-        else
-        {
-            _seen[folder] = mark;
-        }
+            if (mark == PinMark.None)
+            {
+                _seen.Remove(folder);
+            }
+            else
+            {
+                _seen[folder] = new Seen(mark);
+            }
 
-        try
-        {
-            _store.SetPinMark(folder, mark);
+            Keep(folder, PinMark.None);
+            return true;
         }
-        catch (SqliteException)
-        {
-            // Known until the service stops, and acted on once more after that.
-        }
-
-        return true;
     }
 
-    /// <summary>
-    /// A folder was made here, or has this name now. Where it has no mark, the
-    /// one kept is of another that had the name before, and would keep the same
-    /// mark from being a request once it is set on this one.
-    /// </summary>
-    public void Came(string folder)
+    /// <summary>All that was in the folder when it got this mark was gone through.</summary>
+    public void ActedOn(string folder, PinMark mark)
     {
-        if (_seen.ContainsKey(folder) && CloudPlaceholderService.AttributesOf(folder) is { } attributes && Of(attributes) == PinMark.None)
+        lock (_gate)
         {
-            Changed(folder, PinMark.None);
+            if (_seen.GetValueOrDefault(folder) is { } seen && seen.Mark == mark)
+            {
+                seen.ActedOn = true;
+                seen.Kept = Keep(folder, mark);
+            }
         }
     }
 
     /// <summary>
-    /// The folder is renamed, or about to be, and what is in it with it: the
-    /// marks are not new under the new names. Under both, as Windows may refuse
-    /// it. (The rows follow once the server has the rename.)
+    /// A folder was made here, came from another folder, or has this name now.
+    /// Where it has no mark, the one kept is of another that had the name
+    /// before, and would keep the same mark from being a request once it is set
+    /// on this one. Where it has one that is not known, and the folder it is in
+    /// has the same, it has it from that: as if it was acted on, or what is
+    /// opened in it would be freed at the next change in it.
+    /// </summary>
+    /// <param name="inFolder">It is new in the folder it is in; else it only has another name.</param>
+    public void Came(string folder, bool inFolder)
+    {
+        if (CloudPlaceholderService.AttributesOf(folder) is not { } attributes || !attributes.HasFlag(FileAttributes.Directory))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            var mark = Of(attributes);
+            if (mark == PinMark.None)
+            {
+                Changed(folder, PinMark.None);
+            }
+            else if (inFolder && !_seen.ContainsKey(folder) &&
+                     CloudPlaceholderService.AttributesOf(Path.GetDirectoryName(folder)!) is { } above && Of(above) == mark)
+            {
+                _seen[folder] = new Seen(mark);
+                ActedOn(folder, mark);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The folder is about to be renamed or moved, and what is in it with it:
+    /// the marks are not new under the new names. Under both, as Windows may
+    /// refuse it. (The rows follow once the server has the rename.) But one
+    /// that was not acted on yet, or not all through, is still a request then:
+    /// it goes on at the next change, as nothing is found under the old names.
     /// </summary>
     public void Renamed(string folder, string newFolder)
     {
-        foreach (var (marked, mark) in _seen)
+        lock (_gate)
         {
-            if (LocalChanges.IsAtOrUnder(marked, folder))
+            if (CloudPlaceholderService.AttributesOf(folder) is { } attributes && Of(attributes) != LastSeen(folder))
             {
-                _seen[newFolder + marked[folder.Length..]] = mark;
+                _seen[folder] = new Seen(PinMark.None);
+            }
+
+            foreach (var (marked, seen) in _seen.Where(known => LocalChanges.IsAtOrUnder(known.Key, folder)).ToList())
+            {
+                _seen[newFolder + marked[folder.Length..]] = seen.ActedOn ? new Seen(seen.Mark) { ActedOn = true } : new Seen(PinMark.None);
+                if (!seen.ActedOn)
+                {
+                    _seen[marked] = new Seen(PinMark.None);
+                }
             }
         }
+    }
+
+    /// <summary>Keeps what could not be kept before: a folder has no row until the server has it, and by its new name until it has the rename.</summary>
+    public void KeepTheRest()
+    {
+        lock (_gate)
+        {
+            foreach (var (folder, seen) in _seen)
+            {
+                if (seen is { ActedOn: true, Kept: false })
+                {
+                    seen.Kept = Keep(folder, seen.Mark);
+                }
+            }
+        }
+    }
+
+    private PinMark LastSeen(string folder) => _seen.GetValueOrDefault(folder)?.Mark ?? PinMark.None;
+
+    private bool Keep(string folder, PinMark mark)
+    {
+        try
+        {
+            return _store.SetPinMark(folder, mark);
+        }
+        catch (SqliteException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>What a folder was seen with. Without a mark: a request it had is not over (<see cref="Renamed"/>).</summary>
+    private sealed class Seen(PinMark mark)
+    {
+        public PinMark Mark => mark;
+
+        public bool ActedOn { get; set; }
+
+        /// <summary>The folder's row has it.</summary>
+        public bool Kept { get; set; }
     }
 }

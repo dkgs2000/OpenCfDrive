@@ -6,6 +6,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// Deletes here what is gone from the server. Windows refuses to delete what is
 /// marked read-only, as git marks all it stores: the mark is cleared first, and
 /// put back where the delete fails all the same (the file is open in a program).
+/// One whose mark cannot be cleared keeps none of the others from going.
 /// What must stay, such as a file with changes that were not sent, is the
 /// caller's to know.
 /// </summary>
@@ -28,9 +29,10 @@ internal static class LocalDelete
         {
             foreach (var item in marked)
             {
-                if (CloudPlaceholderService.AttributesOf(item) is { } attributes && attributes.HasFlag(FileAttributes.ReadOnly))
+                if (CloudPlaceholderService.AttributesOf(item) is { } attributes &&
+                    attributes.HasFlag(FileAttributes.ReadOnly) &&
+                    TrySet(item, attributes & ~FileAttributes.ReadOnly))
                 {
-                    System.IO.File.SetAttributes(item, attributes & ~FileAttributes.ReadOnly);
                     cleared.Add((item, attributes));
                 }
             }
@@ -41,17 +43,23 @@ internal static class LocalDelete
         {
             foreach (var (item, attributes) in cleared)
             {
-                try
-                {
-                    System.IO.File.SetAttributes(item, attributes);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Deleted, as most of a folder is where one file in it is in use.
-                }
+                TrySet(item, attributes); // most of a folder is deleted, where one file in it is in use
             }
 
             throw;
+        }
+    }
+
+    private static bool TrySet(string path, FileAttributes attributes)
+    {
+        try
+        {
+            System.IO.File.SetAttributes(path, attributes);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

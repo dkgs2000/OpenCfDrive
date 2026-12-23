@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using OpenCfDrive.Core.CloudFiles;
 
 namespace OpenCfDrive.Tests;
@@ -86,6 +88,34 @@ public sealed class LocalDeleteTests : IDisposable
 
         Assert.Equal([At(@"repo\objects"), open], Directory.EnumerateFileSystemEntries(At("repo"), "*", SearchOption.AllDirectories));
         Assert.Equal((true, true), (IsReadOnly(open), IsReadOnly(At(@"repo\objects"))));
+    }
+
+    /// <summary>A file whose attributes may not be changed: only it stays, and the folders it is in.</summary>
+    [Fact]
+    public void WhereTheMarkOfAFileCannotBeCleared_TheRestOfTheFolderGoes()
+    {
+        var file = new FileInfo(Make(@"repo\objects\ab\kept"));
+        Make(@"repo\objects\ab\other");
+        Make(@"repo\objects\zz\last");
+        Make(@"repo\readme.txt", readOnly: false);
+        var refused = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.WriteAttributes, AccessControlType.Deny);
+        var access = file.GetAccessControl();
+        access.AddAccessRule(refused);
+        file.SetAccessControl(access);
+        try
+        {
+            Assert.ThrowsAny<UnauthorizedAccessException>(() => File.SetAttributes(file.FullName, FileAttributes.Normal));
+            Assert.ThrowsAny<Exception>(() => LocalDelete.Folder(At("repo")));
+            Assert.Equal(
+                [At(@"repo\objects"), At(@"repo\objects\ab"), file.FullName],
+                Directory.EnumerateFileSystemEntries(At("repo"), "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal));
+            Assert.True(IsReadOnly(file.FullName));
+        }
+        finally
+        {
+            access.RemoveAccessRule(refused);
+            file.SetAccessControl(access);
+        }
     }
 
     /// <summary>What a link in the folder leads to is not in the folder: it stays, and as it is.</summary>

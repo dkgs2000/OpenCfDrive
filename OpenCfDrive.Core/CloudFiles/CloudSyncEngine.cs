@@ -1462,6 +1462,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         LookAtWholeDriveIfDue(full);
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
+        _pinMarks?.KeepTheRest(); // folders made here have their rows now
         if (_server is not { IsOnline: false })
         {
             _shown?.RunDone(); // offline, the folders wait on
@@ -2808,7 +2809,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Looking through the folder and deleting it lists each one in it. Told
         // as read by a program, they would be looked at on the server, which has
-        // none of them, and that would have this one deleted again.
+        // none of them, and that would have this one deleted again. The folder
+        // above too: .NET looks the one to delete up in it.
+        using var above = _reads?.LetGoOf(Path.GetDirectoryName(record.LocalPath)!);
         using var own = _reads?.LetGoUnder(record.LocalPath);
 
         if (IsEmptyFolderTheServerCannotKeep(record))
@@ -4145,7 +4148,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _watcher.Created += (_, e) =>
         {
             RecordChanged(e.FullPath);
-            _pinMarks.Came(e.FullPath);
+            _pinMarks.Came(e.FullPath, inFolder: true);
         };
         _watcher.Changed += (_, e) =>
         {
@@ -4165,7 +4168,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _watcher.Renamed += (_, e) =>
         {
             RecordWatcherRename(e.OldFullPath, e.FullPath);
-            _pinMarks.Came(e.FullPath);
+            _pinMarks.Came(e.FullPath, inFolder: false);
         };
 
         // More changes at once than its buffer holds (an archive unpacked, a
@@ -4204,7 +4207,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// request: the provider downloads (hydrates) or drops (dehydrates) the
     /// local copy. Both are idempotent, so the watcher events our own
     /// hydrate/dehydrate raise end here as no-ops. A folder is gone through
-    /// only when its mark is another than before (<see cref="PinMarks"/>). A
+    /// only when its mark is another than before (<see cref="PinMarks"/>), and
+    /// again after a restart if the service was stopped before it was through. A
     /// file that comes to a kept folder later is not here for that: the next
     /// full run downloads it.
     /// </summary>
@@ -4232,7 +4236,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _ = Task.Run(async () =>
+        var request = Task.Run(async () =>
         {
             List<string> files;
             try
@@ -4280,8 +4284,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
                 }
             }
+
+            if (isFolder)
+            {
+                _pinMarks?.ActedOn(localPath, mark);
+            }
         });
+        _pinRequests[request] = 0;
+        request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
     }
+
+    /// <summary>The marks being acted on.</summary>
+    private readonly ConcurrentDictionary<Task, byte> _pinRequests = new();
+
+    /// <summary>Until all marks seen so far were acted on, or the engine was stopped before that; for tests.</summary>
+    internal Task WhenMarksAreActedOnAsync() => Task.WhenAll(_pinRequests.Keys);
 
     /// <summary>
     /// The files in a folder that was marked, at any depth. All of them before

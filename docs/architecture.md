@@ -211,7 +211,8 @@ The invariants below spell out how.
   (`FETCH_PLACEHOLDERS` comes only for a folder not listed yet), but an oplock
   tells: each folder opened before is held open in a way that conflicts with
   listing it, with a read and handle oplock, and Windows asks the holder to let
-  go when a program wants to list it.
+  go when a program wants to list it. After a start, folders are followed from
+  the first full run that has sent its uploads: what is read before is not told.
   - The program waits until it is let go. So a thread that does nothing else
     lets go first of all; what follows is done on others. Measured: 0.4 ms a
     folder, and two handles for each.
@@ -262,8 +263,9 @@ The invariants below spell out how.
       the shell lists the folder it is in, and, on a server that keeps no empty
       folders, for seeing whether one that is not listed there is empty here;
     - one with all below it (`LetGoUnder`) for removing a folder the server
-      deleted, and for finding the files in a folder that was set to "Always
-      keep" or "Free up space". Not for as long as those are downloaded.
+      deleted, with the one it is in, where .NET looks it up; and for finding
+      the files in a folder that was set to "Always keep" or "Free up space".
+      Not for as long as those are downloaded.
 
     Letting go of a folder changes the times that the one above it keeps of it,
     which Windows reports as a change there. So the one above goes first.
@@ -775,7 +777,15 @@ The invariants below spell out how.
   - As the store has it across restarts, the first change after a start needs no
     guess: a mark set while the service was stopped is acted on then, one from
     before is not. (After an update from a version that kept none, a mark is
-    acted on once more.)
+    acted on once more.) It has the mark only once all that was in the folder
+    was gone through: where the service stops before that, the first change
+    after the next start has it done again.
+  - Windows gives a folder the mark of the one it is made in or moved to. That
+    is no request, or what is opened in it would be freed at the next change in
+    it. The store has it once the folder has a row, which is when the server has
+    the folder.
+  - A file that is in use while its folder is freed stays on this PC: it is not
+    tried again.
   - A file that comes to a kept folder later, from the server or moved in
     online-only, is downloaded by the next full run.
 

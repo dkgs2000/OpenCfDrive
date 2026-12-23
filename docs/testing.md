@@ -189,7 +189,10 @@ evidence that the client depends on rclone alone.
 In the E2E service, the background sync runs only when a scenario asks for a
 run, through the service's `sync` control request, which is answered once the
 run has finished. So each scenario sees exactly the server calls it caused. The
-30 s schedule itself is unit-tested (`SyncSchedulerTests`).
+30 s schedule itself is unit-tested (`SyncSchedulerTests`). One thing is looked
+at without a run: an opened folder that a window shows or a program lists. A
+script that lists such a folder can cause a listing on the server a moment
+later (see S44).
 
 That request lists every folder the client keeps current. The timer's own runs
 list only those that are due: a folder whose listing came back the same waits

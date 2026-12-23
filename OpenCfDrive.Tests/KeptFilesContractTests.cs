@@ -503,23 +503,46 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         var file = Path.Combine(docs, "kept.txt");
         Run($"/c type \"{file}\" > nul");
         var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
-        await FreeAsync("docs");
+        await FreeAsync(drive, "docs");
         await freed.WaitAsync(Timeout);
 
         Run($"/c type \"{file}\" > nul");
         Assert.True(CloudPlaceholderService.HasLocalData(file));
         Directory.SetLastWriteTimeUtc(docs, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)); // as a file saved in it does
-        await FreeAsync("other");
+        await FreeAsync(drive, "other");
         Assert.Single(drive.Logged, message => message.Contains("'docs' was marked", StringComparison.Ordinal));
         Assert.True(CloudPlaceholderService.HasLocalData(file), "The file opened later was freed.");
         Assert.Empty(drive.Problems);
+    }
 
-        async Task FreeAsync(string folder)
-        {
-            var marked = drive.Next($"Free up space: '{folder}' was marked");
-            File.SetAttributes(drive.PathOf(folder), File.GetAttributes(drive.PathOf(folder)) | Unpinned);
-            await marked.WaitAsync(Timeout);
-        }
+    /// <summary>
+    /// A folder made in one that was freed has its mark, which Windows gives
+    /// it. That is no request, and is none after a restart: by then the folder
+    /// has a row to keep it with.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderMadeInAFreedOne_IsNotFreedForThat_NorAfterARestart()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "other/a.txt", "a"u8.ToArray());
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        await FreeAsync(drive, "docs");
+        var made = drive.PathOf(@"docs\new");
+        var sent = drive.Next("Uploaded 'docs/new/file.txt'");
+        Directory.CreateDirectory(made);
+        File.WriteAllText(Path.Combine(made, "file.txt"), "new");
+        await sent.WaitAsync(Timeout);
+        Assert.True((File.GetAttributes(made) & Unpinned) != 0, "Windows did not give the new folder the mark.");
+        await drive.RestAsync();
+        await drive.StopAsync();
+
+        await drive.StartAsync();
+        Directory.SetLastWriteTimeUtc(made, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)); // as a file saved in it does
+        await FreeAsync(drive, "other");
+        Assert.DoesNotContain(drive.Logged, message => message.Contains("'docs/new' was marked", StringComparison.Ordinal));
+        Assert.Empty(drive.Problems);
     }
 
     /// <summary>An empty file added to a kept folder is here at once: not asked for at every run.</summary>
@@ -684,6 +707,14 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await drive.StartAsync();
         Run($"/c dir /b \"{drive.PathOf("docs")}\"");
         return drive;
+    }
+
+    /// <summary>A folder set to "Free up space", as <c>attrib +U</c> does: the folder only.</summary>
+    private static async Task FreeAsync(Drive drive, string folder)
+    {
+        var marked = drive.Next($"Free up space: '{folder}' was marked");
+        File.SetAttributes(drive.PathOf(folder), File.GetAttributes(drive.PathOf(folder)) | Unpinned);
+        await marked.WaitAsync(Timeout);
     }
 
     /// <summary>docs\kept.txt, set to "Always keep on this device" as Explorer does, and downloaded by that.</summary>

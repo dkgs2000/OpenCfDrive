@@ -411,16 +411,16 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// What a folder was last seen marked as (see <see cref="PinMarks"/>). Kept
-    /// with its row, as <see cref="MarkListed"/> is.
+    /// with its row, as <see cref="MarkListed"/> is. False where it has none.
     /// </summary>
-    public void SetPinMark(string localPath, PinMark mark)
+    public bool SetPinMark(string localPath, PinMark mark)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = "UPDATE Files SET PinMark = @mark WHERE LocalPath = @localPath COLLATE NOCASE AND IsDirectory = 1;";
         command.Parameters.AddWithValue("@mark", (int)mark);
         command.Parameters.AddWithValue("@localPath", localPath);
-        command.ExecuteNonQuery();
+        return command.ExecuteNonQuery() > 0;
     }
 
     /// <summary>The folders with a mark, by local path (<see cref="SetPinMark"/>).</summary>

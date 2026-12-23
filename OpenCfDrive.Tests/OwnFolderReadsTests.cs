@@ -12,7 +12,7 @@ namespace OpenCfDrive.Tests;
 /// connected: its watch of the folders and the oplocks on them are the real
 /// ones. <see cref="FolderReadContractTests"/> has the same on a drive.
 /// </summary>
-public sealed class OwnFolderReadsTests : IAsyncDisposable
+public sealed class OwnFolderReadsTests : IAsyncLifetime
 {
     private const FileAttributes Marks = CloudSyncEngine.PinnedAttribute | CloudSyncEngine.UnpinnedAttribute;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
@@ -26,6 +26,9 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
     private FolderReads _reads = null!;
     private CloudSyncEngine? _engine;
 
+    /// <summary>What a test does at a message of the engine, which waits for it.</summary>
+    private Action<string>? _atMessage;
+
     public OwnFolderReadsTests()
     {
         _store = new SqliteMetadataStore(Path.Combine(_folder, "state.db"));
@@ -38,7 +41,9 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
     {
         await StopAsync();
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
@@ -56,18 +61,26 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
     {
         _time = new ManualTime();
         _reads = new FolderReads(time: _time, whileScreenIsOff: true);
-        _reads.Read += _read.Add;
         _engine = new CloudSyncEngine(
             Path.Combine(_folder, "drive"), "none:", new RcloneEndpoint("http://127.0.0.1:1"), _store.DbPath, Log,
             folderChanged: _ => { }, itemChanged: _ => { }, windows: new TestWindows(), reads: _reads);
+        _reads.Read += _read.Add; // after the engine's own: what is told here, it has taken up
         _engine.StartWatcher();
         return _engine;
     }
 
+    /// <summary>
+    /// Stops the engine once it has seen all that was done in the drive, and
+    /// acted on it: nothing uses its store then.
+    /// </summary>
     private async Task StopAsync()
     {
         if (_engine is { } engine)
         {
+            var last = $"last{Guid.NewGuid():N}";
+            Directory.CreateDirectory(At(last));
+            await MarkAndWaitAsync(last, PinMark.Free);
+            await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
             _engine = null;
             await engine.DisposeAsync();
         }
@@ -75,6 +88,7 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
 
     private void Log(string message)
     {
+        _atMessage?.Invoke(message);
         _logged.Enqueue(message);
         foreach (var (source, text) in _awaited)
         {
@@ -97,11 +111,20 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
     /// <summary>...and waits until that is acted on: all that was done in the drive before it was seen by then.</summary>
     private async Task MarkAndWaitAsync(string folder, PinMark mark)
     {
+        var acted = ActedOn(folder);
+        Mark(folder, mark);
+        await acted.WaitAsync(Timeout);
+    }
+
+    /// <summary>When the folder is next gone through for its mark.</summary>
+    private Task ActedOn(string folder)
+    {
         var acted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _awaited[acted] = $"'{folder}' was marked";
-        Mark(folder, mark);
-        await acted.Task.WaitAsync(Timeout);
+        return acted.Task;
     }
+
+    private static bool HasOwnMark(string file) => (File.GetAttributes(file) & Marks) != 0;
 
     /// <summary>
     /// Makes a file in a folder and deletes it. Windows reports the folder as
@@ -171,11 +194,91 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
         Mark("other", PinMark.Keep);
         Start();
         ChangeSomethingIn("docs");
-        var acted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _awaited[acted] = "Always keep on this device: 'other' was marked";
+        var acted = ActedOn("other");
         ChangeSomethingIn("other");
-        await acted.Task.WaitAsync(Timeout);
+        await acted.WaitAsync(Timeout);
         Assert.Equal(0, TimesActedOn("docs"));
+    }
+
+    /// <summary>
+    /// The service stops when the first file of a folder was freed: the others
+    /// are at the first change in the folder after the next start. (A file that
+    /// was not sent, as a plain one, is freed once it is, by its own mark.)
+    /// </summary>
+    [Fact]
+    public async Task AMarkTheServiceStoppedOn_IsActedOnAgain_UntilItIsThrough()
+    {
+        string[] files = [At(@"docs\a.txt"), At(@"docs\sub\b.txt"), At(@"docs\sub\deep\c.txt")];
+        foreach (var file in files)
+        {
+            File.WriteAllText(file, "file");
+        }
+
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stopped = new ManualResetEventSlim();
+        _atMessage = message =>
+        {
+            if (message.Contains("has changes that are not on the server yet", StringComparison.Ordinal))
+            {
+                first.TrySetResult();
+                stopped.Wait(Timeout);
+            }
+        };
+        var engine = Start();
+        Mark("docs", PinMark.Free);
+        await first.Task.WaitAsync(Timeout);
+        _engine = null;
+        await engine.DisposeAsync();
+        stopped.Set();
+        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.Single(files, HasOwnMark);
+
+        _atMessage = null;
+        engine = Start();
+        var acted = ActedOn("docs");
+        ChangeSomethingIn("docs");
+        await acted.WaitAsync(Timeout);
+        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.All(files, file => Assert.True(HasOwnMark(file), $"'{file}' was left out."));
+
+        // All through now: no request after the next start.
+        await StopAsync();
+        _logged.Clear();
+        Start();
+        ChangeSomethingIn("docs");
+        await MarkAndWaitAsync("other", PinMark.Free);
+        Assert.Equal(0, TimesActedOn("docs"));
+    }
+
+    /// <summary>Windows gives a folder the mark of the one it is made in or moved to: that is no request, and its files get none.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFolderThatIsNewInAMarkedOne_IsNotActedOn_UntilItIsMarkedItself(bool moved)
+    {
+        Start();
+        await MarkAndWaitAsync("docs", PinMark.Free);
+        if (moved)
+        {
+            Directory.Move(At("other"), At(@"docs\new"));
+        }
+        else
+        {
+            Directory.CreateDirectory(At(@"docs\new"));
+        }
+
+        Assert.True(HasOwnMark(At(@"docs\new")), "Windows did not give it the mark.");
+        var file = At(@"docs\new\file.txt");
+        File.WriteAllText(file, "file");
+        ChangeSomethingIn(@"docs\new");
+        Directory.CreateDirectory(At("next"));
+        await MarkAndWaitAsync("next", PinMark.Free); // at once: maybe before it is seen that it was made
+        Assert.Equal(0, TimesActedOn("docs/new"));
+        Assert.False(HasOwnMark(file));
+
+        await MarkAndWaitAsync("docs/new", PinMark.Keep);
+        await MarkAndWaitAsync("docs/new", PinMark.Free);
+        Assert.Equal(2, TimesActedOn("docs/new"));
     }
 
     /// <summary>A new folder has not the mark of the one that had its name before: marked as that was, it is gone through.</summary>
@@ -217,6 +320,30 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
         Assert.False(Directory.Exists(At("docs")));
         Assert.Equal("other/", Assert.Single(_store.GetDirectories()).RemotePath);
         Assert.True(_reads.IsHeld(At("other")));
+        NothingWasTold();
+    }
+
+    /// <summary>
+    /// Nor is the folder it was in, in which it is looked up to be deleted.
+    /// Each is held anew before: what was still to be told of it by then would
+    /// have it let go otherwise, and the read not told.
+    /// </summary>
+    [Fact]
+    public void AFolderTheServerDeleted_IsNoReadOfTheOneItWasIn()
+    {
+        var engine = Start();
+        string[] folders = ["docs", @"docs\sub", @"docs\sub\deep"];
+        Hold(folders);
+        foreach (var folder in folders)
+        {
+            Directory.GetFileSystemEntries(At(folder));
+            Assert.True(_read.TryTake(out var told, Timeout));
+            Assert.Equal(At(folder), told);
+        }
+
+        Hold(folders);
+        engine.ApplyServerDirectoryDelete(_store.GetByRemotePath("docs/sub/")!, DateTimeOffset.UtcNow);
+        Assert.Equal((true, false), (Directory.Exists(At("docs")), Directory.Exists(At(@"docs\sub"))));
         NothingWasTold();
     }
 
