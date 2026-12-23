@@ -416,9 +416,10 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 
 The sync state is what tells a file you edited from one that changed on the
 server. If it is missing or damaged, the drive doesn't start and the app says
-so, because old files could go over newer ones otherwise. If a restart doesn't
-help, choose a new, empty drive folder in Settings. The old folder stays as a
-normal folder, so copy over what you edited there and was not uploaded yet.
+so, because old files could go over newer ones otherwise. If **Restart syncing**
+in the icon's menu doesn't help, choose a new, empty drive folder in Settings.
+The old folder stays as a normal folder, so copy over what you edited there and
+was not uploaded yet.
 
 ## Good to know
 

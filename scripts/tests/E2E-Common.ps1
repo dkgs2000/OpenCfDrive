@@ -1511,7 +1511,7 @@ function Invoke-OpenCfDriveE2E {
         if (-not $KeepRegistration) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             $proc.WaitForExit(10000) | Out-Null
-            $onServer = @(Get-RemoteListing) -join "`n"
+            $onServer = @(Get-RemoteListing | Sort-Object) -join "`n"
             Remove-Item -LiteralPath "$stateDb-wal", "$stateDb-shm" -Force -ErrorAction SilentlyContinue
             [System.IO.File]::WriteAllText($stateDb, "damaged " * 1000)
             foreach ($problem in "could not be opened", "is missing") {
@@ -1527,7 +1527,7 @@ function Invoke-OpenCfDriveE2E {
                 $proc.WaitForExit(10000) | Out-Null
             }
             if (Test-Path -LiteralPath $stateDb) { throw "The service made a new database for a drive that lost its own." }
-            if ((@(Get-RemoteListing) -join "`n") -ne $onServer) { throw "The service changed the server without the drive's database." }
+            if ((@(Get-RemoteListing | Sort-Object) -join "`n") -ne $onServer) { throw "The service changed the server without the drive's database." }
             Write-E2ELog "A damaged and a missing database are errors at the start, and nothing is synced"
         }
 

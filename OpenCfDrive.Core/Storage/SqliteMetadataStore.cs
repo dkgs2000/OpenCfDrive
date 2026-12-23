@@ -45,7 +45,7 @@ public sealed class SqliteMetadataStore
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SqliteException)
         {
             throw new InvalidDataException(
-                $"The drive's database could not be opened, so nothing is synced. Restart OpenCfDrive to try again. If that does not help, {WayOut} " +
+                $"The drive's database could not be opened, so nothing is synced. To try again, choose Restart syncing in the icon's menu. If that does not help, {WayOut} " +
                 $"({ex.Message} '{dbPath}')",
                 ex);
         }
