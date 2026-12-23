@@ -710,6 +710,13 @@ public sealed partial class RcloneRcClient : IDisposable
             srcRemote = sourceRemote,
             dstFs = once,
             dstRemote = destinationRemote,
+
+            // What is moved goes over a file at its new name whatever that
+            // file's size and time: the caller has looked at it. rclone
+            // compares the two otherwise, and deletes the moved one if they
+            // seem the same: by the size alone, on a server without hashes
+            // that keeps no file's time (plain WebDAV).
+            _config = new { IgnoreTimes = true },
         };
 
         await PostWhileAliveAsync("operations/movefile", payload, cancellationToken).ConfigureAwait(false);
