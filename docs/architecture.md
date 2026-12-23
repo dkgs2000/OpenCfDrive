@@ -1179,22 +1179,19 @@ move exist on only some remotes, so they aren't used either.
     user is told once for each reason. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
-    whole drive is next read, within the hour. A rename
-    that fails is sent again the same way, after the same waits; until it
-    goes, what is at or under its names waits too (an upload into a folder
-    whose rename failed would make the old folder again on the server), and so
-    does a rename or delete of what is above a path held. Its wait is its
-    own: a delete of a file whose upload waits isn't held by that wait.
-    A rename the server forbids (403) is told and not tried again, as Nextcloud
-    does: asked again it would not change, and what is under it would wait
-    for good. Nor is a delete that failed, for whatever reason. The server keeps its item, and so does this PC: a deleted one
-    comes back with the next listing, and a renamed one gets its old name
-    back here at once. If it cannot (another item has that name by now, or a
-    program has it open), a file that is all on this PC is sent under its
-    new name as a file of its own; a folder, or a file not downloaded, waits
-    and is tried again as after any other failure. A file another program
-    holds open is asked of the disk at each run, and sent once it opens. In memory only:
-    the service looks for everything not sent when it starts.
+    whole drive is next read, within the hour. A file another program holds
+    open is asked of the disk at each run, and sent once it opens. In memory
+    only: the service looks for everything not sent when it starts.
+  - A rename or a delete that fails while the server is there is told, and not
+    tried again. The server keeps its item, and so does this PC: a deleted one
+    comes back with the next listing, and a renamed one gets its old name back
+    here at once. If it cannot (another item has that name by now, or a program
+    has it open), a file that is all on this PC is sent under its new name as a
+    file of its own. A folder, or a file not downloaded, which this PC may not
+    have all of, waits instead: its rename is sent again after the same waits
+    as an upload. Until it goes, what is at or under its names waits too (an
+    upload into the folder would make the old one again on the server), and so
+    does a rename or delete of what is above a path held.
   - rclone's WebDAV deletes the file on the server after an upload that failed,
     the version that was there before it included (rclone/rclone#3274). A
     test expects it, and fails with an rclone that does it no more.

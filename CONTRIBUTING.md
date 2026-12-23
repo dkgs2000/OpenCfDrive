@@ -56,9 +56,9 @@ problem, so we can agree on the cause before working on a fix.
   has to be kept up to date, and rules for special cases such as a restart, need
   a very good reason.
 - **No retries, except for uploads and downloads.** Anything else that fails,
-  such as a delete, isn't tried again on its own. Whatever fails, the user is
-  told. What is done while offline isn't a failure: it's sent once the server is
-  back. (One older case still retries: a rename that failed.)
+  such as a rename or a delete, isn't tried again on its own. Whatever fails,
+  the user is told. What is done while offline isn't a failure: it's sent once
+  the server is back.
 - **Sync behaves like Nextcloud's and OneDrive's clients.** A change to how
   conflicts, deletes, renames or offline edits are handled says what those
   clients do in the same case, and matches it.
