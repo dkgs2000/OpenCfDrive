@@ -248,6 +248,17 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
+    /// <summary>Where what was at this path is after the renames waiting for the server.</summary>
+    public string PlaceOf(string localPath)
+    {
+        lock (_gate)
+        {
+            return _changes
+                .Where(c => c.NewLocalPath is not null)
+                .Aggregate(localPath, (path, c) => IsAtOrUnder(path, c.LocalPath) ? c.NewLocalPath + path[c.LocalPath.Length..] : path);
+        }
+    }
+
     /// <summary>
     /// The latest rename waiting for the server of the item at this server
     /// path, or of a folder above it (by the server paths they were reported

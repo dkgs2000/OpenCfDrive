@@ -1224,7 +1224,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _changes.LoadJournal();
-        _ = Task.Run(() =>
+        _lookedAtStart = Task.Run(() =>
         {
             try
             {
@@ -1234,7 +1234,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 ReportProblem($"Looking for changes made while OpenCfDrive was not running failed: {ex.Message}");
             }
-
+        });
+        _lookedAtStart.ContinueWith(_ =>
+        {
             // Explorer may hang, and holds up no sync.
             if (_shown is { } shown)
             {
@@ -1243,7 +1245,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             // Whatever happened above, the drive syncs.
             _scheduler?.Start();
-        });
+        }, TaskScheduler.Default);
     }
 
     /// <summary>
@@ -1324,6 +1326,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
+        // One asked for meanwhile ("sync now") would bring back under its old
+        // name what the look is about to find renamed.
+        await _lookedAtStart.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         LookAtWholeDriveIfDue(full);
 
         // Windows does not report the mark of the top folder itself.
@@ -4775,6 +4780,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
 
+    /// <summary>The look at the whole drive when the service starts.</summary>
+    private Task _lookedAtStart = Task.CompletedTask;
+
     /// <summary>
     /// What the watch of the drive missed is found by reading the whole
     /// drive, as Nextcloud does: after the watch lost changes, and every
@@ -4803,8 +4811,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Changes made here while the service was not running, found when it
-    /// starts (Nextcloud's local discovery does the same): edited or new
-    /// files are uploaded, new folders created on the server, with the first
+    /// starts (Nextcloud's local discovery does the same): what was renamed or
+    /// moved is renamed on the server, edited or new files are uploaded, new
+    /// folders created there, with the first
     /// run. Deletes are not taken from it: unregistering the drive removes
     /// every online-only file, and that must never delete them on the server.
     /// What is missing comes back from the server instead; the deletes made
@@ -4818,9 +4827,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // What failed and waits for its next try is left to that: found
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
-        foreach (var folder in Directory.EnumerateDirectories(_syncRootPath, "*", options))
+        var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList();
+        var unsynced = Directory.EnumerateFiles(_syncRootPath, "*", options)
+            .Where(file => !IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
+            .ToList();
+        if (DiscoverRenames(allFolders.Concat(unsynced)) is not { } renames)
         {
-            if (!_retries.Has(folder) && _store.GetByRemotePath(RelativeOf(folder) + "/") is null && !_placeholders.QueryState(folder).IsPlaceholder)
+            DiscoverLocalChanges();
+            return;
+        }
+
+        foreach (var folder in allFolders)
+        {
+            // A new one can have the name of one that was renamed.
+            if (!_retries.Has(folder) && !_placeholders.QueryState(folder).IsPlaceholder &&
+                (_store.GetByRemotePath(RelativeOf(folder) + "/") is null || _changes.IsPendingAt(folder)))
             {
                 _changes.Changed(folder);
                 _itemStates.WaitingToUpload(folder);
@@ -4829,23 +4850,77 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        foreach (var file in unsynced)
         {
-            if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
-            {
-                _changes.Changed(file);
-                _itemStates.WaitingToUpload(file);
-                _conflicts.Found(file);
-                files++;
-            }
+            _changes.Changed(file);
+            _itemStates.WaitingToUpload(file);
+            _conflicts.Found(file);
+            files++;
         }
 
         // What was not sent before, and need not be now.
         _transfers.RemoveNotSent(path => LocalPathOf(path) is var local && !(File.Exists(local) && HasUnsyncedLocalChanges(local)));
 
-        if (files + folders > 0)
+        if (renames + files + folders > 0)
         {
-            _log?.Invoke($"Changes found on the drive: {files} file(s) and {folders} folder(s) are sent to the server.");
+            _log?.Invoke($"Changes found on the drive: {renames} rename(s), {files} file(s) and {folders} folder(s) are sent to the server.");
+        }
+    }
+
+    /// <summary>
+    /// Records what was renamed or moved while the service was not running, as
+    /// Windows would have reported it. A placeholder keeps the server path it
+    /// was given; what is not where that and the renames waiting for the server
+    /// say was moved. Each is recorded once it can be made on the server: a
+    /// folder before what is in it, and none to a name that another one has
+    /// yet to leave. Two that took each other's names never could be: one gets
+    /// its conflict name.
+    /// </summary>
+    /// <param name="localPaths">Folders before what is in them.</param>
+    /// <returns>How many; null when one was given its conflict name: the drive is to be read again.</returns>
+    private int? DiscoverRenames(IEnumerable<string> localPaths)
+    {
+        var items = localPaths
+            .Select(path => (Path: path, ServerPath: _placeholders.ServerPathOf(path)))
+            .Where(item => item.ServerPath is not null)
+            .Select(item => (item.Path, Row: _store.GetByRemotePath(item.ServerPath!)))
+            .Where(item => item.Row is not null)
+            .Select(item => (item.Path, Row: item.Row!))
+            .ToList();
+        for (var renames = 0; ;)
+        {
+            var before = renames;
+            var moved = items
+                .Select(item => (item.Path, item.Row, From: _changes.PlaceOf(item.Row.LocalPath)))
+                .Where(item => !LocalChanges.Same(item.Path, item.From) &&
+                               _placeholders.ServerPathOf(item.From) != item.Row.RemotePath) // else it is there as well, and this one is a copy
+                .ToList();
+            var taken = moved.Select(item => item.From).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var seen = new List<string>();
+            foreach (var (path, row, from) in moved.Where(item => !seen.Any(folder => LocalChanges.IsUnder(item.Path, folder))))
+            {
+                seen.Add(path);
+                if (!taken.Contains(path))
+                {
+                    _conflicts.Renamed(from, path);
+                    _changes.Renamed(from, path, row.RemotePath, null, _placeholders.QueryState(path).FileId);
+                    renames++;
+                }
+            }
+
+            if (moved.Count == 0)
+            {
+                return renames;
+            }
+
+            if (renames == before)
+            {
+                var (path, row, _) = moved[0];
+                var aside = ConflictCopies.PathFor(path, Directory.GetLastWriteTime(path));
+                Directory.Move(path, aside); // files too
+                ReportConflict(aside, $"'{RelativeOf(path)}' and another item took each other's names; both are kept, this one as '{RelativeOf(aside)}'.");
+                return null;
+            }
         }
     }
 

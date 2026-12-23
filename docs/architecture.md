@@ -337,8 +337,15 @@ The invariants below spell out how.
   schedule: 62 s after going offline, then one more 62 s per failed check, at
   most 8 × 62 s. The app shows "Offline".
 - **Changes made while the service was not running are sent when it starts**,
-  as Nextcloud's local discovery finds them: edited and new files are
-  uploaded, new folders created. Deletes are not taken from it: unregistering
+  as Nextcloud's local discovery finds them: what was renamed or moved is
+  renamed there, edited and new files are uploaded, new folders created. No sync
+  run starts before the look is over. A renamed item is told by its placeholder,
+  which keeps the server path it was last given (its file identity) wherever it
+  goes: where that, with the renames in the journal, says it is not where it is,
+  the rename is recorded as if Windows had reported it (`DiscoverRenames`). Two
+  items that took each other's names have no order of renames that does it: one
+  gets a conflict name. A rename that changes only upper and lower case is not
+  found. Deletes are not taken from the look: unregistering
   the drive removes every online-only file, and that must never delete them on
   the server. What is missing comes back from the server instead; the deletes
   made before the service stopped are in the journal.
@@ -472,8 +479,8 @@ The invariants below spell out how.
   refused for a read-only file, or `rd` for a folder that is not empty, and the
   item is renamed after that, it is renamed on the server too, not deleted. The
   journal keeps the ids, so this is so after a restart as well; there a rename
-  whose item is at neither name still counts, as nobody reports what is done
-  while the service is stopped; but not where the file it was to replace is still
+  whose item is at neither name still counts, as it can have been deleted
+  while the service was stopped; but not where the file it was to replace is still
   at that name, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
 - **Moves and deletes are made on the server in the order they were made

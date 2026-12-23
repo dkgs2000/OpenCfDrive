@@ -275,7 +275,8 @@ already downloaded.
 - **Your changes go to the server.** That includes new files, edits, deletes,
   renames, moves and new folders, empty ones too.
 - **Changes made while OpenCfDrive wasn't running** are found and sent when it
-  starts. Edited and new files are uploaded, and new folders are created.
+  starts. What you renamed or moved is renamed on the server, edited and new
+  files are uploaded, and new folders are created.
   Deletes made while it was off are not sent: the missing files come back from
   the server instead.
 - **Files are downloaded when opened.** **Free up space** removes the local copy

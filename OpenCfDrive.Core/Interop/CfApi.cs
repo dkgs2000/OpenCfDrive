@@ -113,6 +113,15 @@ internal static class CfApi
         out long convertUsn,
         IntPtr overlapped);
 
+    /// <summary>Only ever asked for the basic information (info class 0).</summary>
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    internal static extern int CfGetPlaceholderInfo(
+        IntPtr fileHandle,
+        int infoClass,
+        IntPtr info,
+        uint infoLength,
+        out uint returnedLength);
+
     /// <summary>A handle with no more than attribute access will do.</summary>
     [DllImport("cldapi.dll", ExactSpelling = true)]
     internal static extern int CfSetPinState(
@@ -227,6 +236,22 @@ internal struct CF_FS_METADATA
 {
     public CF_FILE_BASIC_INFO BasicInfo;
     public long FileSize;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct CF_PLACEHOLDER_BASIC_INFO
+{
+    /// <summary>CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH.</summary>
+    public const int MaxFileIdentityLength = 4096;
+
+    public CF_PIN_STATE PinState;
+    public int InSyncState;
+    public long FileId;
+    public long SyncRootFileId;
+    public uint FileIdentityLength;
+
+    /// <summary>The first byte of it.</summary>
+    public byte FileIdentity;
 }
 
 [StructLayout(LayoutKind.Sequential)]

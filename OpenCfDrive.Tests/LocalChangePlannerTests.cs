@@ -376,6 +376,39 @@ public class LocalChangePlannerTests
         Assert.Equal((Local("a"), Local("b")), (move.OldLocalPath, move.NewLocalPath));
     }
 
+    /// <summary>
+    /// Renamed again while the service was stopped, which is found at the start
+    /// from where the journal says the folder is: the server gets one rename,
+    /// from the name it knows; also where Windows had refused the first one.
+    /// </summary>
+    [Fact]
+    public void RenamedAgain_WhileTheServiceIsStopped_IsOneRename()
+    {
+        using var temp = new TempDatabase();
+        new LocalChanges(temp.Store).Renamed(Local("docs"), Local("papers"), "docs/", null, 1);
+        var changes = Restarted(temp);
+        changes.Renamed(changes.PlaceOf(Local("docs")), Local("archive"), "docs/", null, 1);
+
+        var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("archive", fileId: 1), DateTimeOffset.UtcNow);
+        var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
+        Assert.Equal((Local("docs"), Local("archive")), (move.OldLocalPath, move.NewLocalPath));
+    }
+
+    [Fact]
+    public void ThePlaceOfAnItem_FollowsTheRenamesWaiting_InOrder()
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Renamed(Local("b"), Local("c"), "b/", null);
+        changes.Renamed(Local("a"), Local("b"), "a/", null);
+        changes.Renamed(Local("b/sub"), Local("top"), "a/sub/", null);
+        changes.Deleted(Local("c/gone.txt"), "b/gone.txt", 0, isDirectory: false);
+
+        Assert.Equal(
+            [Local("b/1.txt"), Local("top/2.txt"), Local("c/3.txt"), Local("c"), Local("ab")],
+            new[] { "a/1.txt", "a/sub/2.txt", "b/3.txt", "b", "ab" }.Select(path => changes.PlaceOf(Local(path))));
+    }
+
     /// <summary>The service was stopped and started: only what the journal kept is known.</summary>
     private static LocalChanges Restarted(TempDatabase temp)
     {
