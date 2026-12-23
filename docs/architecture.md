@@ -485,8 +485,9 @@ The invariants below spell out how.
   - Two become one (a rename of what was renamed, a delete of what was
     renamed, a delete inside a folder that is deleted) only if nothing
     between them has to do with any of their names.
-  - One that fails, or waits for its next try, holds every name it went
-    through, and with them all later ones that have to do with those.
+  - A rename that fails, or waits for its next try, holds every name it went
+    through, and with them all later ones that have to do with those. A delete
+    that fails is over (it is asked for once) and holds nothing.
   - `LocalChangePlannerTests.WhateverIsDone_TheServerEndsAsTheDrive` tries it
     on thousands of random histories, with failures and runs in between: the
     server must end up as the drive, and no step may write over or delete
@@ -902,7 +903,8 @@ the path holds once it is made (`After`):
    the server's) is looked at again and sent again, twice at most. Any other
    failure is looked at once: made after all (the answer was lost), a
    conflict, or nothing changed, and then the failure stands and the step is
-   tried again later (`UploadRetries`). An unreachable server isn't looked at:
+   tried again later (`UploadRetries`), except a delete, which is told and over.
+   An unreachable server isn't looked at:
    the run stops and the drive is offline.
    For an upload, "the version sent" is the file as the upload opened it, not
    whatever is at the path by then: it can be renamed, deleted or saved over
@@ -934,7 +936,7 @@ A move or a folder's delete has no time limit while rclone answers, as an
 upload (below): a folder moved file by file can take long, and broken off by a timeout it would be left
 half way.
 
-A failed rename or delete holds back what is at or under the names it went
+A failed rename holds back what is at or under the names it went
 through for that run: an upload into a folder whose rename failed would
 recreate the old folder on the server.
 

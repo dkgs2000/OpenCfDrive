@@ -574,6 +574,41 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A file saved again under the name of one whose delete failed goes over
+    /// the version the server kept: that is the one deleted here, not another
+    /// PC's, so there is no conflict.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileSavedAgain_AfterItsDeleteFailed_ReplacesTheOldOne()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        var sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "first");
+        await sent.WaitAsync(Timeout);
+
+        server.RefusalStatus = 409;
+        server.Refuses = "DELETE";
+        var failed = drive.Next("Delete propagation failed for 'note.txt'");
+        Run($"/c del \"{drive.PathOf("note.txt")}\"");
+        await failed.WaitAsync(Timeout);
+
+        sent = drive.Next("Uploaded 'note.txt'");
+        File.WriteAllText(drive.PathOf("note.txt"), "second version");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await sent.WaitAsync(Timeout);
+        Assert.Equal("second version", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
+        Assert.Equal("second version", File.ReadAllText(drive.PathOf("note.txt")));
+        Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
+        Assert.Single(drive.Problems);
+    }
+
+    /// <summary>
     /// A rename that the server does not allow (403) is told and undone here:
     /// tried again and again, it would hold the file for good. The file has
     /// its old name on both sides, an edit made just before the rename goes

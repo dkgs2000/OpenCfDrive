@@ -1355,12 +1355,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// were made (a folder's delete as one), new folders (parents first), then
     /// uploads, a few at a time. Offline nothing is sent and everything waits;
     /// a server that stops answering midway stops the run, and what is left
-    /// waits for the next one. A step that fails otherwise is tried again
-    /// later, each time after a longer wait (<see cref="UploadRetries"/>). A
-    /// move or delete keeps its changes meanwhile (the journal keeps them
-    /// across a restart), and what is at or under its names waits with it:
-    /// sent before it, an upload there would go to the old place, or be
-    /// deleted by it.
+    /// waits for the next one. A delete that fails otherwise is over; another
+    /// step is tried again later, each time after a longer wait
+    /// (<see cref="UploadRetries"/>). A move keeps its changes meanwhile (the
+    /// journal keeps them across a restart), and what is at or under its names
+    /// waits with it: sent before it, an upload there would go to the old place.
     /// </summary>
     private async Task SendLocalChangesAsync(CancellationToken cancellationToken)
     {
@@ -4128,13 +4127,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             failed = ex;
         }
 
-        // Either way: what the server still has comes back here with the next
-        // listing.
+        // What the server still has comes back here with the next listing. A
+        // file's row stays then: one saved under its name meanwhile is sent
+        // over that version, and is no conflict with it.
         if (isDirectory)
         {
             _store.DeleteTree(relative);
         }
-        else if (record is not null)
+        else if (record is not null && failed is null)
         {
             _store.DeleteByRemotePath(record.RemotePath);
         }

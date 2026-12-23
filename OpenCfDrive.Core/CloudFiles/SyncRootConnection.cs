@@ -955,7 +955,7 @@ public sealed class SyncRootConnection : IDisposable
             // makes an empty copy and deletes this one, and with it all that
             // is in it on the server.
             var populated = listed || fromDisk || IsListedRecently(directory);
-            if (!populated && !IsAnyOnDisk(directory))
+            if (!populated && !Directory.EnumerateFileSystemEntries(localDirectory).Any())
             {
                 TransferPlaceholders(info, [], StatusNetworkUnavailable, populated: false);
                 return;
@@ -1302,9 +1302,6 @@ public sealed class SyncRootConnection : IDisposable
         return (children.Count > 0 || _listedOk.ContainsKey(directory) || (directory.Length > 0 && _store.WasListed(directory))) &&
                children.All(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
     }
-
-    private bool IsAnyOnDisk(string directory) =>
-        _store.GetChildren(directory).Any(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
 
     /// <summary>
     /// The folder is made now: what was listed under its name was another one,
