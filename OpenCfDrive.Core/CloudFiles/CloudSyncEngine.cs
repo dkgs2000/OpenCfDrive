@@ -1156,7 +1156,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var usable = items.ToLookup(item => ServerNames.AreUsable(item.RelativePath));
         foreach (var item in usable[false].Where(item => _leftOut.TryAdd(item.RelativePath, 0)))
         {
-            ReportProblem($"'{item.RelativePath}' can't be shown here, because Windows can't use its name. It stays on the server.");
+            ReportProblem($"Windows can't use the name of '{item.RelativePath}', so it is not shown here. It stays on the server.");
         }
 
         return usable[true].ToList();

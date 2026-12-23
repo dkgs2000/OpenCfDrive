@@ -80,8 +80,8 @@ public sealed class ServerNamesTests : IDisposable
         Assert.Equal(folder + "ok.txt", Assert.Single(_store.GetAll()).RemotePath);
         Assert.Equal(
             [
-                $"'{folder}what?.md' can't be shown here, because Windows can't use its name. It stays on the server.",
-                $"'{folder}docs ' can't be shown here, because Windows can't use its name. It stays on the server.",
+                $"Windows can't use the name of '{folder}what?.md', so it is not shown here. It stays on the server.",
+                $"Windows can't use the name of '{folder}docs ', so it is not shown here. It stays on the server.",
             ],
             problems);
     }
