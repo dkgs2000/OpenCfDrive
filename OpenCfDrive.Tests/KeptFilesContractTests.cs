@@ -536,9 +536,55 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await FreeAsync(drive, "docs/sub");
         await freed.WaitAsync(Timeout);
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        // The next file of the folder comes; had this one been asked for, it would have been first.
+        var next = drive.Next("Always keep on this device: downloaded 'docs/next.txt'");
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/next.txt", "next"u8.ToArray());
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await next.WaitAsync(Timeout);
+        Assert.Single(server.Downloads, "/docs/sub/a.txt");
         Assert.False(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\sub\a.txt")), "The freed file was downloaded again.");
         Assert.True(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\kept.txt")));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A folder in the freed one that is kept (<c>attrib +P</c>, which marks only the folder) stays here.</summary>
+    [SkippableFact]
+    public async Task AKeptFolder_InOneThatIsFreed_StaysOnThisPC()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/sub/a.txt", "a"u8.ToArray());
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c dir /s /b \"{drive.PathOf("docs")}\" & type \"{drive.PathOf(@"docs\kept.txt")}\" > nul");
+        var kept = drive.Next("Always keep on this device: downloaded 'docs/sub/a.txt'");
+        var sub = drive.PathOf(@"docs\sub");
+        File.SetAttributes(sub, File.GetAttributes(sub) | Pinned);
+        await kept.WaitAsync(Timeout);
+
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
+        await FreeAsync(drive, "docs");
+        await freed.WaitAsync(Timeout);
+        await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\sub\a.txt")), "The kept folder was freed.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A folder freed and then kept is downloaded again: freeing it leaves no mark on what is in it.</summary>
+    [SkippableFact]
+    public async Task AFolderFreed_AndThenKept_IsDownloadedAgain()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c type \"{drive.PathOf(@"docs\kept.txt")}\" > nul");
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/kept.txt'");
+        await FreeAsync(drive, "docs");
+        await freed.WaitAsync(Timeout);
+
+        await KeepAsync(drive, byItsFolder: true);
         Assert.Empty(drive.Problems);
     }
 

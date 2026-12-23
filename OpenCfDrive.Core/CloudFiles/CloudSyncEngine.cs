@@ -3864,6 +3864,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        var inKept = isFolder && !keep && IsKept(localPath);
         var request = Task.Run(async () =>
         {
             List<string> files;
@@ -3890,10 +3891,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     if (!keep)
                     {
-                        // As Explorer does: in a kept folder, its own mark
-                        // says that this file is not kept.
-                        if (isFolder && !HasPin(file))
+                        if (isFolder && IsKept(file))
                         {
+                            // By its own mark, or by a folder in the freed one.
+                            if (!inKept || HasPin(file))
+                            {
+                                continue;
+                            }
+
+                            // By the folder the freed one is in: its own mark
+                            // says that it is not, as Explorer's does.
                             File.SetAttributes(file, File.GetAttributes(file) | UnpinnedAttribute);
                         }
 
