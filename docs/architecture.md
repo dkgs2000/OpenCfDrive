@@ -273,8 +273,11 @@ The invariants below spell out how.
     which Windows reports as a change there. So the one above goes first.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
-  what is already local, so nothing local is deleted; a folder never opened
-  shows empty and stays unlisted, so it is listed once the server answers.
+  what is already local, so nothing local is deleted. A folder with nothing
+  here, never opened, is an error (0x80070184, no network), as on a network
+  drive, and stays unlisted, so it is listed once the server answers. Not
+  shown empty: a program that moves it to another disk would make an empty
+  copy and delete this one, and the server's with it.
 - **A slow server is not one that is gone** (`ServerConnection.RunAsync`;
   issue #33, a folder of 10,000 files that opened empty). A listing with no
   answer after 10 s has the server checked, as Nextcloud's
@@ -321,9 +324,9 @@ The invariants below spell out how.
   reach the server (no answer, or a failure, and a check that fails too; no
   connection to rclone; or rclone's own network error) puts the drive offline
   (`ServerConnection`).
-  Until the server answers again, a folder never opened shows what is local
-  at once instead of waiting for the server, an online-only file fails to
-  open at once, as in Nextcloud, and nothing made here is lost: the runs send
+  Until the server answers again, a folder never opened and an online-only
+  file fail to open at once instead of waiting for the server, as a file does
+  in Nextcloud, and nothing made here is lost: the runs send
   nothing and every local change waits, deletes and renames in the store's
   journal (`PendingChanges`, so they survive a restart, like Nextcloud's
   journal), with the items they change left alone by listings meanwhile. The
@@ -493,7 +496,12 @@ The invariants below spell out how.
   in it there: also what another device changed or added since, and what this
   client never listed. Only the folder itself is looked at first: a file that
   has its name by now stays, and so does a folder of that name with something
-  in it that this client never knew the server to have. A file renamed and then
+  in it that this client never knew the server to have. A folder the server
+  still has once it has answered is not deleted again (it would take along
+  what others put there since): that is told, and it comes back here. Whether
+  it is still there is looked up, whatever the answer was: Apache answers 207,
+  which rclone takes for done, and where rclone deletes file by file (SFTP,
+  FTP, SMB) it does not say why one stayed. A file renamed and then
   deleted is deleted under its old name, the one the server has.
 - **A rename that changes only the case of a name goes through a name of its
   own** (`note.txt.opencfdrive-rename`). On a server that ignores case, the
@@ -855,6 +863,7 @@ the path holds once it is made (`After`):
 |---|---|---|---|
 | Upload | the file | the version last seen, nothing, or the beginning of the version sent, left by a try that broke off | the version sent |
 | Delete | the file | the version last seen | nothing |
+| Delete a folder | the folder | a folder, whatever is in it | nothing |
 | Rename or move | the new name | nothing; for a file moved over another here, also the version last seen there | the version last seen, or a folder |
 | | the old name | a file or a folder (the server refuses otherwise) | nothing |
 | New folder | the folder | no file | a folder |
@@ -912,8 +921,8 @@ the path holds once it is made (`After`):
    as another version. After a failure, a change made in part stays failed
    and is finished by the next try.
 
-A move has no time limit while rclone answers, as an upload (below): a folder
-moved file by file can take long, and broken off by a timeout it would be left
+A move or a folder's delete has no time limit while rclone answers, as an
+upload (below): a folder moved file by file can take long, and broken off by a timeout it would be left
 half way.
 
 A failed rename or delete holds back what is at or under the names it went

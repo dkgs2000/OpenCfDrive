@@ -748,10 +748,11 @@ function Get-E2EScenarios {
         # the client's rclone keeps running. An opened folder is listed from
         # disk and never waits; the first listing of a folder never opened
         # waits for the server in vain (the one error allowed) and puts the
-        # drive offline; from then on, as in Nextcloud and OneDrive, folders
-        # show what is local at once. Using the drive checks the server again,
+        # drive offline; from then on folders answer at once. One never opened
+        # is an error, not an empty folder: a program that moves it away would
+        # take nothing along. Using the drive checks the server again,
         # so back online opening it lists it.
-        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is empty, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -PausesServer {
+        New-E2EScenario "S18" "offline: an opened folder keeps what is local, an unopened one is an error, back online lists the server" -Budget @{ DownloadBytes = 9; Errors = 1 } -PausesServer {
             Set-RemoteFile "s18-seen/cached.txt" "seen"
             Set-RemoteFile "s18-unseen/later.txt" "later"
             Wait-Local "" { (Test-Local "s18-seen") -and (Test-Local "s18-unseen") } "s18-seen and s18-unseen did not appear locally."
@@ -767,11 +768,13 @@ function Get-E2EScenarios {
                 Assert-Local "s18-seen/cached.txt" "seen"
 
                 $clock.Restart()
-                $unseen = @(Get-ChildItem -LiteralPath (Get-LocalPath "s18-unseen") -Force)
+                $refused = $null
+                try { [void]@(Get-ChildItem -LiteralPath (Get-LocalPath "s18-unseen") -Force -ErrorAction Stop) }
+                catch { $refused = $_.Exception.Message }
                 $unseenMs = $clock.ElapsedMilliseconds
-                if ($unseen.Count -ne 0) { throw "Offline, the never-opened s18-unseen is not empty: $($unseen.Name -join ', ')." }
+                if (-not $refused) { throw "Offline, the never-opened s18-unseen was shown as empty." }
 
-                Write-E2ELog "  offline listings fell back to what is local in $seenMs ms and $unseenMs ms"
+                Write-E2ELog "  offline listings answered in $seenMs ms and $unseenMs ms (the unopened one: $refused)"
                 if ([Math]::Max($seenMs, $unseenMs) -gt 30000) { throw "An offline listing took over 30 s to fall back." }
             } finally {
                 Resume-E2EBackend

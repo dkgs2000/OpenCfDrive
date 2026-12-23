@@ -248,7 +248,7 @@ Explorer does, and expects the local side to match:
 - offline (the server process is paused, so requests hang as on a lost
   network): an opened folder lists its local entries at once, the first
   listing of a folder never opened waits for the server in vain and puts the
-  drive offline, that folder is empty, and back online (using the drive checks
+  drive offline, that folder is an error, and back online (using the drive checks
   the server) it lists the server
 - content hashes, where the server keeps them (S3 here; the WebDAV server
   keeps none, so the same scenarios check the fallback): both sides making the

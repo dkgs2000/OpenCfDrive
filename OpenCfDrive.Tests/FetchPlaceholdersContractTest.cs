@@ -131,13 +131,12 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Offline (the server could not be reached), a folder never listed shows
-    /// what is on this PC at once and the server is not asked, as in Nextcloud
-    /// and OneDrive. It is left unlisted, so once a check reaches the server
-    /// opening it lists it.
+    /// Offline (the server could not be reached), a folder never listed is an
+    /// error at once, not an empty folder, and the server is not asked. It is
+    /// left unlisted, so once a check reaches the server opening it lists it.
     /// </summary>
     [SkippableFact]
-    public void Offline_AFolderShowsWhatIsLocal_AndIsListedOnceTheServerAnswers()
+    public void Offline_AFolderNeverListedIsAnError_AndIsListedOnceTheServerAnswers()
     {
         Skip.IfNot(
             Prerequisites.CloudFilesAvailable,
@@ -183,7 +182,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             Assert.True(placeholders.EnableOnDemandPopulation(syncRoot));
 
             server.Failed("the test took it offline");
-            Assert.Empty(Enumerate(syncRoot));
+            Assert.False(Opens(syncRoot), "A folder that cannot be listed was shown as empty.");
             Assert.Empty(calls);
             Assert.True(placeholders.QueryState(syncRoot).Partial, "An offline answer must leave the folder unlisted.");
 
@@ -490,6 +489,18 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
     /// <summary>
     /// Lists the directory from another process, the way Explorer does.
     /// </summary>
+    /// <summary>Whether another program can list the folder: <c>dir</c> ends with 1 where it gets an error, or nothing.</summary>
+    private static bool Opens(string directory)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c dir /b /a \"{directory}\\..\\drive\" > nul 2>&1 & robocopy \"{directory}\" \"{directory}.copy\" /L /R:0 > nul")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        Assert.True(process.WaitForExit(TimeSpan.FromSeconds(70)), $"Listing '{directory}' did not finish.");
+        return process.ExitCode < 8; // 8 and up: robocopy could not read it
+    }
+
     private List<string> Enumerate(string directory)
     {
         var clock = Stopwatch.StartNew();

@@ -442,7 +442,12 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
 - **Names Windows can't use.** Other systems allow names that Windows doesn't,
   for example with a `?` or `:` in them, or a dot or space at the end. Such
   files and folders are left out of the drive, with an error that names them,
-  and stay on the server as they are. Rename them there to see them here.
+  and stay on the server as they are. Rename them there to see them here. If
+  you delete the folder they are in, they go with it.
+- **Deleting a folder** deletes everything in it on the server, also what this
+  computer never showed. On Backblaze B2 that includes the old versions B2
+  keeps of those files. On SFTP a link to another folder is followed: the
+  files it points to are deleted too.
 - **"Being used by another process."** A program that opens a file at the
   exact moment OpenCfDrive applies a server change to it can see this error.
   Opening the file again works.

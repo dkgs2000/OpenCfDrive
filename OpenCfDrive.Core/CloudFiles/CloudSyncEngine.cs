@@ -1304,7 +1304,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void TouchFolderOf(string localPath)
     {
         var relative = Path.IsPathRooted(localPath) ? RelativeOf(localPath) : localPath.Replace('\\', '/');
-        if (relative.StartsWith("..", StringComparison.Ordinal))
+        if (IsOutside(relative))
         {
             return;
         }
@@ -2134,7 +2134,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             foreach (var path in change.NewLocalPath is null ? [change.LocalPath] : new[] { change.LocalPath, change.NewLocalPath })
             {
                 var relative = RelativeOf(path);
-                if (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+                if (!IsOutside(relative))
                 {
                     // The item itself, in case it is a folder, and every folder above it.
                     AddWithParents(local, relative);
@@ -4115,14 +4115,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (isDirectory)
             {
-                await DeleteRemoteDirectoryAsync(relative, record).ConfigureAwait(false);
+                await DeleteRemoteDirectoryAsync(relative).ConfigureAwait(false);
             }
             else
             {
                 await DeleteRemoteFileAsync(relative, record).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (UploadRetries.IsForbidden(ex.Message))
+        catch (Exception ex) when (ex is not GivenUpException && UploadRetries.IsForbidden(ex.Message))
         {
             throw new GivenUpException(ex); // the server keeps it, and it comes back here
         }
@@ -4181,12 +4181,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// is looked at first: a file that has its name by now is not it, and
     /// stays. Nor is a folder of that name that this client never knew the
     /// server to have (one made here and deleted before it was sent): that is
-    /// removed only if it is empty.
+    /// removed only if it is empty. (One that it has, and nobody opened here,
+    /// does go: Explorer deletes it without asking what is in it.)
+    /// A folder the server still has once it has answered is not deleted
+    /// again: it kept something in it, and what others put there since would
+    /// go too. That is told, and what is left comes back here with the next
+    /// listing. Whether it is still there is looked up, whatever the answer
+    /// was: Apache says yes to a delete that left files behind, and rclone
+    /// does not say why, where it has to delete file by file.
     /// </summary>
-    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory, FileRecord? record)
+    private async Task DeleteRemoteDirectoryAsync(string relativeDirectory)
     {
         var (fs, remoteDirectory) = ResolveRemoteFile(relativeDirectory);
-        if (record is null && _store.GetTree(relativeDirectory).Count == 0)
+        if (_store.GetTree(relativeDirectory).Count == 0)
         {
             await Rc.RemoveEmptyDirectoriesAsync(fs, remoteDirectory).ConfigureAwait(false);
             return;
@@ -4197,7 +4204,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var result = await Guarded.MakeAsync(new ServerChange(
                 $"'{relativeDirectory}/'",
                 [new Guard(relativeDirectory, Before: Expect.Folder, After: Expect.Nothing)],
-                cancellationToken => Rc.DeleteDirectoryAsync(fs, remoteDirectory, cancellationToken))).ConfigureAwait(false);
+                async cancellationToken =>
+                {
+                    Exception? refused = null;
+                    try
+                    {
+                        await Rc.DeleteDirectoryAsync(fs, remoteDirectory, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException && !ServerConnection.IsUnreachable(ex))
+                    {
+                        refused = ex;
+                    }
+
+                    if (await Rc.StatAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false) is { IsDirectory: true })
+                    {
+                        throw new GivenUpException(refused ?? new InvalidOperationException("The server did not delete everything in it."));
+                    }
+                })).ConfigureAwait(false);
             _log?.Invoke(result.Outcome switch
             {
                 ServerChangeOutcome.Conflict => $"'{relativeDirectory}/' was deleted here, but the server has a file of that name: it is kept and comes back.",
@@ -4205,9 +4228,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _ => $"Deleted remote folder '{fs}{remoteDirectory}' with all that was in it.",
             });
         }
-        catch (Exception ex) when (UploadRetries.IsForbidden(ex.Message))
+        catch (Exception ex) when (ex is GivenUpException || UploadRetries.IsForbidden(ex.Message))
         {
-            // What the server does not let go comes back here with the next listing.
+            // What the server keeps comes back here with the next listing.
             _store.DeleteTree(relativeDirectory);
             throw;
         }
@@ -4233,7 +4256,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task<bool> RenameRemoteAsync(PlannedMove move)
     {
         var newRelative = ServerPathFor(move.NewLocalPath);
-        if (newRelative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(newRelative))
+        if (IsOutside(newRelative))
         {
             await HandleRemoteDeleteAsync(new PlannedDelete(move.OldLocalPath, move.IsDirectory, move.From)).ConfigureAwait(false);
             return true;
@@ -4632,6 +4655,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     private string RelativeOf(string localPath) =>
         Path.GetRelativePath(_syncRootPath, localPath).Replace('\\', '/');
+
+    /// <summary>Whether a path made relative to the drive is not in it. A name may start with dots itself.</summary>
+    private static bool IsOutside(string relative) =>
+        relative == ".." || relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative);
 
     /// <summary>
     /// Where something the server does not have yet goes: into the folder as
