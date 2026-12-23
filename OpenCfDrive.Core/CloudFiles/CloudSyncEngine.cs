@@ -1325,9 +1325,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
         LookAtWholeDriveIfDue(full);
+
+        // Windows does not report the mark of the top folder itself.
+        if (CloudPlaceholderService.AttributesOf(_syncRootPath) is { } attributes && (attributes & UnpinnedAttribute) != 0)
+        {
+            QueuePinChange(_syncRootPath);
+        }
+
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
-        _pinMarks?.KeepTheRest(); // folders made here have their rows now
         if (_server is not { IsOnline: false })
         {
             _shown?.RunDone(); // offline, the folders wait on
@@ -1974,7 +1980,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void RecordNotifiedRename(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId)
     {
-        _pinMarks?.Renamed(oldLocalPath, newLocalPath);
         if (!LocalChanges.Same(oldLocalPath, newLocalPath) && File.Exists(newLocalPath))
         {
             // By its own name, which can have another case.
@@ -3753,7 +3758,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _pinMarks = new PinMarks(_store);
         _watcher = new FileSystemWatcher(_syncRootPath)
         {
             IncludeSubdirectories = true,
@@ -3768,11 +3772,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Like Nextcloud's folder watcher, it only marks what changed for the
         // next sync run; the run reads the drive and decides.
-        _watcher.Created += (_, e) =>
-        {
-            RecordChanged(e.FullPath);
-            _pinMarks.Came(e.FullPath, inFolder: true);
-        };
+        _watcher.Created += (_, e) => RecordChanged(e.FullPath);
         _watcher.Changed += (_, e) =>
         {
             QueuePinChange(e.FullPath);
@@ -3788,11 +3788,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Cloud Files reports deletes and renames of placeholders itself; the
         // watcher covers items that are not placeholders yet.
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
-        _watcher.Renamed += (_, e) =>
-        {
-            RecordWatcherRename(e.OldFullPath, e.FullPath);
-            _pinMarks.Came(e.FullPath, inFolder: false);
-        };
+        _watcher.Renamed += (_, e) => RecordWatcherRename(e.OldFullPath, e.FullPath);
 
         // More changes at once than its buffer holds (an archive unpacked, a
         // build): what that burst did is lost. The next run reads the whole
@@ -3828,54 +3824,62 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// "Free up space" sets unpinned (on a folder, also on what is inside);
     /// Storage Sense frees space the same way. The platform only records the
     /// request: the provider downloads (hydrates) or drops (dehydrates) the
-    /// local copy. Both are idempotent, so the watcher events our own
-    /// hydrate/dehydrate raise end here as no-ops. A folder is gone through
-    /// only when its mark is another than before (<see cref="PinMarks"/>), and
-    /// again after a restart if the service was stopped before it was through. A
-    /// file that comes to a kept folder later is not here for that: the next
-    /// full run downloads it.
+    /// local copy.
+    /// <para>
+    /// "Free up space" is done once, and nothing is remembered of it: Windows
+    /// takes the mark off a file that is opened again, and a folder's is taken
+    /// off here before its files are freed. Left on, each later change in the
+    /// folder (Windows does not say that it was the mark that changed) would
+    /// free what was opened in it since, and Windows would give it to every
+    /// folder made in it.
+    /// </para>
+    /// <para>
+    /// "Always keep" stays on. A file that comes to a kept folder later is not
+    /// here for that: the next full run downloads it.
+    /// </para>
     /// </summary>
     private void QueuePinChange(string localPath)
     {
-        if (IsStateFile(localPath))
+        if (IsStateFile(localPath) || CloudPlaceholderService.AttributesOf(localPath) is not { } attributes)
         {
             return;
         }
 
-        FileAttributes attributes;
-        try
-        {
-            attributes = File.GetAttributes(localPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return;
-        }
-
-        var mark = PinMarks.Of(attributes);
         var isFolder = (attributes & FileAttributes.Directory) != 0;
-        if ((isFolder && _pinMarks?.Changed(localPath, mark) != true) || mark == PinMark.None)
+        var keep = (attributes & PinnedAttribute) != 0;
+        if (!keep)
+        {
+            _keptFolders.TryRemove(localPath, out _);
+        }
+
+        // A kept folder is gone through once, not at each change in it.
+        if (keep == ((attributes & UnpinnedAttribute) != 0) || (keep && isFolder && !_keptFolders.TryAdd(localPath, 0)))
         {
             return;
         }
 
+        // At once: the next change reported finds it off.
+        if (isFolder && !keep && !TakeOffFreeMark(localPath))
+        {
+            return;
+        }
+
+        var inKept = isFolder && !keep && IsKept(localPath);
         var request = Task.Run(async () =>
         {
             List<string> files;
             try
             {
-                files = isFolder ? FilesOfMarked(localPath, mark) : [localPath];
+                files = isFolder ? FilesOfMarked(localPath, keep) : [localPath];
             }
             catch (Exception ex)
             {
-                // Not acted on, so not seen: the next change in it tries again.
-                _pinMarks?.Changed(localPath, PinMark.None);
+                _keptFolders.TryRemove(localPath, out _);
                 ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
                 return;
             }
 
-            // One that fails keeps none of the others: a folder is not gone
-            // through again.
+            // One that fails keeps none of the others.
             foreach (var file in files)
             {
                 if (_stopping.IsCancellationRequested)
@@ -3885,8 +3889,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                 try
                 {
-                    if (mark == PinMark.Free)
+                    if (!keep)
                     {
+                        if (isFolder)
+                        {
+                            // Kept by its own mark, or by a folder in the freed one.
+                            var own = File.GetAttributes(file);
+                            if (IsKept(file, own, new(StringComparer.OrdinalIgnoreCase) { [localPath] = false }))
+                            {
+                                continue;
+                            }
+
+                            // In a folder that is kept, its own mark says that
+                            // this file is not, as Explorer's does.
+                            if (inKept)
+                            {
+                                File.SetAttributes(file, own | UnpinnedAttribute);
+                            }
+                        }
+
                         ApplyPinState(file, keepLocal: false);
                     }
                     else if (IsKept(file) && await KeepHereAsync(file, _stopping.Token).ConfigureAwait(false))
@@ -3907,14 +3928,27 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
                 }
             }
-
-            if (isFolder)
-            {
-                _pinMarks?.ActedOn(localPath, mark);
-            }
         });
         _pinRequests[request] = 0;
         request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
+    }
+
+    /// <summary>The folders seen with "Always keep" on.</summary>
+    private readonly ConcurrentDictionary<string, byte> _keptFolders = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>"Free up space" is over for the item: it is as any other again.</summary>
+    private bool TakeOffFreeMark(string localPath)
+    {
+        try
+        {
+            File.SetAttributes(localPath, File.GetAttributes(localPath) & ~UnpinnedAttribute);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log?.Invoke($"Free up space: the mark of '{RelativeOf(localPath)}' could not be taken off: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>The marks being acted on.</summary>
@@ -3928,22 +3962,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the first is downloaded, which can take long: meanwhile no folder in
     /// there is held, as looking through them is no program's read.
     /// </summary>
-    private List<string> FilesOfMarked(string localFolder, PinMark mark)
+    private List<string> FilesOfMarked(string localFolder, bool keep)
     {
         using var own = _reads?.LetGoUnder(localFolder);
         var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
-        _log?.Invoke($"{(mark == PinMark.Keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
+        _log?.Invoke($"{(keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
         return files;
     }
 
-    /// <summary>The marks folders were last seen with; from <see cref="StartWatcher"/> on.</summary>
-    private PinMarks? _pinMarks;
-
     /// <summary>
     /// One pin or unpin at a time per file: the second of two requests (the
-    /// watcher's, and the one an upload makes once a file waiting to be freed
-    /// is sent) then finds the work done. Two at once would open a file the
-    /// other just freed with write access, which downloads it again.
+    /// file's own, and the one of the folder it is in) then finds the work done.
+    /// Two at once would open a file the other just freed with write access,
+    /// which downloads it again.
     /// </summary>
     private readonly ConcurrentDictionary<string, object> _pinLocks = new(StringComparer.OrdinalIgnoreCase);
 
@@ -3994,34 +4025,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (!keepLocal && isLocal)
         {
-            // Never the only copy of a change: a file with local changes the
-            // server does not have yet is uploaded first and freed after
-            // (OneDrive does the same). The platform's own refusal covers
-            // only what in-sync tells, which is not every edit.
-            if (HasUnsyncedLocalChanges(localPath))
+            // Never the only copy of a change: only what the server has is
+            // freed. The platform's own refusal covers only what in-sync
+            // tells, which is not every edit.
+            if (!HasUnsyncedLocalChanges(localPath))
             {
-                // By its own mark (MarkSent), which it has not where only its
-                // folder was marked.
-                _log?.Invoke($"Free up space: '{relative}' has changes that are not on the server yet; it is freed once they are uploaded.");
-                if ((attributes & UnpinnedAttribute) == 0)
+                _providerWrites[localPath] = DateTimeOffset.UtcNow;
+                if (_placeholders.Dehydrate(localPath, new FileInfo(localPath).Length))
                 {
-                    File.SetAttributes(localPath, attributes | UnpinnedAttribute);
+                    _store.MarkDehydrated(relative);
+                    _log?.Invoke($"Free up space: removed the local copy of '{relative}'.");
+                    return null;
                 }
-
-                _changes.Changed(localPath);
-                return null;
             }
 
-            _providerWrites[localPath] = DateTimeOffset.UtcNow;
-            if (_placeholders.Dehydrate(localPath, new FileInfo(localPath).Length))
-            {
-                _store.MarkDehydrated(relative);
-                _log?.Invoke($"Free up space: removed the local copy of '{relative}'.");
-            }
-            else
-            {
-                _log?.Invoke($"Free up space: kept '{relative}' (in use, or local changes not uploaded yet).");
-            }
+            TakeOffFreeMark(localPath);
+            _log?.Invoke($"Free up space: kept '{relative}' (in use, or not uploaded yet).");
         }
 
         return null;
@@ -5008,13 +5027,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             : _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true, unchangedFrom: sent);
         if (marked)
         {
-            // Free up space was asked for while this was still to be sent.
-            if (CloudPlaceholderService.AttributesOf(localPath) is { } attributes && (attributes & UnpinnedAttribute) != 0)
-            {
-                ApplyPinState(localPath, keepLocal: false);
-            }
+            return;
         }
-        else if (LocalFileVersion.At(localPath) is not { } there)
+
+        if (LocalFileVersion.At(localPath) is not { } there)
         {
             // Renamed or deleted while it was sent. Renamed in the drive, it
             // is in sync under its new name once the rename reaches the server.
