@@ -321,6 +321,28 @@ public class RcloneContractTests
         }
     }
 
+    /// <summary>
+    /// rclone's move compares the two files first, and on a server that gives
+    /// no hashes and keeps no file's time, by their size alone: taken for the
+    /// same, the old one stayed and the moved one was deleted.
+    /// </summary>
+    [SkippableFact]
+    public void MoveFile_ReplacesAFileOfTheSameSize()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]>
+        {
+            ["old.txt"] = "first one"u8.ToArray(),
+            ["new.txt"] = "other one"u8.ToArray(),
+        });
+        using var rc = new RcloneRcClient(env.RcUrl);
+        rc.MoveFileAsync("e2e:", "new.txt", "old.txt").GetAwaiter().GetResult();
+
+        Assert.Equal("other one", RcloneTestEnvironment.GetFile(env.WebDavUrl, "old.txt"));
+        Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "new.txt"));
+    }
+
     /// <summary>As before: a file a program is writing is not sent half written.</summary>
     [SkippableFact]
     public void UploadFile_RefusesAFileOpenForWriting()

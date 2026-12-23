@@ -16,6 +16,9 @@ namespace OpenCfDrive.Tests;
 /// asks for a folder's contents (FETCH_PLACEHOLDERS) only while it is not
 /// fully populated, so the folder is given on-demand population again
 /// (CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION) some time after it was listed.
+/// The drive did so up to version 0.7.4, and does no more: Explorer cannot delete
+/// such a folder (<see cref="FolderDeleteContractTests"/>). One that has lost
+/// something since is still left so.
 /// What this pins: the next opening asks again; an answer with nothing new
 /// keeps what is there (downloaded files included) and marks it populated, so
 /// Windows does not ask again in a loop; a new file can be created in such a

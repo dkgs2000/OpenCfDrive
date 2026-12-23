@@ -417,7 +417,7 @@ public sealed class CloudPlaceholderService
     /// Nextcloud opens its Cloud Files handles without it too
     /// (CF_OPEN_FILE_FLAG_NONE).
     /// </remarks>
-    private static int WithWin32Handle(string localPath, Func<IntPtr, int> action, bool exclusive = false)
+    internal static int WithWin32Handle(string localPath, Func<IntPtr, int> action, bool exclusive = false)
     {
         var hr = CfApi.CfOpenFileWithOplock(
             localPath,
@@ -526,30 +526,6 @@ public sealed class CloudPlaceholderService
     private const int E_HANDLE = unchecked((int)0x80070006);
 
     /// <summary>
-    /// Re-enables on-demand population on an existing directory placeholder.
-    /// Directories created by earlier versions had it disabled, and
-    /// CfCreatePlaceholders leaves an existing directory's flags untouched.
-    /// </summary>
-    public bool EnableOnDemandPopulation(string directoryPath)
-    {
-        if (!CloudFilesCapability.Current.IsSupported || !Directory.Exists(directoryPath))
-        {
-            return false;
-        }
-
-        return CfApi.Succeeded(WithWin32Handle(directoryPath, handle => CfApi.CfUpdatePlaceholder(
-            handle,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            0,
-            IntPtr.Zero,
-            0,
-            CF_UPDATE_FLAGS.CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION,
-            out _,
-            IntPtr.Zero)));
-    }
-
-    /// <summary>
     /// Marks a directory placeholder fully populated, as a FETCH_PLACEHOLDERS
     /// answer with DISABLE_ON_DEMAND_POPULATION does: Windows lists it from
     /// disk from now on. For a folder whose listing ended after Windows had
@@ -644,6 +620,17 @@ public sealed class CloudPlaceholderService
     {
         var data = new WIN32_FILE_ATTRIBUTE_DATA();
         return GetFileAttributesExW(localPath, 0, ref data) ? (FileAttributes)data.FileAttributes : null;
+    }
+
+    /// <summary>
+    /// Whether a file or folder stands for another one (a junction, a symbolic
+    /// link), which its reparse tag says and a placeholder's does not. True
+    /// also for one whose tag cannot be read, as it may be one.
+    /// </summary>
+    public static bool IsLink(string localPath)
+    {
+        GetAttributes(localPath, out var attributes, out var reparseTag);
+        return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (reparseTag == 0 || (reparseTag & IO_REPARSE_TAG_NAME_SURROGATE) != 0);
     }
 
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
@@ -899,6 +886,7 @@ public sealed class CloudPlaceholderService
     }
 
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000;
     private const uint FILE_READ_ATTRIBUTES = 0x00000080;
     private const uint WRITE_DAC = 0x00040000;
     private const uint DELETE = 0x00010000;

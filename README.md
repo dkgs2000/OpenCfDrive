@@ -27,10 +27,10 @@
   you open it. **Free up space** and **Always keep on this device** are in the
   right-click menu.
 - **Two-way sync.** Your adds, edits, renames, moves and deletes go to the
-  server. Changes made on the server show up in folders holding files you
-  downloaded or keep on this device (within 30 seconds where you are working,
-  within 30 minutes in folders that have been quiet), and in other folders
-  when you open them and while they stay open in Explorer.
+  server. Changes made on the server show up in every folder you have opened on
+  this PC: a moment after you or a program opens it again, within 30 seconds
+  where you are working, and within about 30 minutes in folders that have been
+  quiet.
 - **Works offline.** Files you downloaded still open. Edits, renames and
   deletes you make offline go to the server when it's back.
 - **Never loses an edit.** If a file changed on both sides, OpenCfDrive keeps
@@ -38,10 +38,10 @@
 - **Any backend.** OpenCfDrive reaches your storage only through
   [rclone](https://rclone.org). Your drive works with any storage rclone works
   with.
-- **Easy on your server.** OpenCfDrive reads a folder only when you open it and
-  never crawls the whole drive. Only folders with files on this PC, and those
-  open in Explorer, are checked in the background. Your server doesn't need to
-  send change notifications.
+- **Easy on your server.** OpenCfDrive never crawls the whole drive: a folder you
+  have never opened is not read. The ones you have opened are checked in the
+  background, less and less often while nothing changes in them. Your server
+  doesn't need to send change notifications.
 - **Easy to run.** The installer needs no admin rights and includes .NET. An
   icon in the notification area shows whether the drive is up to date,
   syncing or offline, and the app updates itself.

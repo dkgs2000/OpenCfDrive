@@ -184,7 +184,10 @@ evidence that the client depends on rclone alone.
 In the E2E service, the background sync runs only when a scenario asks for a
 run, through the service's `sync` control request, which is answered once the
 run has finished. So each scenario sees exactly the server calls it caused. The
-30 s schedule itself is unit-tested (`SyncSchedulerTests`).
+30 s schedule itself is unit-tested (`SyncSchedulerTests`). One thing is looked
+at without a run: an opened folder that a window shows or a program lists. A
+script that lists such a folder can cause a listing on the server a moment
+later (see S44).
 
 That request lists every folder the client keeps current. The timer's own runs
 list only those that are due: a folder whose listing came back the same waits
@@ -204,7 +207,7 @@ leaves a plain file. Others, Notepad among them, write into the same file,
 which stays a placeholder whose size Windows keeps a record of. The edit
 scenarios below are run both ways where the two take different paths.
 
-**Server side (`S01`–`S43`).** Another app changes the server.
+**Server side (`S01`–`S44`).** Another app changes the server.
 The scenario then has the client run its background sync, lists the folder as
 Explorer does, and expects the local side to match:
 
@@ -261,7 +264,7 @@ Explorer does, and expects the local side to match:
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 
-**Client side (`C01`–`C35`).** A local action in the
+**Client side (`C01`–`C36`).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
@@ -291,20 +294,33 @@ drive, after which the server is expected to match:
   uploaded
 - create an empty folder; create one and rename it right away (Explorer's New
   folder: only the final name reaches the server); create one, let a sync run
-  pass (which marks it to be listed when next opened), then rename it: the
-  server has it under the new name; move a folder with files
-  and a subfolder in from outside the drive. On S3, which keeps no empty
-  folders, an empty folder stays here and is never taken for deleted
+  pass, then rename it: the server has it under the new name; move a folder
+  with files and a subfolder in from outside the drive. On S3, which keeps no
+  empty folders, an empty folder stays here and is never taken for deleted
 - folders and files with Arabic names, and a rename
 - offline: a delete and a rename made while the server can't be
   reached are kept and reach the server once it answers; nothing comes back
   meanwhile. An edit saved in place offline is uploaded once it answers
-- online-only folders are not re-listed by background sync; folders holding
-  local files are refreshed, failed listings fall back to their disk contents,
-  and an unopened folder is listed when Explorer opens it. A sync run marks an
-  online-only folder to be listed when next opened, and opening it shows what
-  the server changed meanwhile (the E2E sets `OPENCFDRIVE_RELIST_SECONDS=0`,
-  so every run marks them)
+- a folder once opened gets what the server changes from "sync now", also when
+  it holds nothing local, and never counts as not listed again (S35); failed
+  listings fall back to what is on disk, and an unopened folder is listed when
+  Explorer opens it
+- a program that lists an opened folder has it looked at on the server, without
+  a sync run (S44). The scenario only lists the folder, for up to 60 s. While
+  the screen is off, or where Windows does not say that it is on, the client
+  follows no program's reads: S44 is then a SKIP that says so.
+  `FolderReadsTests` has what matters most about it: programs that list, change,
+  rename and delete folders notice nothing, also where 2,000 are held below the
+  one that is renamed. `OwnFolderReadsTests` has what the drive itself does with
+  the folders it holds, which is not to count as a read: going through a marked
+  folder, removing one the server deleted, seeing whether one is empty. Both run
+  on plain folders, also on a PC in use
+- a folder with subfolders, opened before, deleted as Explorer deletes (the
+  shell's file operation, which does other than `Remove-Item`): gone here and
+  on the server, and it stays gone (C36). `FolderDeleteContractTests`
+  has the other cases: flat, empty, never opened, with a downloaded or a
+  read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
+  earlier version, and renamed after a refused delete, with a restart in between
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)

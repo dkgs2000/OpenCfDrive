@@ -110,16 +110,14 @@ public sealed class ShownFoldersContractTests : IDisposable
     }
 
     /// <summary>
-    /// An online-only folder is left to Windows to list when it is next read,
-    /// but not while a window shows it: nothing reads it then, so nothing new
-    /// would turn up. Here every run marks such a folder, as 30 s after its
-    /// last listing otherwise.
+    /// A folder that holds nothing local is kept current by the runs, with a
+    /// window on it or not, and Windows is never told to list it again: such a
+    /// folder cannot be deleted in Explorer (see <see cref="FolderDeleteContractTests"/>).
     /// </summary>
     [SkippableFact]
-    public async Task AnOnlineOnlyFolder_IsMarkedToBeListed_OnlyOnceNoWindowShowsIt()
+    public async Task AnOnlineOnlyFolder_IsKeptCurrentByTheRuns_AndNeverMarkedToBeListedAgain()
     {
         SkipIfUnavailable();
-        Set(SyncScheduler.RelistVariable, "0");
         using var env = RcloneTestEnvironment.Start();
         using var server = new TamperingServer(env.WebDavUrl);
         var windows = new TestWindows();
@@ -129,23 +127,16 @@ public sealed class ShownFoldersContractTests : IDisposable
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         Assert.False(MarkedToBeListed(docs), "Marked though a window shows it.");
 
-        // The window was open before the service started: found by asking for
-        // it, and before the first run.
         windows.Close(docs);
         await drive.StopAsync();
-        var found = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        windows.Finding = () =>
-        {
-            windows.Finding = () => { };
-            windows.OpenSilently(docs);
-            found.SetResult();
-        };
-        await drive.StartAsync(found.Task);
-        Assert.False(MarkedToBeListed(docs), "Marked at the start though a window shows it.");
-
-        windows.Close(docs);
+        await drive.StartAsync();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/new.txt", "new"u8.ToArray());
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, "docs/x.txt");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.True(MarkedToBeListed(docs), "Not marked once its window is closed.");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.False(MarkedToBeListed(docs), "Marked once its window is closed.");
+        Assert.Equal(["docs\\new.txt", "docs\\y.txt"], LocalFiles(drive));
+        Assert.Equal(2, drive.Engine.FoldersKeptCurrent);
     }
 
     /// <summary>With the app stopped, a folder that was open can still be read, and its downloaded file opened.</summary>

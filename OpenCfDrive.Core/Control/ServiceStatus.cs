@@ -25,8 +25,8 @@ public sealed record ServiceStatus(
     // told (see ServicePulse).
     SyncActivity? Activity = null,
     long Revision = 0,
-    // How many folders the background sync keeps current (those holding
-    // something local), and how many of them it lists within the next minute:
+    // How many folders the background sync keeps current (those opened on
+    // this PC before), and how many of them it lists within the next minute:
     // one whose listing does not change is listed less and less often.
     int FoldersKeptCurrent = 0,
     int FoldersDueSoon = 0,

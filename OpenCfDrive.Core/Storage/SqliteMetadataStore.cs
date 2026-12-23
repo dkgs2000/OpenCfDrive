@@ -77,6 +77,7 @@ public sealed class SqliteMetadataStore
                 LocalWriteUtc INTEGER,
                 Hash TEXT,
                 Listed INTEGER NOT NULL DEFAULT 0,
+                PinMark INTEGER NOT NULL DEFAULT 0,
                 CreatedUtc TEXT NOT NULL DEFAULT (datetime('now'))
             );
         ";
@@ -85,6 +86,7 @@ public sealed class SqliteMetadataStore
         // The columns v0.1.0, the first release, did not have yet.
         EnsureColumn(connection, "Hash", "TEXT");
         EnsureColumn(connection, "Listed", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(connection, "PinMark", "INTEGER NOT NULL DEFAULT 0");
 
         using var indexes = connection.CreateCommand();
         indexes.CommandText = @"
@@ -124,10 +126,12 @@ public sealed class SqliteMetadataStore
                 Kind TEXT NOT NULL,
                 RemotePath TEXT NOT NULL,
                 LocalPath TEXT NOT NULL,
-                NewLocalPath TEXT
+                NewLocalPath TEXT,
+                FileId INTEGER NOT NULL DEFAULT 0
             );
         ";
         pendingTable.ExecuteNonQuery();
+        EnsureColumn(connection, "FileId", "INTEGER NOT NULL DEFAULT 0", table: "PendingChanges");
 
         // The files lately sent and downloaded, for the app's list of them.
         using var transfersTable = connection.CreateCommand();
@@ -171,10 +175,11 @@ public sealed class SqliteMetadataStore
         return results;
     }
 
-    private static void EnsureColumn(SqliteConnection connection, string name, string definition)
+    private static void EnsureColumn(SqliteConnection connection, string name, string definition, string table = "Files")
     {
         using var check = connection.CreateCommand();
-        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('Files') WHERE name = @name;";
+        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info(@table) WHERE name = @name;";
+        check.Parameters.AddWithValue("@table", table);
         check.Parameters.AddWithValue("@name", name);
         var exists = Convert.ToInt64(check.ExecuteScalar() ?? 0L) > 0;
         if (exists)
@@ -183,7 +188,7 @@ public sealed class SqliteMetadataStore
         }
 
         using var alter = connection.CreateCommand();
-        alter.CommandText = $"ALTER TABLE Files ADD COLUMN {name} {definition};";
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {name} {definition};";
         alter.ExecuteNonQuery();
     }
 
@@ -347,6 +352,19 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
+    /// <summary>
+    /// The folder is made anew here, with nothing in it: Windows has it listed
+    /// when it is opened, whatever was listed under its name before.
+    /// </summary>
+    public void MarkNotListed(string directory)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE Files SET Listed = 0 WHERE RemotePath = @remotePath AND Listed = 1;";
+        command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
+        command.ExecuteNonQuery();
+    }
+
     /// <summary>Whether <see cref="MarkListed"/> was done for this folder.</summary>
     public bool WasListed(string directory)
     {
@@ -355,6 +373,36 @@ public sealed class SqliteMetadataStore
         command.CommandText = "SELECT 1 FROM Files WHERE RemotePath = @remotePath AND IsDirectory = 1 AND Listed = 1;";
         command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
         return command.ExecuteScalar() is not null;
+    }
+
+    /// <summary>
+    /// What a folder was last seen marked as (see <see cref="PinMarks"/>). Kept
+    /// with its row, as <see cref="MarkListed"/> is. False where it has none.
+    /// </summary>
+    public bool SetPinMark(string localPath, PinMark mark)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE Files SET PinMark = @mark WHERE LocalPath = @localPath COLLATE NOCASE AND IsDirectory = 1;";
+        command.Parameters.AddWithValue("@mark", (int)mark);
+        command.Parameters.AddWithValue("@localPath", localPath);
+        return command.ExecuteNonQuery() > 0;
+    }
+
+    /// <summary>The folders with a mark, by local path (<see cref="SetPinMark"/>).</summary>
+    public IReadOnlyCollection<KeyValuePair<string, PinMark>> GetPinMarks()
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT LocalPath, PinMark FROM Files WHERE PinMark <> 0;";
+        using var reader = command.ExecuteReader();
+        var results = new Dictionary<string, PinMark>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read())
+        {
+            results[reader.GetString(0)] = (PinMark)reader.GetInt32(1);
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -654,27 +702,30 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// Keeps a delete or rename for the server until it can be sent. The same
-    /// change of the same item is kept once.
+    /// change of the same item is kept once, but one with a file id is kept
+    /// anew each time, after what was kept meanwhile: a folder deleted again,
+    /// or another one of the same name.
     /// </summary>
     /// <param name="remotePath">The item's server path (folders end in '/').</param>
     /// <param name="localPath">Where it was; for a rename, <paramref name="newLocalPath"/> is where it is now.</param>
-    /// <returns>The change's id, the one kept before when it is already there.</returns>
-    public long AddPendingChange(PendingChangeKind kind, string remotePath, string localPath, string? newLocalPath = null)
+    /// <returns>The change's id, the one kept before when it is not kept anew.</returns>
+    public long AddPendingChange(PendingChangeKind kind, string remotePath, string localPath, string? newLocalPath = null, long fileId = 0)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = @"
-            INSERT INTO PendingChanges(Kind, RemotePath, LocalPath, NewLocalPath)
-            SELECT @kind, @remotePath, @localPath, @newLocalPath
-             WHERE NOT EXISTS (
+            INSERT INTO PendingChanges(Kind, RemotePath, LocalPath, NewLocalPath, FileId)
+            SELECT @kind, @remotePath, @localPath, @newLocalPath, @fileId
+             WHERE @fileId <> 0 OR NOT EXISTS (
                 SELECT 1 FROM PendingChanges
                  WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, ''));
-            SELECT Id FROM PendingChanges
+            SELECT MAX(Id) FROM PendingChanges
              WHERE Kind = @kind AND RemotePath = @remotePath AND IFNULL(NewLocalPath, '') = IFNULL(@newLocalPath, '');";
         command.Parameters.AddWithValue("@kind", kind.ToString());
         command.Parameters.AddWithValue("@remotePath", remotePath);
         command.Parameters.AddWithValue("@localPath", localPath);
         command.Parameters.AddWithValue("@newLocalPath", newLocalPath ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("@fileId", fileId);
         return (long)command.ExecuteScalar()!;
     }
 
@@ -683,7 +734,7 @@ public sealed class SqliteMetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT Id, Kind, RemotePath, LocalPath, NewLocalPath FROM PendingChanges ORDER BY Id;";
+        command.CommandText = "SELECT Id, Kind, RemotePath, LocalPath, NewLocalPath, FileId FROM PendingChanges ORDER BY Id;";
         using var reader = command.ExecuteReader();
         var results = new List<PendingChange>();
         while (reader.Read())
@@ -693,7 +744,8 @@ public sealed class SqliteMetadataStore
                 Enum.Parse<PendingChangeKind>(reader.GetString(1)),
                 reader.GetString(2),
                 reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4)));
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.GetInt64(5)));
         }
 
         return results;
@@ -785,7 +837,8 @@ public sealed record FileRow(
     string? Hash = null);
 
 /// <summary>A delete or rename the user made that has not reached the server yet.</summary>
-public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath);
+/// <param name="FileId">The item's, 0 when unknown (also of what an older version kept).</param>
+public sealed record PendingChange(long Id, PendingChangeKind Kind, string RemotePath, string LocalPath, string? NewLocalPath, long FileId = 0);
 
 public sealed class FileRecord
 {
