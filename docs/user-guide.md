@@ -295,7 +295,8 @@ or a tunnel (such as Cloudflare's) that still answers with an error, and for a
 server that refuses everything, for example after its password changed. While
 it's offline:
 
-- folders show what is already on this computer;
+- folders you opened before show what is already on this computer, and one you
+  never opened gives an error, because what is in it isn't known here;
 - files you downloaded open as usual, and files that were never downloaded
   can't be opened;
 - edits, new files, new folders, deletes and renames are kept, even across a
