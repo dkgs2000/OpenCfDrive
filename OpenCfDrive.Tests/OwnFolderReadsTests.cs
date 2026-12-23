@@ -178,6 +178,31 @@ public sealed class OwnFolderReadsTests : IAsyncDisposable
         Assert.Equal(0, TimesActedOn("docs"));
     }
 
+    /// <summary>A new folder has not the mark of the one that had its name before: marked as that was, it is gone through.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ANewFolderUnderTheNameOfAMarkedOne_IsActedOn(bool renamed)
+    {
+        Start();
+        await MarkAndWaitAsync("other", PinMark.Free);
+        if (renamed)
+        {
+            Directory.Move(At("other"), At("aside"));
+            Directory.CreateDirectory(At("made"));
+            Directory.Move(At("made"), At("other"));
+        }
+        else
+        {
+            Directory.Delete(At("other"));
+            Directory.CreateDirectory(At("other"));
+        }
+
+        await MarkAndWaitAsync("docs", PinMark.Free); // what was done before is seen by then
+        await MarkAndWaitAsync("other", PinMark.Free);
+        Assert.Equal(2, TimesActedOn("other"));
+    }
+
     /// <summary>
     /// The server deleted a folder: it goes with all the folders in it, a
     /// read-only one too, and none of them is told as read.

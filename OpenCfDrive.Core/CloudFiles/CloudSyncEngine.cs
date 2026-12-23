@@ -4142,7 +4142,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Like Nextcloud's folder watcher, it only marks what changed for the
         // next sync run; the run reads the drive and decides.
-        _watcher.Created += (_, e) => RecordChanged(e.FullPath);
+        _watcher.Created += (_, e) =>
+        {
+            _pinMarks.Came(e.FullPath);
+            RecordChanged(e.FullPath);
+        };
         _watcher.Changed += (_, e) =>
         {
             QueuePinChange(e.FullPath);
@@ -4158,7 +4162,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Cloud Files reports deletes and renames of placeholders itself; the
         // watcher covers mock mode and items that are not placeholders yet.
         _watcher.Deleted += (_, e) => RecordWatcherDelete(e.FullPath);
-        _watcher.Renamed += (_, e) => RecordWatcherRename(e.OldFullPath, e.FullPath);
+        _watcher.Renamed += (_, e) =>
+        {
+            _pinMarks.Came(e.FullPath);
+            RecordWatcherRename(e.OldFullPath, e.FullPath);
+        };
 
         // More changes at once than its buffer holds (an archive unpacked, a
         // build): what that burst did is lost. The next run reads the whole

@@ -84,6 +84,19 @@ internal sealed class PinMarks
     }
 
     /// <summary>
+    /// A folder was made here, or has this name now. Where it has no mark, the
+    /// one kept is of another that had the name before, and would keep the same
+    /// mark from being a request once it is set on this one.
+    /// </summary>
+    public void Came(string folder)
+    {
+        if (_seen.ContainsKey(folder) && CloudPlaceholderService.AttributesOf(folder) is { } attributes && Of(attributes) == PinMark.None)
+        {
+            Changed(folder, PinMark.None);
+        }
+    }
+
+    /// <summary>
     /// The folder is renamed, or about to be, and what is in it with it: the
     /// marks are not new under the new names. Under both, as Windows may refuse
     /// it. (The rows follow once the server has the rename.)
