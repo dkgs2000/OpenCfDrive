@@ -258,6 +258,72 @@ public class LocalChangePlannerTests
     }
 
     /// <summary>
+    /// ...also where the first is at neither name after a restart, as it was
+    /// renamed or deleted while the service was stopped, which nobody reports.
+    /// The other one is still there: it was not replaced, here or on the server.
+    /// </summary>
+    [Theory]
+    [InlineData("c.txt")]
+    [InlineData(null)]
+    public void ARenameOverAnotherFile_ThatWasRefused_IsNotSent_IfTheFileLeftWhileTheServiceWasStopped(string? renamedTo)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+
+        var drive = new Drive().File("b.txt", fileId: 2);
+        drive = renamedTo is null ? drive : drive.File(renamedTo, fileId: 1);
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(plan.Steps);
+        Assert.Equal(2, plan.Dropped.Count);
+    }
+
+    /// <summary>One that was made is sent, whatever became of the file since, under its new name.</summary>
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(9L)]
+    [InlineData(null)]
+    public void ARenameOverAnotherFile_BeforeTheServiceWasStopped_IsSent(long? thereNow)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+
+        var drive = thereNow is { } id ? new Drive().File("b.txt", fileId: id) : new Drive();
+        var plan = LocalChangePlanner.Plan(Restarted(temp).Pending(), drive, DateTimeOffset.UtcNow);
+        var move = Assert.Single(plan.Steps.OfType<PlannedMove>());
+        Assert.Equal((Local("a.txt"), Local("b.txt")), (move.OldLocalPath, move.NewLocalPath));
+        Assert.DoesNotContain(plan.Dropped, dropped => dropped.Changes.Any(change => change.Kind == LocalChangeKind.Renamed));
+    }
+
+    /// <summary>
+    /// A file has another's name for a while, whose delete had been refused, and
+    /// goes on to a third: that one is back at its name, but was not in the way.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARenameToANameThatWasFreeForAWhile_IsSent(bool restarted)
+    {
+        using var temp = new TempDatabase();
+        var changes = new LocalChanges(temp.Store);
+        changes.Deleted(Local("b.txt"), "b.txt", 2, isDirectory: false);
+        changes.Renamed(Local("b.txt"), Local("aside.txt"), "b.txt", null, 2);
+        changes.Renamed(Local("a.txt"), Local("b.txt"), "a.txt", null, 1);
+        changes.Renamed(Local("b.txt"), Local("c.txt"), "a.txt", null, 1);
+        changes.Renamed(Local("aside.txt"), Local("b.txt"), "b.txt", null, 2);
+        changes = restarted ? Restarted(temp) : changes;
+
+        var drive = new Drive().File("b.txt", fileId: 2).File("c.txt", fileId: 1);
+        var plan = LocalChangePlanner.Plan(changes.Pending(), drive, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        Assert.Equal(
+            [("b.txt", "aside.txt"), ("a.txt", "c.txt"), ("aside.txt", "b.txt")],
+            plan.Steps.Cast<PlannedMove>().Select(move => (Path.GetFileName(move.OldLocalPath), Path.GetFileName(move.NewLocalPath))));
+    }
+
+    /// <summary>
     /// What is done to an item while the service is stopped, nobody reports: one
     /// that was renamed before that, and is replaced or gone now, was renamed
     /// all the same.

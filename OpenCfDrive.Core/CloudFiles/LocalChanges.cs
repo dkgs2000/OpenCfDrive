@@ -504,7 +504,10 @@ public static class LocalChangePlanner
         // is not there, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
         // For the same reason a folder deleted before that was not, if it is
-        // anywhere in the drive (of a file, that is found to be a move). A
+        // anywhere in the drive (of a file, that is found to be a move), and an
+        // item was not renamed before that if another one that was reported as
+        // deleted there, as one it was to replace is, is still at that name, and
+        // nothing says that the item ever was. A
         // rename that changes only the case leaves it at both, as Windows has
         // it: there the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
@@ -546,6 +549,13 @@ public static class LocalChangePlanner
             }
 
             if (change is { BeforeStart: true, Kind: LocalChangeKind.Deleted, IsDirectory: true } && side.Has(change.FileId))
+            {
+                return false;
+            }
+
+            if (change is { BeforeStart: true, NewLocalPath: { } taken } && side.Find(taken) is { FileId: not 0 } holder && holder.FileId != change.FileId &&
+                left.Take(index).Any(c => c.Kind == LocalChangeKind.Deleted && c.FileId == holder.FileId && LocalChanges.Same(c.LocalPath, taken)) &&
+                !left.Skip(index + 1).Any(c => c.FileId == change.FileId && LocalChanges.Same(c.LocalPath, taken)))
             {
                 return false;
             }
