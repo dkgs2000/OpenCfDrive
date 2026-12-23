@@ -68,6 +68,32 @@ public class ItemStatesTests
         Assert.Equal([ItemState.WaitingToUpload.Value], writer.ValuesFor(other));
     }
 
+    /// <summary>Whoever waits for all states to be applied does not wait for one that is never set.</summary>
+    [Fact]
+    public async Task WithNoStateSet_NothingIsWaitedFor()
+    {
+        using var states = new ItemStates(new RecordingWriter());
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, states.PendingCount);
+    }
+
+    /// <summary>One set while others are applied is waited for too, also by who waited already.</summary>
+    [Fact]
+    public async Task AStateSet_WhileOthersAreAppliedAndWaitedFor_IsWaitedForWithThem()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer);
+        var later = @"C:\drive\b.txt";
+        states.WaitingToUpload(@"C:\drive\a.txt");
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var idle = states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        states.WaitingToUpload(later);
+        writer.Release();
+        await idle;
+        Assert.Equal([ItemState.WaitingToUpload.Value], writer.ValuesFor(later));
+    }
+
     [Fact]
     public async Task AConflictCopy_StaysMarked_WhenUploadedOrSent_UntilItIsRenamed()
     {

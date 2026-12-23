@@ -203,7 +203,72 @@ The invariants below spell out how.
     from another thread; and nothing of a sync, nor stopping the service, waits
     for Explorer. While it hangs, the folders known keep their turn, and no new
     ones are found. Where it is not there, no folder counts as shown. Other
-    programs' windows (a file dialog, another file manager) are not known.
+    programs' windows (a file dialog, another file manager) are not known; that
+    they read the folder is (next).
+- **A folder any program reads is looked at too** (`FolderReads`), once each
+  time, at most every 12 s. The program gets what is on this PC, at once, and
+  Explorer is told when the look finds more. Cloud Files has no callback for it
+  (`FETCH_PLACEHOLDERS` comes only for a folder not listed yet), but an oplock
+  tells: each folder opened before is held open in a way that conflicts with
+  listing it, with a read and handle oplock, and Windows asks the holder to let
+  go when a program wants to list it. After a start, folders are followed from
+  the first full run that has sent its uploads: what is read before is not told.
+  - The program waits until it is let go. So a thread that does nothing else
+    lets go first of all; what follows is done on others. Measured: 0.4 ms a
+    folder, and two handles for each.
+  - Two handles, as with one there is a moment between opening the folder and
+    getting the oplock in which a program is refused ("being used by another
+    process"): one that lists a folder all the time was, one time in six. The
+    oplock is taken on a handle that keeps no one from anything, and only then
+    is the folder opened again, by the one that conflicts, with
+    `FILE_COMPLETE_IF_OPLOCKED` so that it does not wait for the first. None in
+    100,000 was refused since.
+  - Renaming a folder has Windows ask for every held one below it, one after
+    another, and it refuses the rename ("access denied") if one is held again
+    before it is through. Held again after a second, that was so from some
+    1,500 up, each time. So after a change in any folder none is taken for a
+    second, and when ten are asked for within 0.2 s all are let go, for 5 s:
+    a folder with 3,000 below it is renamed in 0.1 s.
+  - Windows sets no limit to the wait. If the service ends, Windows lets go for
+    it; if it crashes, once the report of the crash is written, which programs
+    that list the folders may wait for (not tried). If it is frozen, nobody does, and Windows freezes desktop
+    programs in Modern Standby, some seconds after the screen went off. So
+    nothing is held while the screen is off (`DisplayState`); then only the
+    windows and the background sync have folders looked at. A service that is
+    suspended by hand (a debugger, Resource Monitor) does block programs that
+    list the folders, until it goes on or is ended. The screen is the PC's own:
+    over Remote Desktop it may be off, and nothing held (not tried).
+  - Which program reads is not told, so Explorer reading the subfolders of the
+    folder it shows, a virus scanner or a backup have folders looked at as well:
+    a program that goes through 3,000 opened folders has 3,000 listed, one after
+    the other. They come after the folders windows show, and a folder just
+    listed is not listed again. What is renamed or deleted here meanwhile is
+    sent between two of them. Asking Windows for the long name of a file
+    (`GetLongPathName`), or finding it by its exact name (`FindFirstFile`),
+    reads the folders it is in, too.
+  - A folder that is read is held again after 12 s, a little later than it may
+    be looked at again: a program that reads it all the time is not told of just
+    before that. One in which something changes is let go as well, which is no
+    read, and held again after a second; what reads it in between is not told.
+    One that is open in a program (a window on it, a command prompt in it)
+    cannot be held, and is tried again every 12 s. The top folder never can:
+    the file watcher has it open; every run lists it.
+  - What the drive itself lists is not to count: it would have the drive look at
+    folders on the server for nothing, and for a folder the server deleted,
+    whose removal goes through it, again and again. A sync run and a look go by
+    the store and by file, and list no folder that is held. Where one is listed,
+    it is let go before, and held again only after it:
+    - all of them for the hourly look at the whole drive (`LetGo`);
+    - one (`LetGoOf`) for writing the state Explorer shows for a file, for which
+      the shell lists the folder it is in, and, on a server that keeps no empty
+      folders, for seeing whether one that is not listed there is empty here;
+    - one with all below it (`LetGoUnder`) for removing a folder the server
+      deleted, with the one it is in, where .NET looks it up; and for finding
+      the files in a folder that was set to "Always keep" or "Free up space".
+      Not for as long as those are downloaded.
+
+    Letting go of a folder changes the times that the one above it keeps of it,
+    which Windows reports as a change there. So the one above goes first.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened
@@ -558,7 +623,10 @@ The invariants below spell out how.
   could neither take the server's version nor be freed up. Nextcloud opens
   its Cloud Files handles without it too (`CF_OPEN_FILE_FLAG_NONE`). The
   read-only attribute is the user's: it's kept, and a read-only file syncs
-  like any other.
+  like any other. That goes for deletes too: Windows refuses to delete what is
+  read-only, so for what the server deleted the mark is cleared first, and put
+  back if the delete fails (`LocalDelete`). A file with an edit that was not
+  sent is never deleted, read-only or not.
 - **Metadata-only updates use a handle without data access.** A Cloud Files
   handle (`CfOpenFileWithOplock`) to a placeholder that is not fully on disk,
   exclusive or not, with write access or not, makes the platform download all
@@ -706,7 +774,27 @@ The invariants below spell out how.
   and dehydrates or hydrates the file (`CfDehydratePlaceholder` /
   `CfHydratePlaceholder`). On a folder, it applies to the local files inside.
   Dehydrating is refused for a file with local edits that have not been
-  uploaded, so freeing space never loses an edit.
+  uploaded, so freeing space never loses an edit; it is freed once they are.
+  - Windows reports any change in a folder as a change of the folder, and not
+    that it is the mark that changed. So the mark each folder was last seen with
+    is kept with its row in the state store (`PinMarks`), and the folder is gone
+    through only when it has another. Gone through at each change, all below it
+    was read each time a file was saved in it, and a file opened in a folder
+    that was once freed was freed again.
+  - As the store has it across restarts, the first change after a start needs no
+    guess: a mark set while the service was stopped is acted on then, one from
+    before is not. (After an update from a version that kept none, a mark is
+    acted on once more.) It has the mark only once all that was in the folder
+    was gone through: where the service stops before that, the first change
+    after the next start has it done again.
+  - Windows gives a folder the mark of the one it is made in or moved to. That
+    is no request, or what is opened in it would be freed at the next change in
+    it. The store has it once the folder has a row, which is when the server has
+    the folder.
+  - A file that is in use while its folder is freed stays on this PC: it is not
+    tried again.
+  - A file that comes to a kept folder later, from the server or moved in
+    online-only, is downloaded by the next full run.
 
 Mock mode alone uses a recursive listing, to copy the server into its plain
 folder at startup. That listing only reports files, so ancestor directories are
@@ -961,8 +1049,9 @@ move exist on only some remotes, so they aren't used either.
   In a folder that is open in Explorer they show within 30 s whatever it
   holds, as it is opened or refreshed with F5, and once the uploads to it are
   over.
-  Another program that reads a folder (a file dialog, a script) gets what the
-  background sync last found. Requests from
+  Another program that reads a folder (a file dialog, a script) gets what is on
+  this PC, and has the folder looked at: what changed is there a moment later,
+  but such a program shows it only when it reads the folder again. Requests from
   Windows Search for a folder listed before are answered from disk, so the
   indexer never brings the per-folder listings back; but for one that has lost
   something it was listed with, which would look empty then. Folders never opened are

@@ -648,6 +648,17 @@ public sealed class CloudPlaceholderService
         return GetFileAttributesExW(localPath, 0, ref data) ? (FileAttributes)data.FileAttributes : null;
     }
 
+    /// <summary>
+    /// Whether a file or folder stands for another one (a junction, a symbolic
+    /// link), which its reparse tag says and a placeholder's does not. True
+    /// also for one whose tag cannot be read, as it may be one.
+    /// </summary>
+    public static bool IsLink(string localPath)
+    {
+        GetAttributes(localPath, out var attributes, out var reparseTag);
+        return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (reparseTag == 0 || (reparseTag & IO_REPARSE_TAG_NAME_SURROGATE) != 0);
+    }
+
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
     public PlaceholderState QueryState(string localPath)
     {
@@ -930,6 +941,7 @@ public sealed class CloudPlaceholderService
     }
 
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000;
     private const uint FILE_READ_ATTRIBUTES = 0x00000080;
     private const uint WRITE_DAC = 0x00040000;
     private const uint DELETE = 0x00010000;

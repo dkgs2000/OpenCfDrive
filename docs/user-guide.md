@@ -424,12 +424,17 @@ sync service ends, and OpenCfDrive restarts it if it stops on its own.
   uploads to it are done. What changed there appears by itself a moment later,
   as soon as the server has answered.
   While it stays open it is checked again every 30 seconds (less often on a
-  server that takes long to list it). This is for Explorer's own windows and
-  tabs: a program's "Open" or "Save as" window, or another file manager, shows
-  what the background check last found.
+  server that takes long to list it).
+- **A folder another program opens** (an "Open" or "Save as" window, another
+  file manager, a script) is checked on the server then too. The program shows
+  what is on this PC right away; many show what changed only when you refresh
+  them or open the folder again. While the screen is off, only the background
+  check looks for changes.
 - **Many opened folders do not mean many listings.** Folders that do not change
   are listed less and less often (see above), and of those that hold nothing on
-  this computer at most ten every 30 seconds, however many you have opened.
+  this computer at most ten every 30 seconds, however many you have opened. But
+  a program that goes through the whole drive (a virus scan, a backup, a search)
+  has each folder you opened before checked on the server, one after the other.
 - **On S3 and other bucket stores**, an empty folder exists only on this
   computer until you put a file in it, because those stores have no real
   folders.
