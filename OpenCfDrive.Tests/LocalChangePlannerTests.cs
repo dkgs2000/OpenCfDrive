@@ -387,26 +387,38 @@ public class LocalChangePlannerTests
         using var temp = new TempDatabase();
         new LocalChanges(temp.Store).Renamed(Local("docs"), Local("papers"), "docs/", null, 1);
         var changes = Restarted(temp);
-        changes.Renamed(changes.PlaceOf(Local("docs")), Local("archive"), "docs/", null, 1);
+        changes.Renamed(Local("papers"), Local("archive"), "docs/", null, 1, beforeStart: true);
 
         var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("archive", fileId: 1), DateTimeOffset.UtcNow);
         var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
         Assert.Equal((Local("docs"), Local("archive")), (move.OldLocalPath, move.NewLocalPath));
     }
 
+    /// <summary>
+    /// What a look at the drive finds renamed goes after what the journal kept
+    /// and is told apart from what is reported since the start: a rename that
+    /// has to do with a name in that, or builds on one that does, is left out.
+    /// </summary>
     [Fact]
-    public void ThePlaceOfAnItem_FollowsTheRenamesWaiting_InOrder()
+    public void ARenameFoundAtTheStart_IsLeftOut_WhereANameWasUsedSince()
     {
         using var temp = new TempDatabase();
-        var changes = new LocalChanges(temp.Store);
-        changes.Renamed(Local("b"), Local("c"), "b/", null);
-        changes.Renamed(Local("a"), Local("b"), "a/", null);
-        changes.Renamed(Local("b/sub"), Local("top"), "a/sub/", null);
-        changes.Deleted(Local("c/gone.txt"), "b/gone.txt", 0, isDirectory: false);
+        new LocalChanges(temp.Store).Renamed(Local("journal"), Local("before"), "journal/", null, 1);
+        var changes = Restarted(temp);
+        changes.Renamed(Local("new"), Local("docs"), "new/", null, 2);
+        changes.Changed(Local("a/written.txt"));
 
+        UnreportedRenames.Rename Found(string from, string to) => new(Local(from), Local(to), new FileRecord { RemotePath = from + "/" });
+        var recorded = changes.RenamedUnreported(
+            [Found("before", "journal2"), Found("docs", "docs-old"), Found("a", "b"), Found("docs-old/sub", "c"), Found("c/x", "y"), Found("b/x", "z")],
+            path => 7);
+
+        Assert.Equal(3, recorded);
         Assert.Equal(
-            [Local("b/1.txt"), Local("top/2.txt"), Local("c/3.txt"), Local("c"), Local("ab")],
-            new[] { "a/1.txt", "a/sub/2.txt", "b/3.txt", "b", "ab" }.Select(path => changes.PlaceOf(Local(path))));
+            [("journal", "before", true), ("new", "docs", false), ("before", "journal2", true), ("a", "b", true), ("b/x", "z", true)],
+            changes.Pending().Where(c => c.Kind == LocalChangeKind.Renamed)
+                .Select(c => (Path.GetRelativePath(Root, c.LocalPath).Replace('\\', '/'), Path.GetRelativePath(Root, c.NewLocalPath!).Replace('\\', '/'), c.BeforeStart)));
+        Assert.Equal(7, changes.Pending().Last(c => c.Kind == LocalChangeKind.Renamed).FileId);
     }
 
     /// <summary>The service was stopped and started: only what the journal kept is known.</summary>

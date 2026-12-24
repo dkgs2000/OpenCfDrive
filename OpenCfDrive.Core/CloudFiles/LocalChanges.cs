@@ -17,8 +17,9 @@ public enum LocalChangeKind
 /// renamed item's NTFS file id, 0 when unknown (the watcher reports none).
 /// <paramref name="JournalId"/> is its row in the store's journal (deletes and
 /// renames), 0 when it has none. <paramref name="BeforeStart"/>: it was
-/// reported before the service was last started, and what was done to the item
-/// while it was stopped was not.
+/// reported before the service was last started, or found then (see
+/// <see cref="LocalChanges.RenamedUnreported"/>); what was deleted while it was
+/// stopped was not.
 /// </summary>
 public sealed record LocalChange(
     long Seq,
@@ -123,12 +124,39 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
-    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
+    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0, bool beforeStart = false)
     {
         var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath, fileId);
-        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal));
+        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal, BeforeStart: beforeStart));
 
         AlsoWrittenAt(oldLocalPath, newLocalPath);
+    }
+
+    /// <summary>
+    /// Records what was renamed while the service was stopped, found by a look
+    /// at the drive. Left out is what has to do with a name something was
+    /// deleted or renamed at since the start, and what builds on that: nobody
+    /// can tell which of the two came first.
+    /// </summary>
+    /// <returns>How many were recorded.</returns>
+    public int RenamedUnreported(IEnumerable<UnreportedRenames.Rename> renames, Func<string, long> fileIdOf)
+    {
+        var recorded = 0;
+        var leftOut = new List<string>();
+        foreach (var (from, to, row) in renames)
+        {
+            var since = Pending().Where(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false }).SelectMany(c => new[] { c.LocalPath, c.NewLocalPath ?? c.LocalPath });
+            if (leftOut.Concat(since).Any(name => new[] { from, to }.Any(own => IsAtOrUnder(own, name) || IsAtOrUnder(name, own))))
+            {
+                leftOut.AddRange([from, to]);
+                continue;
+            }
+
+            Renamed(from, to, row.RemotePath, null, fileIdOf(to), beforeStart: true);
+            recorded++;
+        }
+
+        return recorded;
     }
 
     /// <summary>
@@ -245,17 +273,6 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             return _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
                                      (IsUnder(c.LocalPath, folder) ||
                                       (c.NewLocalPath is not null && IsUnder(c.NewLocalPath, folder))));
-        }
-    }
-
-    /// <summary>Where what was at this path is after the renames waiting for the server.</summary>
-    public string PlaceOf(string localPath)
-    {
-        lock (_gate)
-        {
-            return _changes
-                .Where(c => c.NewLocalPath is not null)
-                .Aggregate(localPath, (path, c) => IsAtOrUnder(path, c.LocalPath) ? c.NewLocalPath + path[c.LocalPath.Length..] : path);
         }
     }
 
@@ -533,7 +550,8 @@ public static class LocalChangePlanner
         // the item first). Or if a renamed one never was at its new name: it
         // is not there, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
-        // For the same reason a folder deleted before that was not, if it is
+        // (What was renamed meanwhile is found by the look at the start, unless
+        // that failed.) For the same reason a folder deleted before that was not, if it is
         // anywhere in the drive (of a file, that is found to be a move), and an
         // item was not renamed before that if another one that was reported as
         // deleted there, as one it was to replace is, is still at that name, and

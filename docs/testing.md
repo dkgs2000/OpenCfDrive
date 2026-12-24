@@ -323,6 +323,9 @@ drive, after which the server is expected to match:
   has the other cases: flat, empty, never opened, with a downloaded or a
   read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
   earlier version, and renamed after a refused delete, with a restart in between
+- what is renamed or moved while the service is stopped is renamed on the server
+  at the next start: `RenamedWhileStoppedContractTests` on a real drive, and
+  `UnreportedRenamesTests` with random moves on a model of one
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)

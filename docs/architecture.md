@@ -339,16 +339,23 @@ The invariants below spell out how.
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: what was renamed or moved is
   renamed there, edited and new files are uploaded, new folders created. No sync
-  run starts before the look is over. A renamed item is told by its placeholder,
-  which keeps the server path it was last given (its file identity) wherever it
-  goes: where that, with the renames in the journal, says it is not where it is,
-  the rename is recorded as if Windows had reported it (`DiscoverRenames`). Two
-  items that took each other's names have no order of renames that does it: one
-  gets a conflict name. A rename that changes only upper and lower case is not
-  found. Deletes are not taken from the look: unregistering
-  the drive removes every online-only file, and that must never delete them on
-  the server. What is missing comes back from the server instead; the deletes
-  made before the service stopped are in the journal.
+  run starts before the look is over. Deletes are not taken from it:
+  unregistering the drive removes every online-only file, and that must never
+  delete them on the server. What is missing comes back from the server instead;
+  the deletes made before the service stopped are in the journal.
+- **What was renamed while the service was not running** is told by its
+  placeholder, which keeps the server path it was last given (its file identity)
+  wherever it goes. Where the server will have each item, once it was told what
+  the journal holds, is compared with where the item is, and the renames that
+  lead there are recorded as if Windows had reported them
+  (`UnreportedRenames`). They come in an order the server can follow: the
+  folder above an item is in its place first, and its new name is free. Where
+  no order does that, what has the name here gets a conflict name: one of two
+  items that took each other's names, a folder that has the name of one deleted
+  meanwhile (which is still on the server), a new folder that something with
+  its name was moved into. A rename that changes only upper and lower case is
+  not found, and one is left out if something was deleted or renamed at its
+  names since the start, before it was found.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A

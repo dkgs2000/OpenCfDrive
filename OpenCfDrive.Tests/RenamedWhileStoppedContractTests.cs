@@ -60,6 +60,10 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"move 5.txt b & ren b z & move a\1.txt c\6.txt & ren a y", "y/sub/2.txt=2 z/3.txt=3 z/5.txt=5 c/6.txt=1 c/4.txt=4")]
     [InlineData(@"ren a t & ren b a & ren t b", "b/1.txt=1 b/sub/2.txt=2 a~/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"rd /s /q b & ren a b", "b~/1.txt=1 b~/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd /s /q b & ren a b & echo new>>b\1.txt & move 5.txt b", "b~/1.txt=1new b~/sub/2.txt=2 b~/5.txt=5 b/3.txt=3 c/4.txt=4")]
+    [InlineData(@"ren a t & md a & move t a\old", "a~/old/1.txt=1 a~/old/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren c d & move a d & md a & move 5.txt a\1.txt", "d/4.txt=4 d/a/1.txt=1 d/a/sub/2.txt=2 a/1.txt=5 b/3.txt=3")]
+    [InlineData(@"move a\sub zz & ren a z", "z/1.txt=1 zz/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
     public async Task WhatIsRenamed_WhileTheServiceIsStopped_IsRenamedOnTheServer(string commands, string files)
     {
         await using var drive = await StartAsync();
@@ -71,6 +75,7 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         AssertHolds(drive, files);
         Assert.Equal(files.Contains("new ") ? 1 : 0, drive.Logged.Count(m => m.StartsWith("Uploaded", StringComparison.Ordinal)));
         Assert.Equal(files.Contains('~') ? 1 : 0, drive.Problems.Count);
+        Assert.DoesNotContain(drive.Logged, m => m.Contains("no longer has it", StringComparison.Ordinal));
 
         // Found once.
         await drive.StopAsync();
@@ -83,12 +88,14 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
 
     /// <summary>
     /// With what was done just before the service stopped, and did not get to
-    /// the server: a rename, and a delete Windows refused.
+    /// the server: a rename, and a delete or rename that Windows refused.
     /// </summary>
     [SkippableTheory]
     [InlineData(@"ren a y", @"ren y z", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"ren a y", @"md a & move y\1.txt a", "a/1.txt=1 y/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"ren a y", @"ren y a", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a b", @"ver>nul", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a b", @"ren b z & ren a b", "b/1.txt=1 b/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"rd b", @"ren b z", "a/1.txt=1 a/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"attrib +r b\3.txt & del /a b\3.txt", @"ren b z", "a/1.txt=1 a/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"attrib +r b\3.txt & del /a b\3.txt", @"move b\3.txt c", "a/1.txt=1 a/sub/2.txt=2 c/3.txt=3 c/4.txt=4 5.txt=5")]
@@ -124,7 +131,10 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await drive.StartAsync();
         Assert.Equal("", In(drive, "rd /s /q a"));
         await SyncAsync(drive);
+        var online = drive.Next("The server answers again");
         server.ComeBack();
+        await SyncAsync(drive);
+        await online.WaitAsync(Timeout);
         await SyncTwiceAsync(drive);
         AssertHolds(drive, "b/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
     }

@@ -276,9 +276,11 @@ already downloaded.
   renames, moves and new folders, empty ones too.
 - **Changes made while OpenCfDrive wasn't running** are found and sent when it
   starts. What you renamed or moved is renamed on the server, edited and new
-  files are uploaded, and new folders are created.
+  files are uploaded, and new folders are created. If two folders took each
+  other's names, one of them gets a [conflict name](#conflicts).
   Deletes made while it was off are not sent: the missing files come back from
-  the server instead.
+  the server instead. Neither is a rename that only changes upper and lower
+  case.
 - **Files are downloaded when opened.** **Free up space** removes the local copy
   and keeps the file online. **Always keep on this device** downloads it and
   keeps it local: when the file changes on the server, the new version is
