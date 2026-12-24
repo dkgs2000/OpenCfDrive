@@ -926,20 +926,6 @@ public sealed class SyncRootConnection : IDisposable
                 Marshal.PtrToStructure<CF_CALLBACK_PARAMETERS>(callbackParametersPtr).FetchPlaceholdersPattern);
             var requester = $"{RequesterOf(info)}, pattern '{pattern}'";
 
-            // Windows Search re-reads folders that change. One listed before
-            // is answered from what is on disk, with no listing for the
-            // indexer.
-            if (IsSearchIndexer(info) && IsWholeOnDisk(directory))
-            {
-                TransferPlaceholders(info, [], StatusSuccess, populated: true);
-                if (_answeredForIndexer.TryAdd(directory, 0))
-                {
-                    _log?.Invoke($"FETCH_PLACEHOLDERS '{directory}' for {requester}: answered from disk, as for every request from Windows Search.");
-                }
-
-                return;
-            }
-
             var clock = Stopwatch.StartNew();
             var localDirectory = normalized.Length == 0 ? _syncRootPath : ToLocalPath(normalized);
             var (entries, listed, notListed, fromDisk) = ListCoalesced(directory, localDirectory, requester);
@@ -1311,7 +1297,6 @@ public sealed class SyncRootConnection : IDisposable
     {
         _lastListed.TryRemove(directory, out _);
         _listedOk.TryRemove(directory, out _);
-        _answeredForIndexer.TryRemove(directory, out _);
     }
 
     /// <summary>
@@ -1348,29 +1333,6 @@ public sealed class SyncRootConnection : IDisposable
         {
             return $"state unknown: {ex.Message}";
         }
-    }
-
-    /// <summary>The Windows Search processes, which read folders to index them.</summary>
-    private static readonly HashSet<string> SearchIndexerImages = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "SearchIndexer.exe",
-        "SearchProtocolHost.exe",
-        "SearchFilterHost.exe",
-    };
-
-    /// <summary>Folders an indexer request was answered for from disk; each is logged once.</summary>
-    private readonly ConcurrentDictionary<string, byte> _answeredForIndexer = new(StringComparer.OrdinalIgnoreCase);
-
-    private static bool IsSearchIndexer(CF_CALLBACK_INFO info)
-    {
-        if (info.ProcessInfo == IntPtr.Zero)
-        {
-            return false;
-        }
-
-        var process = Marshal.PtrToStructure<CF_PROCESS_INFO>(info.ProcessInfo);
-        var image = process.ImagePath == IntPtr.Zero ? null : Marshal.PtrToStringUni(process.ImagePath);
-        return !string.IsNullOrEmpty(image) && SearchIndexerImages.Contains(Path.GetFileName(image));
     }
 
     private static string RequesterOf(CF_CALLBACK_INFO info)
