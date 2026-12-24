@@ -4837,9 +4837,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
         var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList();
-        var unsynced = Directory.EnumerateFiles(_syncRootPath, "*", options)
-            .Where(file => !IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
-            .ToList();
+        var unsynced = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        {
+            if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
+            {
+                _changes.Changed(file); // at once: a rename reported from here on takes it along
+                unsynced.Add(file);
+            }
+        }
+
         if ((atStart ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
         {
             DiscoverLocalChanges(atStart);
@@ -4861,7 +4868,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         foreach (var file in unsynced)
         {
-            _changes.Changed(file);
             _itemStates.WaitingToUpload(file);
             _conflicts.Found(file);
             files++;
@@ -4899,13 +4905,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             before.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
-        if (taken is not null)
+        if (taken is not null && !_changes.WasReportedAt(taken))
         {
-            if (_changes.WasReportedAt(taken))
-            {
-                return 0; // that explains it
-            }
-
             var aside = ConflictCopies.PathFor(taken, Directory.GetLastWriteTime(taken));
             if (!_placeholders.QueryState(taken).IsPlaceholder)
             {
@@ -4917,7 +4918,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return null;
         }
 
-        return _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
+        var leftOut = _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
+        if ((taken ?? leftOut.FirstOrDefault()?.To) is { } name)
+        {
+            ReportProblem($"Something was renamed or moved while OpenCfDrive was not running, and its name was used again since ('{RelativeOf(name)}'): the server still has it under its old name.");
+        }
+
+        return renames.Count - leftOut.Count;
     }
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)

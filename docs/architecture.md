@@ -355,7 +355,8 @@ The invariants below spell out how.
   meanwhile (which is still on the server), a folder that something with its
   name was moved into. A rename that changes only upper and lower case is
   not found, and one is left out if something was deleted or renamed at its
-  names since the start, before it was found.
+  names since the start, before it was found, and so is what can only be renamed
+  after it; the user is told.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
@@ -487,8 +488,8 @@ The invariants below spell out how.
   item is renamed after that, it is renamed on the server too, not deleted. The
   journal keeps the ids, so this is so after a restart as well; there a rename
   whose item is at neither name still counts, as it can have been deleted
-  while the service was stopped; but not where the file it was to replace is still
-  at that name, by its id. A folder deleted before a restart is not deleted
+  while the service was stopped; but not where the file it was to replace is
+  still in the drive, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at

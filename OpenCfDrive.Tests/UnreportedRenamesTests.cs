@@ -61,11 +61,28 @@ public sealed class UnreportedRenamesTests
                 Change(told: false);
             }
 
-            IReadOnlyList<UnreportedRenames.Rename> renames;
+            SortedDictionary<string, Node> after;
             for (var round = 0; ; round++)
             {
                 Check(round < 20, "no end");
-                (renames, var taken) = UnreportedRenames.Find(Found(store), _told, path => RowAt(store, path), (path, row) => _drive.GetValueOrDefault(path)?.Id == row.Id);
+                var (renames, taken) = UnreportedRenames.Find(Found(store), _told, path => RowAt(store, path), (path, row) => _drive.GetValueOrDefault(path)?.Id == row.Id);
+                after = Copy(server);
+                foreach (var (from, to, row) in renames)
+                {
+                    _done.Add($"  {from} -> {to}");
+                    Check(after.GetValueOrDefault(from)?.Id == row.Id, "another one is there");
+                    Check(!LocalChanges.IsAtOrUnder(to, from), "into itself");
+                    Check(Path.GetDirectoryName(to) is var folder && (folder == Root || (_drive[folder!].IsFolder && after.GetValueOrDefault(folder!) is null or { IsFolder: true })), "no folder for it");
+                    if (after.TryGetValue(to, out var there))
+                    {
+                        Check(!there.IsFolder && !row.IsDirectory && _drive.Values.All(node => node.Id != there.Id), "over another one");
+                        after.Remove(to);
+                    }
+
+                    Step(after, from, to);
+                }
+
+                Check(renames.DistinctBy(r => r.Row.Id).Count() == renames.Count, "renamed twice");
                 if (taken is null)
                 {
                     break;
@@ -76,25 +93,9 @@ public sealed class UnreportedRenamesTests
                 Step(_drive, taken, $"{taken} ({round})");
             }
 
-            foreach (var (from, to, row) in renames)
-            {
-                _done.Add($"  {from} -> {to}");
-                Check(server.GetValueOrDefault(from)?.Id == row.Id, "another one is there");
-                Check(!LocalChanges.IsAtOrUnder(to, from), "into itself");
-                Check(Path.GetDirectoryName(to) is var folder && (folder == Root || (_drive[folder!].IsFolder && server.GetValueOrDefault(folder!) is null or { IsFolder: true })), "no folder for it");
-                if (server.TryGetValue(to, out var there))
-                {
-                    Check(!there.IsFolder && !row.IsDirectory && _drive.Values.All(node => node.Id != there.Id), "over another one");
-                    server.Remove(to);
-                }
-
-                Step(server, from, to);
-            }
-
-            Check(renames.DistinctBy(r => r.Row.Id).Count() == renames.Count, "renamed twice");
             foreach (var (path, node) in _drive.Where(e => store.Values.Contains(e.Value)))
             {
-                Check(server.GetValueOrDefault(path) == node, $"not there: {path}");
+                Check(after.GetValueOrDefault(path) == node, $"not there: {path}");
             }
         }
 

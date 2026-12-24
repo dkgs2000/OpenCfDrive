@@ -22,7 +22,7 @@ public static class UnreportedRenames
     /// <param name="rowAt">What the store has at a local path.</param>
     /// <param name="isThere">Whether the item is (also) at this path.</param>
     /// <returns>
-    /// The renames; or, where they cannot be made in any order, the name that
+    /// The renames; and, where not all can be made in any order, the name that
     /// has to become free here first, as the server keeps something else there:
     /// one of two items that took each other's names, or what was deleted while
     /// the service was stopped, which is not deleted on the server.
@@ -69,7 +69,7 @@ public static class UnreportedRenames
             var next = moved.FindIndex(i => !AtAndAbove(items[i].Path).Skip(1).Any(toMove.Contains) && TakenFor(items[i]) is null);
             if (next < 0)
             {
-                return ([], TakenFor(items[moved[0]]));
+                return (renames, TakenFor(items[moved[0]]));
             }
 
             var ((path, row), from) = (items[moved[next]], places[moved[next]]);

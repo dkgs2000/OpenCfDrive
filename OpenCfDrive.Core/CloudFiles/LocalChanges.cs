@@ -138,24 +138,23 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     /// deleted or renamed at since the start, and what builds on that: nobody
     /// can tell which of the two came first.
     /// </summary>
-    /// <returns>How many were recorded.</returns>
-    public int RenamedUnreported(IEnumerable<UnreportedRenames.Rename> renames, Func<string, long> fileIdOf)
+    /// <returns>What was left out.</returns>
+    public IReadOnlyList<UnreportedRenames.Rename> RenamedUnreported(IEnumerable<UnreportedRenames.Rename> renames, Func<string, long> fileIdOf)
     {
-        var recorded = 0;
-        var leftOut = new List<string>();
-        foreach (var (from, to, row) in renames)
+        var leftOut = new List<UnreportedRenames.Rename>();
+        foreach (var rename in renames)
         {
-            if (new[] { from, to }.Any(name => WasReportedAt(name) || leftOut.Any(other => Touch(name, other))))
+            var (from, to, row) = rename;
+            if (new[] { from, to }.Any(name => WasReportedAt(name) || leftOut.Any(other => Touch(name, other.From) || Touch(name, other.To))))
             {
-                leftOut.AddRange([from, to]);
+                leftOut.Add(rename);
                 continue;
             }
 
             Renamed(from, to, row.RemotePath, null, fileIdOf(to), beforeStart: true);
-            recorded++;
         }
 
-        return recorded;
+        return leftOut;
     }
 
     /// <summary>A delete or rename reported since the start has to do with this name, or with what is above or below it.</summary>
@@ -562,13 +561,12 @@ public static class LocalChangePlanner
         // is not there, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
         // (What was renamed meanwhile is found by the look at the start, unless
-        // that failed.) For the same reason a folder deleted before that was not, if it is
-        // anywhere in the drive (of a file, that is found to be a move), and an
-        // item was not renamed before that if another one that was reported as
-        // deleted there, as one it was to replace is, is still at that name, and
-        // nothing says that the item ever was. A
-        // rename that changes only the case leaves it at both, as Windows has
-        // it: there the name itself tells.
+        // that failed.) For the same reason a folder deleted before that was
+        // not, if it is anywhere in the drive (of a file, that is found to be a
+        // move), and an item was not renamed before that if the file it was to
+        // replace, reported as deleted there, is, and nothing says that the
+        // item ever was at that name. A rename that changes only the case
+        // leaves it at both, as Windows has it: there the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var happened = new Dictionary<long, bool?>();
         bool? Happened(int index)
@@ -577,6 +575,14 @@ public static class LocalChangePlanner
             if (change.FileId == 0)
             {
                 return true;
+            }
+
+            if (change is { BeforeStart: true, NewLocalPath: { } taken } && side.Find(taken)?.FileId != change.FileId &&
+                left.Take(index).LastOrDefault(c => c.FileId != change.FileId && LocalChanges.Same(c.LocalPath, taken)) is { Kind: LocalChangeKind.Deleted, FileId: not 0 } replaced &&
+                side.Has(replaced.FileId) &&
+                !left.Skip(index + 1).Any(c => c.FileId == change.FileId && LocalChanges.Same(c.LocalPath, taken)))
+            {
+                return false;
             }
 
             var stayed = change.LocalPath; // where it is then, whatever its folder is called since
@@ -595,9 +601,9 @@ public static class LocalChangePlanner
                     {
                         stayed = to + stayed[next.LocalPath.Length..];
                     }
-                    else if (LocalChanges.IsAtOrUnder(stayed, to))
+                    else if (LocalChanges.IsUnder(stayed, to) || (LocalChanges.Same(stayed, to) && (change.NewLocalPath is not null || next.FileId == change.FileId)))
                     {
-                        return true; // it was brought back since, or another one took its place
+                        return true; // it was brought back since; or, renamed, had left its name to another one
                     }
                 }
             }
@@ -608,13 +614,6 @@ public static class LocalChangePlanner
             }
 
             if (change is { BeforeStart: true, Kind: LocalChangeKind.Deleted, IsDirectory: true } && side.Has(change.FileId))
-            {
-                return false;
-            }
-
-            if (change is { BeforeStart: true, NewLocalPath: { } taken } && side.Find(taken) is { FileId: not 0 } holder && holder.FileId != change.FileId &&
-                left.Take(index).Any(c => c.Kind == LocalChangeKind.Deleted && c.FileId == holder.FileId && LocalChanges.Same(c.LocalPath, taken)) &&
-                !left.Skip(index + 1).Any(c => c.FileId == change.FileId && LocalChanges.Same(c.LocalPath, taken)))
             {
                 return false;
             }

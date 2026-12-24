@@ -409,11 +409,11 @@ public class LocalChangePlannerTests
         changes.Changed(Local("a/written.txt"));
 
         UnreportedRenames.Rename Found(string from, string to) => new(Local(from), Local(to), new FileRecord { RemotePath = from + "/" });
-        var recorded = changes.RenamedUnreported(
+        var leftOut = changes.RenamedUnreported(
             [Found("before", "journal2"), Found("docs", "docs-old"), Found("a", "b"), Found("docs-old/sub", "c"), Found("c/x", "y"), Found("b/x", "z")],
             path => 7);
 
-        Assert.Equal(3, recorded);
+        Assert.Equal(["docs-old", "c", "y"], leftOut.Select(r => Path.GetRelativePath(Root, r.To)));
         Assert.Equal(
             [("journal", "before", true), ("new", "docs", false), ("before", "journal2", true), ("a", "b", true), ("b/x", "z", true)],
             changes.Pending().Where(c => c.Kind == LocalChangeKind.Renamed)
@@ -435,6 +435,47 @@ public class LocalChangePlannerTests
         Assert.Empty(atStart.Dropped);
         Assert.Empty(atStart.Later);
         Assert.Equal(["c -> b", "a -> c"], Steps(atStart));
+    }
+
+    /// <summary>
+    /// Windows refused to replace a file, which is still in the drive: neither
+    /// its delete nor the rename onto it was made, whatever either was renamed
+    /// to since, and whatever took the name of the one that was to replace it.
+    /// (x: 1, y: 2, z: 3; the drive as it is at the start.)
+    /// </summary>
+    [Theory]
+    [InlineData("x=3 y=2", "z -> x", "z -> x")] // while stopped: move z over x
+    [InlineData("x=2", "y -> x", "y -> x")] // while stopped: move y over x
+    [InlineData("old=2", "y -> old", "y -> old")] // y renamed, then x deleted while stopped
+    [InlineData("old=2 w=1", "y -> old, x -> w", "y -> old, x -> w")]
+    [InlineData("old=2 y=1", "y -> old, x -> y", "y -> old, x -> y")]
+    public void AReplacementWindowsRefused_IsNotMade_WhateverIsRenamedAfterIt(string drive, string renamed, string expected)
+    {
+        var ids = new Dictionary<string, long> { ["x"] = 1, ["y"] = 2, ["z"] = 3 };
+        var side = new Drive();
+        foreach (var item in drive.Split(' ').Select(item => item.Split('=')))
+        {
+            side.File(item[0], long.Parse(item[1]));
+        }
+
+        var changes = InOrder([
+            Deleted("y") with { FileId = 2, BeforeStart = true }, Renamed("x", "y") with { FileId = 1, BeforeStart = true },
+            .. renamed.Split(", ").Select(r => r.Split(" -> ")).Select(r => Renamed(r[0], r[1]) with { FileId = ids[r[0]], BeforeStart = true })]);
+        Assert.Equal(expected.Split(", "), Steps(LocalChangePlanner.Plan(changes, side, Now + LocalChangePlanner.LeaveTimeout)));
+    }
+
+    /// <summary>
+    /// That another folder has the name of one whose delete was reported says
+    /// that it left the name, not that it was deleted: it is in the drive.
+    /// </summary>
+    [Fact]
+    public void AFolderStillInTheDrive_WasNotDeleted_AlsoWhereAnotherHasItsName()
+    {
+        var changes = InOrder(
+            Deleted("docs") with { FileId = 5, IsDirectory = true, BeforeStart = true },
+            Renamed("new", "docs") with { FileId = 6, IsDirectory = true, BeforeStart = true });
+        var plan = LocalChangePlanner.Plan(changes, new Drive().Folder("docs", 6).Folder("papers", 5), Now + LocalChangePlanner.LeaveTimeout);
+        Assert.Equal(["new -> docs"], Steps(plan));
     }
 
     /// <summary>The service was stopped and started: only what the journal kept is known.</summary>
