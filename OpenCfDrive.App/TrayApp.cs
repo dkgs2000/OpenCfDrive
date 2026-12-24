@@ -89,7 +89,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                 ToggleFlyout();
             }
         };
-        _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? (() => ShowWindow(settings: !(Monitor.Latest?.Settings.HasRemote ?? false))))();
+        _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? (() => ShowWindow(settings: Monitor.Latest?.NotSetUp ?? true)))();
 
         _instance.OnSignal(_instance.ShowRequested, () => _ui.Post(_ => ShowWindow(), null));
         _instance.OnSignal(_instance.QuitRequested, () => _ui.Post(_ => Exit(), null));
@@ -193,9 +193,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         if (showWindow)
         {
-            ShowWindow(settings: !latest.Settings.HasRemote);
+            ShowWindow(settings: latest.NotSetUp);
         }
-        else if (!latest.Settings.HasRemote)
+        else if (latest.NotSetUp)
         {
             ShowBalloon("OpenCfDrive is not set up", "Click here to choose your rclone remote.", ToolTipIcon.Info);
         }
@@ -542,9 +542,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// </summary>
     private void ToggleFlyout()
     {
-        if (Monitor.Latest is { Settings.HasRemote: false })
+        if (Monitor.Latest is { Settings.HasRemote: false } none)
         {
-            ShowWindow(settings: true);
+            ShowWindow(settings: none.NotSetUp);
             return;
         }
 
@@ -831,8 +831,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     /// <summary>
     /// Saves new settings and carries them out: a moved drive is unregistered
-    /// from its old folder (left as an ordinary folder), and a running service
-    /// restarts with them. Returns why it could not, or null.
+    /// from its old folder (left as an ordinary folder, and what was known about
+    /// its files is deleted), and a running service restarts with them. Returns
+    /// why it could not, or null.
     /// </summary>
     public async Task<string?> ApplySettingsAsync(DriveSettings settings, DriveChange change)
     {
@@ -850,7 +851,14 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         return await RunAsync("Applying the settings", async () =>
         {
-            if (syncChanged && await SyncService.StopAsync(before.SyncRoot.Value) is { } notStopped)
+            // Not over a file someone else broke meanwhile: it may name drives
+            // these settings know nothing of.
+            DriveSettingsFile.Load();
+
+            // Without a remote there was no drive; one may run in the new folder
+            // all the same, when the settings were lost.
+            var running = before.HasRemote ? before.SyncRoot.Value : after.SyncRoot.Value;
+            if (syncChanged && await SyncService.StopAsync(running) is { } notStopped)
             {
                 return notStopped;
             }
@@ -885,9 +893,22 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                 SignInStartup.Disable();
             }
 
-            return syncChanged && after.HasRemote
-                ? await StartServiceAsync(after.SyncRoot.Value)
-                : null;
+            // Last, when nothing needs it any more. Left there it does no harm:
+            // a folder that is no drive any more starts with a new one.
+            string? leftOver = null;
+            if (change.OldSyncRootToUnregister is { } moved)
+            {
+                try
+                {
+                    SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(moved));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    leftOver = $"The drive moved, but the old folder's database could not be deleted; it is not used any more. {ex.Message}";
+                }
+            }
+
+            return (syncChanged && after.HasRemote ? await StartServiceAsync(after.SyncRoot.Value) : null) ?? leftOver;
         }, report: false);
     }
 
@@ -958,7 +979,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         {
             problem = await action();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
         {
             problem = ex.Message;
         }
@@ -996,7 +1017,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     /// </summary>
     private void ShowBalloon(string title, string text, ToolTipIcon icon, Action? clicked = null)
     {
-        var onClick = clicked ?? (() => ShowWindow(settings: !(Monitor.Latest?.Settings.HasRemote ?? false)));
+        var onClick = clicked ?? (() => ShowWindow(settings: Monitor.Latest?.NotSetUp ?? true));
         if (_notifications.Show(title, text, () => _ui.Post(_ => onClick(), null)))
         {
             return;

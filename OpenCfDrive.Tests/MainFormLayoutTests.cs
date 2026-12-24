@@ -1000,6 +1000,51 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
+    /// Settings that can't be read: the page shows none of what the file
+    /// holds, so Save says what is wrong and leaves the file alone.
+    /// </summary>
+    [Fact]
+    public void Save_NeverGoesOverSettingsThatCantBeRead() => Sta.Run(() =>
+    {
+        var sample = Samples.App("not set up");
+        var app = new FakeApp(sample.Latest! with { SettingsProblem = "'settings.json' is not a valid settings file." }, sample.UpdateStatus);
+        Assert.False(app.Latest!.NotSetUp);
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        form.Show();
+        form.ShowSettingsPage();
+        Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text = "box:";
+        Application.DoEvents();
+
+        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        Assert.True(save.Enabled);
+        save.PerformClick();
+        Application.DoEvents();
+
+        Assert.Empty(app.Applied);
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Latest!.SettingsProblem);
+    });
+
+    /// <summary>
+    /// What moving the drive says of the changes that are not synced: how many
+    /// there are, nothing when there are none, and that it can't tell while the
+    /// drive is stopped.
+    /// </summary>
+    [Fact]
+    public void AMove_SaysWhatIsNotSyncedYet()
+    {
+        Assert.Equal("", Samples.App("up to date").Latest!.UnsentChanges);
+        Assert.Equal("", Samples.App("conflicts").Latest!.UnsentChanges); // both versions are on the server or on their way
+        Assert.StartsWith("2 changes there are not synced yet.", Samples.App("offline").Latest!.UnsentChanges);
+        Assert.StartsWith("7 changes there are not synced yet.", Samples.App("files not synced").Latest!.UnsentChanges);
+        Assert.StartsWith("The drive is stopped, so OpenCfDrive can't tell", Samples.App("rclone not found").Latest!.UnsentChanges);
+        Assert.StartsWith(
+            "The sync service does not answer, so OpenCfDrive can't tell",
+            (Samples.App("up to date").Latest! with { Status = null }).UnsentChanges);
+    }
+
+    /// <summary>
     /// The drive's name in Settings: empty shows the default for the folder
     /// typed, a name Windows refuses is not saved, and Save keeps the name
     /// chosen, or none when the box is emptied.

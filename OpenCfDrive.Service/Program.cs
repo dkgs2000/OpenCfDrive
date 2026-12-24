@@ -7,10 +7,9 @@ using OpenCfDrive.Service;
 
 ConsoleOutput.Connect();
 
-var syncRoot = DriveSettingsFile.Current().SyncRoot.Value;
-
 // --stop: ends the other running copies of this same exe (the installer runs
 // it before replacing or removing the files). Copies elsewhere are left alone.
+// Before the settings are read: it needs none, and works whatever they say.
 if (args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
 {
     var stopped = StopOtherInstances();
@@ -24,10 +23,25 @@ if (args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
 if (args.Contains("--unregister", StringComparer.OrdinalIgnoreCase))
 {
     var registrar = new SyncRootRegistrar();
-    var result = registrar.Unregister(syncRoot);
+    var result = registrar.Unregister(DriveSettingsFile.Current().SyncRoot.Value);
     Console.WriteLine(result.Message);
     return result.Success ? 0 : 1;
 }
+
+// Never on with the defaults when the settings can't be read: that would be
+// another folder's drive, or this one with another remote.
+EffectiveSettings settings;
+try
+{
+    settings = DriveSettingsFile.Resolve(DriveSettingsFile.Load());
+}
+catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+{
+    Console.WriteLine($"Nothing is synced: the settings can't be read. {ex.Message}");
+    return 1;
+}
+
+var syncRoot = settings.SyncRoot.Value;
 
 // One provider per drive: a second start (the Start Menu shortcut clicked
 // twice) would connect to the same sync root and upload everything twice.
@@ -55,6 +69,7 @@ var builder = Host.CreateApplicationBuilder(args);
 var activity = new ActivityLog();
 builder.Logging.AddProvider(activity);
 builder.Services.AddSingleton(activity);
+builder.Services.AddSingleton(settings);
 builder.Services.AddHostedService<SyncWorker>();
 
 var host = builder.Build();

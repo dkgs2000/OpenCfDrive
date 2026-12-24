@@ -21,6 +21,33 @@ internal sealed record DriveSnapshot(
     RcloneProbeResult? Rclone,
     RemoteInfo? RemoteInfo)
 {
+    /// <summary>No remote is chosen yet. (Settings that can't be read say nothing about that.)</summary>
+    public bool NotSetUp => SettingsProblem is null && !Settings.HasRemote;
+
+    /// <summary>
+    /// What stays unsent when the folder stops being a drive now, in a
+    /// sentence or two for the user; "" when everything is on the server.
+    /// </summary>
+    public string UnsentChanges
+    {
+        get
+        {
+            const string WhatHappens = "Files edited or added there stay in the folder; deletes and renames not sent yet are dropped.";
+            if (Status?.Activity is not { } activity)
+            {
+                return $"{(Running ? "The sync service does not answer" : "The drive is stopped")}, so OpenCfDrive can't tell whether " +
+                       $"changes made there are still to be sent. {WhatHappens}";
+            }
+
+            return (activity.Sending + activity.Waiting + activity.Failing) switch
+            {
+                0 => "",
+                1 => $"1 change there is not synced yet. {WhatHappens}",
+                var changes => $"{changes:N0} changes there are not synced yet. {WhatHappens}",
+            };
+        }
+    }
+
     /// <summary>The remote the service syncs with, or would once started.</summary>
     public string Remote => Status?.Remote ?? Settings.Remote.Value;
 

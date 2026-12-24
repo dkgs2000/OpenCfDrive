@@ -12,8 +12,11 @@ public sealed record DriveState(string? Remote, int Items);
 /// that remote's files. Pointing it at another remote would make those look
 /// deleted on the server (and remove them locally), and make the downloaded
 /// ones look like new local files (and upload them). So a new folder or a new
-/// remote needs a folder that is empty, or that was this same remote's drive
-/// before.
+/// remote needs a folder that is empty, and starts with a new state: an old
+/// one would delete the files that stayed there and are no longer on the
+/// server, and send deletes from back then. Only a folder that is this remote's
+/// drive now goes on with its state: the settings named another remote for it,
+/// or were lost.
 /// </summary>
 public sealed record DriveChange(
     bool Allowed,
@@ -25,17 +28,18 @@ public sealed record DriveChange(
 {
     public bool ChangesDrive => OldSyncRootToUnregister is not null || DiscardOldState;
 
+    /// <param name="currentSyncRoot">The drive folder now, or null while no remote is chosen: there is no drive then to move.</param>
     /// <param name="isSyncRoot">Whether a folder is a registered drive (see SyncRootRegistrar.IsSyncRoot).</param>
     /// <param name="stateOf">A folder's state database, or null if it has none.</param>
     public static DriveChange Check(
-        string currentSyncRoot,
+        string? currentSyncRoot,
         string currentRemote,
         string newSyncRoot,
         string newRemote,
         Func<string, bool> isSyncRoot,
         Func<string, DriveState?> stateOf)
     {
-        var oldRoot = Normalize(currentSyncRoot);
+        var oldRoot = currentSyncRoot is null ? null : Normalize(currentSyncRoot);
         var root = Normalize(newSyncRoot);
         var remote = SyncStatePaths.NormalizeRemote(newRemote);
         var sameRoot = string.Equals(oldRoot, root, StringComparison.OrdinalIgnoreCase);
@@ -47,7 +51,8 @@ public sealed record DriveChange(
         }
 
         var state = stateOf(root);
-        var formerDriveOfThisRemote = state is not null && string.Equals(state.Remote, remote, StringComparison.Ordinal);
+        var thisRemotesDrive = state is not null && string.Equals(state.Remote, remote, StringComparison.Ordinal) &&
+                               (sameRoot || isSyncRoot(root));
 
         // A registered drive is not listed (that would ask its provider to fill
         // it): it is empty when its state tracks nothing, so it holds no
@@ -57,11 +62,11 @@ public sealed record DriveChange(
                         ? state is null || state.Items == 0
                         : !Directory.EnumerateFileSystemEntries(root).Any());
 
-        if (!empty && !(formerDriveOfThisRemote && !sameRoot))
+        if (!empty && !thisRemotesDrive)
         {
             var problem = sameRoot
                 ? $"To use another remote, choose a new, empty drive folder. '{root}' is already the drive " +
-                  $"for {SyncStatePaths.NormalizeRemote(currentRemote)}."
+                  $"for {state?.Remote ?? SyncStatePaths.NormalizeRemote(currentRemote)}."
                 : $"'{root}' is not empty. Choose a new or empty folder for the drive.";
             return new DriveChange(false, problem, root, remote, null, false);
         }
@@ -72,7 +77,7 @@ public sealed record DriveChange(
             root,
             remote,
             sameRoot ? null : oldRoot,
-            DiscardOldState: state is not null && !formerDriveOfThisRemote);
+            DiscardOldState: state is not null && !thisRemotesDrive);
     }
 
     /// <summary>
@@ -91,8 +96,7 @@ public sealed record DriveChange(
         try
         {
             var store = new SqliteMetadataStore(path);
-            var remote = store.GetConfig("RcloneFs");
-            return new DriveState(string.IsNullOrWhiteSpace(remote) ? null : remote, store.Count());
+            return new DriveState(store.Remote, store.Count());
         }
         catch (Microsoft.Data.Sqlite.SqliteException)
         {
@@ -101,7 +105,7 @@ public sealed record DriveChange(
     }
 
     /// <summary>For the app: the real checks against this machine.</summary>
-    public static DriveChange Check(string currentSyncRoot, string currentRemote, string newSyncRoot, string newRemote) =>
+    public static DriveChange Check(string? currentSyncRoot, string currentRemote, string newSyncRoot, string newRemote) =>
         Check(currentSyncRoot, currentRemote, newSyncRoot, newRemote, SyncRootRegistrar.IsSyncRoot, StateOf);
 
     private static string Normalize(string folder) =>

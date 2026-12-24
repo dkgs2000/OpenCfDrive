@@ -584,6 +584,13 @@ internal sealed partial class MainForm
             return;
         }
 
+        // The fields do not show what is in the file, so they never go over it.
+        if (snapshot.SettingsProblem is { } unreadable)
+        {
+            ShowSaveResult(unreadable, Theme.Problem);
+            return;
+        }
+
         var root = _folderBox.Text.Trim();
         var name = Blank(_nameBox.Text);
         var remote = _remoteBox.Text.Trim();
@@ -647,7 +654,8 @@ internal sealed partial class MainForm
         };
         var before = snapshot.Settings;
         var after = DriveSettingsFile.Resolve(settings);
-        var change = DriveChange.Check(before.SyncRoot.Value, before.Remote.Value, after.SyncRoot.Value, after.Remote.Value);
+        var change = DriveChange.Check(
+            before.HasRemote ? before.SyncRoot.Value : null, before.Remote.Value, after.SyncRoot.Value, after.Remote.Value);
         if (!change.Allowed)
         {
             ShowSaveResult(change.Problem!, Theme.Problem);
@@ -658,7 +666,8 @@ internal sealed partial class MainForm
             MessageBox.Show(
                 this,
                 $"The drive moves to {change.NewSyncRoot}.\n\n{oldRoot} stops being a drive: it is removed from " +
-                "Explorer's navigation pane and stays as an ordinary folder with the files already downloaded.",
+                "Explorer's navigation pane and stays as an ordinary folder with the files already downloaded." +
+                (snapshot.UnsentChanges is { Length: > 0 } unsent ? $"\n\n{unsent}" : ""),
                 "Move the drive",
                 MessageBoxButtons.OKCancel,
                 MessageBoxIcon.Information) != DialogResult.OK)

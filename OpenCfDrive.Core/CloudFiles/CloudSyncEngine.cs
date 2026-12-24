@@ -300,7 +300,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rclone = rclone;
         _store = new SqliteMetadataStore(dbPath);
         _log = log;
-        _keptVersions = new KeptVersions(dbPath + "-new");
+        _keptVersions = new KeptVersions(SqliteMetadataStore.DownloadsFolder(dbPath));
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
         _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));

@@ -57,6 +57,7 @@ public sealed class DriveSettingsTests : IDisposable
 
         var error = Assert.Throws<InvalidDataException>(() => DriveSettingsFile.Load(SettingsPath));
         Assert.Contains(SettingsPath, error.Message);
+        Assert.Contains("Correct it, or delete it", error.Message); // the way out, as nothing is synced until then
     }
 
     [Fact]

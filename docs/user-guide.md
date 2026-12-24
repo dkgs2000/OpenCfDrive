@@ -249,10 +249,22 @@ set.
 
 **Changing the drive folder or the remote.** A drive folder belongs to one
 remote, because its placeholders describe that remote's files. So the app only
-moves the drive to a folder that is new or empty, or that was this remote's
-drive before. To switch to another remote you also need such a folder. The old
-folder is unregistered and stays as a normal folder with the files you'd
-already downloaded.
+moves the drive to a folder that is new or empty, and to switch to another
+remote you also need such a folder. The old folder is unregistered and stays as
+a normal folder with the files you'd already downloaded. The app asks first, and
+says how many changes there aren't synced yet: edited and new files stay in the
+old folder, but a delete or rename that wasn't sent yet is dropped. To use the
+old folder for a drive again, empty it first.
+
+If the settings name another remote than the one the folder belongs to (after
+editing them by hand, for example), nothing is synced and the app says so: files
+that the other remote doesn't have would be deleted here. Choose the folder's
+own remote again, or a new, empty folder. A remote has to keep its name in
+rclone's config while a drive uses it.
+
+**If the settings can't be read,** nothing is synced, and the app doesn't save
+over the file. Correct it, or delete it and choose the same remote and folder
+again: the drive then goes on where it was.
 
 ## How syncing works
 

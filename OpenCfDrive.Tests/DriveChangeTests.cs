@@ -24,8 +24,11 @@ public sealed class DriveChangeTests : IDisposable
         _states[Current] = new DriveState("box:", 12);
     }
 
-    private DriveChange Check(string newRoot, string newRemote) =>
-        DriveChange.Check(Current, "box:", newRoot, newRemote, _syncRoots.Contains, root => _states.GetValueOrDefault(root));
+    private DriveChange Check(string newRoot, string newRemote) => CheckFrom(Current, "box:", newRoot, newRemote);
+
+    /// <param name="root">The drive folder now, or null while no remote is chosen.</param>
+    private DriveChange CheckFrom(string? root, string remote, string newRoot, string newRemote) =>
+        DriveChange.Check(root, remote, newRoot, newRemote, _syncRoots.Contains, folder => _states.GetValueOrDefault(folder));
 
     [Fact]
     public void NothingChanges_IsAllowed_AndTouchesNothing()
@@ -95,18 +98,71 @@ public sealed class DriveChangeTests : IDisposable
         Assert.Contains("not empty", change.Problem);
     }
 
+    /// <summary>
+    /// A folder the drive moved away from has a state from back then. With it,
+    /// the files that stayed there and are no longer on the server would be
+    /// deleted, and deletes that were never sent would be sent now. So it has
+    /// to be empty, and starts anew.
+    /// </summary>
     [Fact]
-    public void TheFormerDriveOfThisRemote_MayBeUsedAgain()
+    public void TheFormerDriveOfThisRemote_HasToBeEmpty_AndStartsAnew()
     {
         var target = Path.Combine(_folder, "former");
         Directory.CreateDirectory(target);
-        File.WriteAllText(Path.Combine(target, "downloaded.txt"), "x");
+        var kept = Path.Combine(target, "downloaded.txt");
+        File.WriteAllText(kept, "x");
         _states[target] = new DriveState("box:", 3);
 
-        var change = Check(target, "box:");
+        Assert.False(Check(target, "box:").Allowed);
+
+        File.Delete(kept);
+        Assert.True(Check(target, "box:") is { Allowed: true, DiscardOldState: true });
+    }
+
+    /// <summary>
+    /// The settings were lost: no remote is chosen, but Windows still has the
+    /// folder as this remote's drive. It goes on with what it knows, as if
+    /// nothing had happened; for another remote it is not empty.
+    /// </summary>
+    [Fact]
+    public void WithoutSettings_ARegisteredDrive_GoesOnWithItsState()
+    {
+        var change = CheckFrom(null, "e2e:", Current, "box:");
 
         Assert.True(change.Allowed);
-        Assert.False(change.DiscardOldState);
+        Assert.False(change.ChangesDrive);
+        Assert.False(CheckFrom(null, "e2e:", Current, "dropbox:").Allowed);
+    }
+
+    /// <summary>
+    /// While no remote is chosen there is no drive to move: the default folder,
+    /// which the settings then stand for, may be another drive's after all.
+    /// </summary>
+    [Fact]
+    public void WithoutARemote_SettingOneUp_IsNoMove()
+    {
+        var change = CheckFrom(null, "e2e:", Path.Combine(_folder, "new"), "nas:");
+
+        Assert.True(change.Allowed);
+        Assert.Null(change.OldSyncRootToUnregister);
+        Assert.False(change.ChangesDrive);
+    }
+
+    /// <summary>
+    /// The settings name another remote than the folder's (edited by hand), so
+    /// the service refuses it. The folder may go back to its own, not to a third.
+    /// </summary>
+    [Fact]
+    public void TheFoldersOwnRemote_MayBeChosenAgain()
+    {
+        var change = CheckFrom(Current, "nas:", Current, "box:");
+
+        Assert.True(change.Allowed);
+        Assert.False(change.ChangesDrive);
+
+        var third = CheckFrom(Current, "nas:", Current, "dropbox:");
+        Assert.False(third.Allowed);
+        Assert.Contains("already the drive for box:", third.Problem);
     }
 
     [Fact]

@@ -146,7 +146,7 @@ public static class DriveSettingsFile
     }
 
     /// <summary>The saved settings; empty when there is no file yet.</summary>
-    /// <exception cref="InvalidDataException">The file is not valid settings JSON.</exception>
+    /// <exception cref="InvalidDataException">The file is not valid settings JSON. The message is for the user.</exception>
     public static DriveSettings Load(string? path = null)
     {
         path ??= Path;
@@ -161,7 +161,9 @@ public static class DriveSettingsFile
         }
         catch (JsonException ex)
         {
-            throw new InvalidDataException($"'{path}' is not a valid settings file: {ex.Message}", ex);
+            throw new InvalidDataException(
+                $"'{path}' is not a valid settings file. Correct it, or delete it and choose the same remote and drive folder again in " +
+                $"Settings: the drive then goes on where it was. ({ex.Message})", ex);
         }
     }
 
@@ -218,7 +220,10 @@ public static class DriveSettingsFile
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    /// <summary>The settings the service runs with right now (a broken file counts as empty).</summary>
+    /// <summary>
+    /// The settings in effect right now; a broken file counts as empty. Only
+    /// for unregistering, which then does the default folder.
+    /// </summary>
     public static EffectiveSettings Current()
     {
         try

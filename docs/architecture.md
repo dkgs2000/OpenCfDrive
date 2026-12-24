@@ -83,6 +83,16 @@ The invariants below spell out how.
 
 ## Invariants
 
+- **A drive folder belongs to one remote.** The state database says which
+  (`SqliteMetadataStore.Remote`), and the service opens it only for that remote:
+  with another, everything that remote doesn't have would be deleted here, and
+  deletes still to be sent would go to the wrong server. The service doesn't
+  start either when the settings can't be read; it never falls back to the
+  default folder. A folder that Windows no longer has registered as a drive has
+  to be empty, and starts with a new database (`DriveChange`): an old one would
+  delete the files that stayed there and are gone from the server, and send
+  deletes from back then. So moving the drive deletes the old folder's database,
+  as Nextcloud does when a folder is removed.
 - **The remote is the source of truth, read one folder at a time.** Nothing is
   crawled. The first enumeration of a folder by another process (Explorer,
   `dir`, file dialogs) raises `FETCH_PLACEHOLDERS` (population policy `FULL`),

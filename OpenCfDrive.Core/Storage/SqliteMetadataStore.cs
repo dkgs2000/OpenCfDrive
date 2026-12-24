@@ -23,12 +23,15 @@ public sealed class SqliteMetadataStore
     /// The state database, for the service as it starts; a new drive gets a new
     /// one. If the folder is a drive already, its database has to be there, and
     /// it has to open. With an empty one instead, what was downloaded here would
-    /// count as edited, and go over what the server has by now.
+    /// count as edited, and go over what the server has by now. And it has to be
+    /// this remote's: with another's, everything that remote does not have would
+    /// be deleted here, and deletes still to be sent would go to the wrong server.
     /// </summary>
     /// <param name="dbPath">Where it is.</param>
     /// <param name="isDrive">The folder is registered as a drive. (Windows says so of any folder inside one, too.)</param>
-    /// <exception cref="InvalidDataException">There is none, or it does not open. The message is for the user.</exception>
-    public static SqliteMetadataStore Open(string dbPath, bool isDrive)
+    /// <param name="remote">The remote the drive is to sync with (see <see cref="SyncStatePaths.NormalizeRemote"/>).</param>
+    /// <exception cref="InvalidDataException">There is none, it does not open, or it is another remote's. The message is for the user.</exception>
+    public static SqliteMetadataStore Open(string dbPath, bool isDrive, string remote)
     {
         const string WayOut = "choose a new, empty drive folder in Settings, outside OneDrive and other synced folders. What was downloaded or edited here stays in the old one.";
         if (isDrive && new FileInfo(dbPath) is not { Exists: true, Length: > 0 })
@@ -40,6 +43,18 @@ public sealed class SqliteMetadataStore
         {
             var store = new SqliteMetadataStore(dbPath);
             store.Initialize();
+            var its = store.Remote;
+            if (its is null)
+            {
+                store.Remote = remote;
+            }
+            else if (its != remote)
+            {
+                throw new InvalidDataException(
+                    $"This drive folder belongs to {its}, not to {remote}, so nothing is synced. Choose {its} again in Settings, " +
+                    $"or a new, empty drive folder for {remote}. (If {its} was only renamed in rclone's config, give it its old name back there.)");
+            }
+
             return store;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SqliteException)
@@ -51,7 +66,20 @@ public sealed class SqliteMetadataStore
         }
     }
 
-    /// <summary>Deletes a state database and its SQLite side files.</summary>
+    /// <summary>The remote whose files this database is about, or null if it does not say (a new one).</summary>
+    public string? Remote
+    {
+        get => GetConfig("RcloneFs") is { Length: > 0 } remote ? remote : null;
+        set => SetConfig("RcloneFs", value ?? "");
+    }
+
+    /// <summary>Where the downloads that wait to be put in place are, next to the database (<see cref="CloudFiles.KeptVersions"/>).</summary>
+    public static string DownloadsFolder(string dbPath) => dbPath + "-new";
+
+    /// <summary>
+    /// Deletes a state database, its SQLite side files, and the downloads
+    /// waiting next to it. Its drive's service must not be running.
+    /// </summary>
     public static void Delete(string dbPath)
     {
         // A disposed connection stays open in Microsoft.Data.Sqlite's pool and
@@ -65,6 +93,11 @@ public sealed class SqliteMetadataStore
         foreach (var path in new[] { dbPath, dbPath + "-journal", dbPath + "-wal", dbPath + "-shm" })
         {
             File.Delete(path);
+        }
+
+        if (Directory.Exists(DownloadsFolder(dbPath)))
+        {
+            Directory.Delete(DownloadsFolder(dbPath), recursive: true);
         }
     }
 
