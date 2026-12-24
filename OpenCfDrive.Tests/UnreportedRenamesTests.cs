@@ -186,16 +186,16 @@ public sealed class UnreportedRenamesTests
     public void ACopy_AndWhatIsInIt_WasNotMoved()
     {
         FileRecord Row(string path) => new() { RemotePath = path, LocalPath = $@"{Root}\{path}", IsDirectory = true };
-        var (docs, sub, old) = (Row("docs"), Row(@"docs\sub"), Row("old"));
+        var (docs, sub, old, made) = (Row("docs"), Row(@"docs\sub"), Row("old"), Row("made"));
         UnreportedRenames.Item At(string path, FileRecord row) => new($@"{Root}\{path}", row);
 
         // "docs" came back from the server beside the renamed one, and was not opened yet: nothing in it is there.
         var (renames, taken) = UnreportedRenames.Find(
-            [At("docs", docs), At("papers", docs), At("y", old), At("z", old), At(@"papers\sub", sub)], [],
-            path => new[] { docs, sub, old }.FirstOrDefault(row => row.LocalPath == path),
+            [At("copy", docs), At("docs", docs), At("papers", docs), At("y", old), At("z", old), At(@"copy\sub", sub), At(@"docs\new", made), At(@"papers\sub", sub)], [],
+            path => new[] { docs, sub, old, made }.FirstOrDefault(row => row.LocalPath == path),
             (path, row) => path == docs.LocalPath && row == docs);
 
         Assert.Null(taken);
-        Assert.Equal(new UnreportedRenames.Rename($@"{Root}\old", $@"{Root}\y", old), Assert.Single(renames));
+        Assert.Equal([new($@"{Root}\old", $@"{Root}\y", old), new($@"{Root}\made", $@"{Root}\docs\new", made)], renames);
     }
 }

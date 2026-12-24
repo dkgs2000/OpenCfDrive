@@ -39,8 +39,8 @@ public static class UnreportedRenames
             // The same item at two places: one is a copy, or its old name came
             // back from the server. That one, and what is in it, moved nowhere.
             var place = steps.Aggregate(item.Row.LocalPath, After);
-            if (AtAndAbove(item.Path).Any(copies.Contains) || !rows.Add(item.Row.RemotePath) ||
-                (!LocalChanges.Same(place, item.Path) && isThere(place, item.Row)))
+            if (AtAndAbove(item.Path).Any(copies.Contains) ||
+                (!LocalChanges.Same(place, item.Path) && isThere(place, item.Row)) || !rows.Add(item.Row.RemotePath))
             {
                 copies.Add(item.Path);
                 continue;
