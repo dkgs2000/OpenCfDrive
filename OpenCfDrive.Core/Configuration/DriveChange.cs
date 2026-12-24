@@ -54,22 +54,23 @@ public sealed record DriveChange(
 
         // A folder on a disk that is not there would count as new, though it
         // may be full: another remote's drive on a disk that was unplugged.
-        if (Path.GetPathRoot(root) is { } disk && !Directory.Exists(disk))
+        if (!IsDiskThere(root))
         {
             return Refused($"The disk of '{root}' is not there. Plug it in first, or choose another folder.");
         }
 
         // Windows allows no drive inside another one, be it ours or another
-        // client's. A registered folder without a state is either in one, or a
-        // drive whose state was lost: what is in it can't be told.
+        // client's, also where the folder was a drive of its own once and still
+        // has its state. A registered folder without a state is a drive whose
+        // state was lost: what is in it can't be told.
         var state = stateOf(root);
-        var existing = root;
-        while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } above)
+        var above = Path.GetDirectoryName(root);
+        while (above is not null && !Directory.Exists(above))
         {
-            existing = above;
+            above = Path.GetDirectoryName(above);
         }
 
-        if (isSyncRoot(existing) && (existing != root || state is null))
+        if ((above is not null && isSyncRoot(above)) || (isSyncRoot(root) && state is null))
         {
             return Refused($"'{root}' is part of a folder that is synced already: a drive, OneDrive or another client's. Choose a new or empty folder outside it.");
         }
@@ -102,6 +103,9 @@ public sealed record DriveChange(
             sameRoot ? null : oldRoot,
             DiscardOldState: state is not null && !thisRemotesDrive);
     }
+
+    /// <summary>Whether the folder's disk is there; the folder itself may not be.</summary>
+    public static bool IsDiskThere(string folder) => Path.GetPathRoot(folder) is not { } disk || Directory.Exists(disk);
 
     /// <summary>
     /// A folder's state database, or null if it has none. One that cannot be

@@ -277,6 +277,11 @@ internal sealed partial class MainForm
         _download.Enabled = idle && _manageRclone.Checked;
         if (!Edited || (_loadedUnread && snapshot.SettingsProblem is null))
         {
+            if (_loadedUnread && snapshot.SettingsProblem is null)
+            {
+                _saveResult.Text = ""; // it can be read again
+            }
+
             LoadSettings(snapshot);
         }
 
@@ -662,7 +667,7 @@ internal sealed partial class MainForm
         var before = snapshot.Settings;
         var after = DriveSettingsFile.Resolve(settings);
         var change = DriveChange.Check(
-            before.HasRemote ? before.SyncRoot.Value : null, before.Remote.Value, after.SyncRoot.Value, after.Remote.Value);
+            snapshot.DriveFolder, before.HasRemote ? before.Remote.Value : snapshot.Remote, after.SyncRoot.Value, after.Remote.Value);
         if (!change.Allowed)
         {
             ShowSaveResult(change.Problem!, Theme.Problem);
@@ -675,7 +680,9 @@ internal sealed partial class MainForm
                 $"The drive moves to {change.NewSyncRoot}.\n\n" +
                 (Directory.Exists(oldRoot)
                     ? $"{oldRoot} stops being a drive: it is removed from Explorer's navigation pane and stays as an ordinary folder with the files already downloaded."
-                    : $"{oldRoot} is not there now. If it is on a disk you can plug in, do that first: files in it that are only online can't be opened or deleted later.") +
+                    : DriveChange.IsDiskThere(oldRoot)
+                        ? $"{oldRoot} stops being a drive. The folder is no longer there."
+                        : $"{oldRoot} is not there now. If it is on a disk you can plug in, do that first: files in it that are only online can't be opened or deleted later.") +
                 (snapshot.UnsentChanges is { Length: > 0 } unsent ? $"\n\n{unsent}" : ""),
                 "Move the drive",
                 MessageBoxButtons.OKCancel,

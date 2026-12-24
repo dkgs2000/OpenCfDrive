@@ -25,6 +25,13 @@ internal sealed record DriveSnapshot(
     public bool NotSetUp => SettingsProblem is null && !Settings.HasRemote;
 
     /// <summary>
+    /// The folder that is the drive now, or null: no remote is chosen, and no
+    /// drive runs. One may still run after its settings were lost.
+    /// </summary>
+    public string? DriveFolder =>
+        Settings.HasRemote || (Running && Status is not { State: ServiceState.Failed }) ? Settings.SyncRoot.Value : null;
+
+    /// <summary>
     /// What stays unsent when the folder stops being a drive now, in a
     /// sentence or two for the user; "" when everything is on the server.
     /// </summary>
@@ -33,9 +40,12 @@ internal sealed record DriveSnapshot(
         get
         {
             const string WhatHappens = "Files edited or added there stay in the folder; deletes and renames not sent yet are dropped.";
-            if (Status is not { State: ServiceState.Syncing or ServiceState.Offline, Activity: { } activity })
+            if (Status is not { State: ServiceState.Syncing or ServiceState.Offline, Activity: { Looking: false } activity })
             {
-                var why = !Running ? "The drive is stopped" : Status is null ? "The sync service does not answer" : "The drive is not syncing";
+                var why = !Running ? "The drive is stopped"
+                    : Status is null ? "The sync service does not answer"
+                    : Status.Activity is { Looking: true } ? "The drive has just started and is still looked through"
+                    : "The drive is not syncing";
                 return $"{why}, so OpenCfDrive can't tell whether changes made there are still to be sent. {WhatHappens}";
             }
 

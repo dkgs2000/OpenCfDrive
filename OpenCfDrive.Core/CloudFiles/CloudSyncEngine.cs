@@ -343,7 +343,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Waiting: Volatile.Read(ref _waiting),
         Failing: _itemStates.Failing,
         Conflicts: _conflicts.Count,
-        HeldOpen: _retries.HeldOpen);
+        HeldOpen: _retries.HeldOpen,
+        Looking: !_changesCounted);
 
     // The steps of the run's plan not yet done, and the changes the last
     // plan kept while offline.
@@ -1329,6 +1330,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (!_changesCounted)
+        {
+            _changesCounted = true;
+            OnActivityChanged();
+        }
+
         if (_server is not { IsOnline: false })
         {
             _shown?.RunDone(); // offline, the folders wait on
@@ -4827,6 +4834,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>The look at the whole drive when the service starts is over.</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // The first run has sent the local changes from before the start, or
+    // counts them as waiting or failed (Activity).
+    private volatile bool _changesCounted;
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);

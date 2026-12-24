@@ -215,6 +215,13 @@ public sealed class SyncRootRegistrar
     }
 
     /// <summary>
+    /// Whether there is anything to unregister: the folder is a drive, or was
+    /// one until it was deleted, which leaves its Explorer entry behind.
+    /// </summary>
+    public static bool IsRegistered(string folder) =>
+        IsSyncRoot(folder) || (!Directory.Exists(folder) && IsShellRegistered(ShellSyncRootId(folder)));
+
+    /// <summary>
     /// The drive's name in Explorer: <paramref name="name"/>, the one the user
     /// chose, or the default when there is none or Windows would refuse it.
     /// </summary>

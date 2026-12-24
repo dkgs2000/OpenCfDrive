@@ -875,9 +875,14 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                 new SqliteMetadataStore(database).Initialize();
             }
 
-            if (change.OldSyncRootToUnregister is { } oldRoot && SyncRootRegistrar.IsSyncRoot(oldRoot))
+            // One on a disk that is not there stays a drive: the files in it
+            // that are only online can't be removed now. A folder that was
+            // deleted leaves nothing behind: made again, it would be this
+            // drive still, and send the deletes from back then.
+            var gone = change.OldSyncRootToUnregister is { } moved && DriveChange.IsDiskThere(moved) ? moved : null;
+            if (gone is not null && SyncRootRegistrar.IsRegistered(gone))
             {
-                var result = await Task.Run(() => new SyncRootRegistrar().Unregister(oldRoot));
+                var result = await Task.Run(() => new SyncRootRegistrar().Unregister(gone));
                 if (!result.Success)
                 {
                     return $"The old drive folder could not be unregistered: {result.Message}";
@@ -896,14 +901,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             // Last, when nothing needs it any more. Left there it does no harm:
-            // a folder that is no drive any more starts with a new one. On a
-            // disk that is not there, the folder stays a drive, and needs it.
+            // a folder that is no drive any more starts with a new one.
             string? leftOver = null;
-            if (change.OldSyncRootToUnregister is { } moved && Directory.Exists(moved))
+            if (gone is not null)
             {
                 try
                 {
-                    SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(moved));
+                    SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(gone));
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

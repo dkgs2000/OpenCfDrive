@@ -162,6 +162,45 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A drive whose folder was deleted leaves its Explorer entry behind: a
+    /// folder made there again would count as the drive it was. Unregistering
+    /// removes it, with no folder there.
+    /// </summary>
+    [SkippableFact]
+    public void ADeletedFolder_IsStillRegistered_AndCanBeUnregistered()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-shell", Guid.NewGuid().ToString("N"));
+        var syncRoot = Path.Combine(root, "drive");
+        var registrar = new SyncRootRegistrar();
+        try
+        {
+            Assert.False(SyncRootRegistrar.IsRegistered(syncRoot));
+            var registered = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid());
+            Assert.True(registered.ShellIntegrated, registered.Message);
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+
+            Directory.Delete(syncRoot, recursive: true);
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+            Assert.False(SyncRootRegistrar.IsSyncRoot(syncRoot));
+
+            var removed = registrar.Unregister(syncRoot);
+            output.WriteLine(removed.Message);
+            Assert.True(removed.Success, removed.Message);
+            Directory.CreateDirectory(syncRoot);
+            Assert.False(SyncRootRegistrar.IsRegistered(syncRoot));
+        }
+        finally
+        {
+            registrar.Unregister(syncRoot);
+            TryDelete(root);
+        }
+    }
+
+    /// <summary>
     /// Asks the Cloud Files driver directly. Placeholder attributes are not
     /// usable here: Windows masks them for processes outside the system
     /// directories (see docs/architecture.md, placeholder compatibility mode).

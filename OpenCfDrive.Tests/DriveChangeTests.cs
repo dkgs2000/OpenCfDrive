@@ -230,7 +230,12 @@ public sealed class DriveChangeTests : IDisposable
         File.WriteAllText(Path.Combine(full, "downloaded.txt"), "x");
         Directory.CreateDirectory(Path.Combine(oneDrive, "empty"));
 
-        foreach (var folder in new[] { full, Path.Combine(oneDrive, "empty"), Path.Combine(oneDrive, "new", "drive") })
+        // One that was this remote's drive once, before the folder above it was.
+        var former = Path.Combine(oneDrive, "former");
+        Directory.CreateDirectory(former);
+        _states[former] = new DriveState("box:", 3);
+
+        foreach (var folder in new[] { full, Path.Combine(oneDrive, "empty"), Path.Combine(oneDrive, "new", "drive"), former })
         {
             var change = Check(folder, "box:");
             Assert.False(change.Allowed);

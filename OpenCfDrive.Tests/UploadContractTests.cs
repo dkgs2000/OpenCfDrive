@@ -1478,7 +1478,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         using var server = new TamperingServer(env.WebDavUrl);
         await AddRemoteAsync(env.RcUrl, "probe", server.Url);
         await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
-        await drive.StartAsync();
+        await drive.StartAsync(connected: () => Assert.True(drive.Engine.Activity.Looking)); // nothing is counted yet
+        Assert.False(drive.Engine.Activity.Looking);
 
         var waits = drive.Next("'open.txt' is open in another program");
         using (var held = new FileStream(drive.PathOf("open.txt"), FileMode.Create, FileAccess.ReadWrite, FileShare.Read))

@@ -1031,6 +1031,7 @@ public sealed class MainFormLayoutTests
         Application.DoEvents();
         Assert.Equal("nas:", Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text);
         Assert.Contains(Descendants(form).OfType<TextBox>(), t => t.Text == @"C:\my.conf");
+        Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => l.Text == app.Latest!.SettingsProblem);
         Assert.False(save.Enabled);
     });
 
@@ -1054,10 +1055,32 @@ public sealed class MainFormLayoutTests
         // Saved by a program that still has it open.
         Assert.StartsWith("1 change there is not synced yet.", (running with { Status = running.Status! with { Activity = new SyncActivity(HeldOpen: 1) } }).UnsentChanges);
 
+        // Just started: what the last session left unsent is not counted yet.
+        Assert.StartsWith(
+            "The drive has just started and is still looked through, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { Activity = new SyncActivity(Looking: true) } }).UnsentChanges);
+
         // It runs, to say what is wrong, and does not know the drive's changes.
         Assert.StartsWith(
             "The drive is not syncing, so OpenCfDrive can't tell",
             (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = SyncActivity.None } }).UnsentChanges);
+    }
+
+    /// <summary>
+    /// A drive that still runs after its settings were lost is one to move away
+    /// from, and to ask about; without a remote and a running drive there is none.
+    /// </summary>
+    [Fact]
+    public void ADriveThatStillRuns_IsTheDrive_WithoutSettingsToo()
+    {
+        var running = Samples.App("up to date").Latest!;
+        var folder = running.Settings.SyncRoot.Value;
+        var lost = running with { Settings = Samples.App("not set up").Latest!.Settings };
+        Assert.Equal(folder, running.DriveFolder);
+        Assert.Equal(folder, (running with { Running = false, Status = null }).DriveFolder);
+        Assert.Equal(folder, lost.DriveFolder);
+        Assert.Null((lost with { Running = false, Status = null }).DriveFolder);
+        Assert.Null((lost with { Status = lost.Status! with { State = ServiceState.Failed } }).DriveFolder);
     }
 
     /// <summary>

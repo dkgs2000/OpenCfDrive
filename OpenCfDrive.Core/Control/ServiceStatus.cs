@@ -59,7 +59,12 @@ public sealed record ServiceStatus(
 /// <param name="Failing">Files whose last sync failed, and that have not synced since (Explorer marks them).</param>
 /// <param name="Conflicts">Conflict copies neither renamed nor deleted yet (Explorer marks them too).</param>
 /// <param name="HeldOpen">Changed files that wait for another program to close them.</param>
-public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0)
+/// <param name="Looking">
+/// It has just started: what was changed while it was stopped, or not sent
+/// before, is still looked for, so the numbers don't have it yet.
+/// </param>
+public sealed record SyncActivity(
+    int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false)
 {
     public static SyncActivity None { get; } = new();
 
