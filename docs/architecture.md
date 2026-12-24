@@ -337,11 +337,26 @@ The invariants below spell out how.
   schedule: 62 s after going offline, then one more 62 s per failed check, at
   most 8 × 62 s. The app shows "Offline".
 - **Changes made while the service was not running are sent when it starts**,
-  as Nextcloud's local discovery finds them: edited and new files are
-  uploaded, new folders created. Deletes are not taken from it: unregistering
-  the drive removes every online-only file, and that must never delete them on
-  the server. What is missing comes back from the server instead; the deletes
-  made before the service stopped are in the journal.
+  as Nextcloud's local discovery finds them: what was renamed or moved is
+  renamed there, edited and new files are uploaded, new folders created. No sync
+  run starts before the look is over. Deletes are not taken from it:
+  unregistering the drive removes every online-only file, and that must never
+  delete them on the server. What is missing comes back from the server instead;
+  the deletes made before the service stopped are in the journal.
+- **What was renamed while the service was not running** is told by its
+  placeholder, which keeps the server path it was last given (its file identity)
+  wherever it goes. Where the server will have each item, once it was told what
+  the journal holds, is compared with where the item is, and the renames that
+  lead there are recorded as if Windows had reported them
+  (`UnreportedRenames`). They come in an order the server can follow: the
+  folder above an item is in its place first, and its new name is free. Where
+  no order does that, what has the name here gets a conflict name: one of two
+  items that took each other's names, a folder that has the name of one deleted
+  meanwhile (which is still on the server), a folder that something with its
+  name was moved into. A rename that changes only upper and lower case is
+  not found, and one is left out if something was deleted or renamed at its
+  names, above or below them since the start, before it was found, and so is what
+  can only be renamed after it; the user is told.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
@@ -472,9 +487,9 @@ The invariants below spell out how.
   refused for a read-only file, or `rd` for a folder that is not empty, and the
   item is renamed after that, it is renamed on the server too, not deleted. The
   journal keeps the ids, so this is so after a restart as well; there a rename
-  whose item is at neither name still counts, as nobody reports what is done
-  while the service is stopped; but not where the file it was to replace is still
-  at that name, by its id. A folder deleted before a restart is not deleted
+  whose item is at neither name still counts, as it can have been deleted
+  while the service was stopped; but not where the file it was to replace is
+  still in the drive, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at

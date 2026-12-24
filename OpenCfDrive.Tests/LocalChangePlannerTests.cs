@@ -376,6 +376,108 @@ public class LocalChangePlannerTests
         Assert.Equal((Local("a"), Local("b")), (move.OldLocalPath, move.NewLocalPath));
     }
 
+    /// <summary>
+    /// Renamed again while the service was stopped, which is found at the start
+    /// from where the journal says the folder is: the server gets one rename,
+    /// from the name it knows.
+    /// </summary>
+    [Fact]
+    public void RenamedAgain_WhileTheServiceIsStopped_IsOneRename()
+    {
+        using var temp = new TempDatabase();
+        new LocalChanges(temp.Store).Renamed(Local("docs"), Local("papers"), "docs/", null, 1);
+        var changes = Restarted(temp);
+        changes.Renamed(Local("papers"), Local("archive"), "docs/", null, 1, beforeStart: true);
+
+        var plan = LocalChangePlanner.Plan(changes.Pending(), new Drive().Folder("archive", fileId: 1), DateTimeOffset.UtcNow);
+        var move = Assert.IsType<PlannedMove>(Assert.Single(plan.Steps));
+        Assert.Equal((Local("docs"), Local("archive")), (move.OldLocalPath, move.NewLocalPath));
+    }
+
+    /// <summary>
+    /// What a look at the drive finds renamed goes after what the journal kept
+    /// and is told apart from what is reported since the start: a rename that
+    /// has to do with a name in that, or builds on one that does, is left out.
+    /// </summary>
+    [Fact]
+    public void ARenameFoundAtTheStart_IsLeftOut_WhereANameWasUsedSince()
+    {
+        using var temp = new TempDatabase();
+        new LocalChanges(temp.Store).Renamed(Local("journal"), Local("before"), "journal/", null, 1);
+        var changes = Restarted(temp);
+        changes.Renamed(Local("new"), Local("docs"), "new/", null, 2);
+        changes.Changed(Local("a/written.txt"));
+
+        UnreportedRenames.Rename Found(string from, string to) => new(Local(from), Local(to), new FileRecord { RemotePath = from + "/" });
+        var leftOut = changes.RenamedUnreported(
+            [Found("before", "journal2"), Found("docs", "docs-old"), Found("a", "b"), Found("docs-old/sub", "c"), Found("c/x", "y"), Found("b/x", "z")],
+            path => 7);
+
+        Assert.Equal(["docs-old", "c", "y"], leftOut.Select(r => Path.GetRelativePath(Root, r.To)));
+        Assert.Equal(
+            [("journal", "before", true), ("new", "docs", false), ("before", "journal2", true), ("a", "b", true), ("b/x", "z", true)],
+            changes.Pending().Where(c => c.Kind == LocalChangeKind.Renamed)
+                .Select(c => (Path.GetRelativePath(Root, c.LocalPath).Replace('\\', '/'), Path.GetRelativePath(Root, c.NewLocalPath!).Replace('\\', '/'), c.BeforeStart)));
+        Assert.Equal(7, changes.Pending().Last(c => c.Kind == LocalChangeKind.Renamed).FileId);
+        Assert.Equal([true, true, true, false, false], new[] { "new", "docs/sub", "", "b", "journal" }.Select(name => changes.WasReportedAt(Local(name).TrimEnd('\\'))));
+    }
+
+    /// <summary>
+    /// An item renamed, another one renamed to its name, and then, while the
+    /// service was stopped, that one renamed and the first one back: its first
+    /// rename was made, or the other could not have had the name.
+    /// </summary>
+    [Fact]
+    public void ARenameUndone_AfterAnotherTookTheName_WasMade()
+    {
+        var before = InOrder(Renamed("c", "b") with { FileId = 1, BeforeStart = true }, Renamed("a", "c") with { FileId = 2, BeforeStart = true });
+        var atStart = LocalChangePlanner.Plan(before, new Drive().File("c", 1), Now + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(atStart.Dropped);
+        Assert.Empty(atStart.Later);
+        Assert.Equal(["c -> b", "a -> c"], Steps(atStart));
+    }
+
+    /// <summary>
+    /// Windows refused to replace a file, which is still in the drive: neither
+    /// its delete nor the rename onto it was made, whatever either was renamed
+    /// to since, and whatever took the name of the one that was to replace it.
+    /// (x: 1, y: 2, z: 3; the drive as it is at the start.)
+    /// </summary>
+    [Theory]
+    [InlineData("x=3 y=2", "z -> x", "z -> x")] // while stopped: move z over x
+    [InlineData("x=2", "y -> x", "y -> x")] // while stopped: move y over x
+    [InlineData("old=2", "y -> old", "y -> old")] // y renamed, then x deleted while stopped
+    [InlineData("old=2 w=1", "y -> old, x -> w", "y -> old, x -> w")]
+    [InlineData("old=2 y=1", "y -> old, x -> y", "y -> old, x -> y")]
+    public void AReplacementWindowsRefused_IsNotMade_WhateverIsRenamedAfterIt(string drive, string renamed, string expected)
+    {
+        var ids = new Dictionary<string, long> { ["x"] = 1, ["y"] = 2, ["z"] = 3 };
+        var side = new Drive();
+        foreach (var item in drive.Split(' ').Select(item => item.Split('=')))
+        {
+            side.File(item[0], long.Parse(item[1]));
+        }
+
+        var changes = InOrder([
+            Deleted("y") with { FileId = 2, BeforeStart = true }, Renamed("x", "y") with { FileId = 1, BeforeStart = true },
+            .. renamed.Split(", ").Select(r => r.Split(" -> ")).Select(r => Renamed(r[0], r[1]) with { FileId = ids[r[0]], BeforeStart = true })]);
+        Assert.Equal(expected.Split(", "), Steps(LocalChangePlanner.Plan(changes, side, Now + LocalChangePlanner.LeaveTimeout)));
+    }
+
+    /// <summary>
+    /// That another folder has the name of one whose delete was reported says
+    /// that it left the name, not that it was deleted: it is in the drive.
+    /// </summary>
+    [Fact]
+    public void AFolderStillInTheDrive_WasNotDeleted_AlsoWhereAnotherHasItsName()
+    {
+        var changes = InOrder(
+            Deleted("docs") with { FileId = 5, IsDirectory = true, BeforeStart = true },
+            Renamed("new", "docs") with { FileId = 6, IsDirectory = true, BeforeStart = true });
+        var plan = LocalChangePlanner.Plan(changes, new Drive().Folder("docs", 6).Folder("papers", 5), Now + LocalChangePlanner.LeaveTimeout);
+        Assert.Equal(["new -> docs"], Steps(plan));
+    }
+
     /// <summary>The service was stopped and started: only what the journal kept is known.</summary>
     private static LocalChanges Restarted(TempDatabase temp)
     {

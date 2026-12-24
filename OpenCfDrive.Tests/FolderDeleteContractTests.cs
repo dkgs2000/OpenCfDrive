@@ -520,9 +520,9 @@ public sealed class FolderDeleteContractTests : IDisposable
     /// <summary>
     /// Windows refuses to delete a folder that is not empty, or a read-only
     /// file, after it has told of the delete. Renamed then, and the service
-    /// stopped before a run saw any of it: it is renamed on the server. Renamed
-    /// only while the service is stopped, which nobody reports, a folder stays
-    /// on the server as it was.
+    /// stopped before a run saw any of it: it is renamed on the server, also
+    /// when it was renamed only while the service was stopped, which nobody
+    /// reports.
     /// </summary>
     [SkippableTheory]
     [InlineData("docs", "rd", false)]
@@ -563,8 +563,8 @@ public sealed class FolderDeleteContractTests : IDisposable
         await drive.StartAsync();
         await SyncTwiceAsync(drive);
         var (old, now) = item == "docs" ? ("docs/a.txt", "renamed/a.txt") : ("docs/a.txt", "docs/renamed");
-        Assert.True(OnServer(item == "docs" && whileStopped ? old : now));
-        Assert.Equal(item == "docs" && whileStopped, OnServer(old));
+        Assert.True(OnServer(now));
+        Assert.False(OnServer(old));
         Assert.Equal("docs/a.txt", Cmd($"type \"{drive.PathOf(now.Replace('/', '\\'))}\""));
     }
 

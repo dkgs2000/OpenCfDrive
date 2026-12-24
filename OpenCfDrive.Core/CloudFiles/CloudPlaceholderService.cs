@@ -660,6 +660,29 @@ public sealed class CloudPlaceholderService
             RawAttributes: attributes);
     }
 
+    /// <summary>
+    /// The server path a placeholder was last given, its file identity
+    /// (folders end in '/'), which stays with it wherever it is moved. Null
+    /// for what is no placeholder.
+    /// </summary>
+    public string? ServerPathOf(string localPath)
+    {
+        var identity = (int)Marshal.OffsetOf<CF_PLACEHOLDER_BASIC_INFO>(nameof(CF_PLACEHOLDER_BASIC_INFO.FileIdentity));
+        var size = identity + CF_PLACEHOLDER_BASIC_INFO.MaxFileIdentityLength;
+        var buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            return CloudFilesCapability.Current.IsSupported &&
+                   CfApi.Succeeded(WithMetadataHandle(localPath, handle => CfApi.CfGetPlaceholderInfo(handle, 0, buffer, (uint)size, out _)))
+                ? Marshal.PtrToStringUTF8(buffer + identity, (int)Marshal.PtrToStructure<CF_PLACEHOLDER_BASIC_INFO>(buffer).FileIdentityLength)
+                : null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
     /// <summary>Marks a hydrated/uploaded placeholder as in sync (green check overlay).</summary>
     /// <param name="fileSize">
     /// The file's size as uploaded. The platform keeps its own record of a

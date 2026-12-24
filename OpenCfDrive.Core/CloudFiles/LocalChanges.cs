@@ -17,8 +17,9 @@ public enum LocalChangeKind
 /// renamed item's NTFS file id, 0 when unknown (the watcher reports none).
 /// <paramref name="JournalId"/> is its row in the store's journal (deletes and
 /// renames), 0 when it has none. <paramref name="BeforeStart"/>: it was
-/// reported before the service was last started, and what was done to the item
-/// while it was stopped was not.
+/// reported before the service was last started, or found then (see
+/// <see cref="LocalChanges.RenamedUnreported"/>); what was deleted while it was
+/// stopped was not.
 /// </summary>
 public sealed record LocalChange(
     long Seq,
@@ -123,12 +124,47 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
     }
 
-    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0)
+    public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0, bool beforeStart = false)
     {
         var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath, fileId);
-        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal));
+        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal, BeforeStart: beforeStart));
 
         AlsoWrittenAt(oldLocalPath, newLocalPath);
+    }
+
+    /// <summary>
+    /// Records what was renamed while the service was stopped, found by a look
+    /// at the drive. Left out is what has to do with a name something was
+    /// deleted or renamed at since the start, and what builds on that: nobody
+    /// can tell which of the two came first.
+    /// </summary>
+    /// <returns>What was left out.</returns>
+    public IReadOnlyList<UnreportedRenames.Rename> RenamedUnreported(IEnumerable<UnreportedRenames.Rename> renames, Func<string, long> fileIdOf)
+    {
+        var leftOut = new List<UnreportedRenames.Rename>();
+        foreach (var rename in renames)
+        {
+            var (from, to, row) = rename;
+            if (new[] { from, to }.Any(name => WasReportedAt(name) || leftOut.Any(other => Touch(name, other.From) || Touch(name, other.To))))
+            {
+                leftOut.Add(rename);
+                continue;
+            }
+
+            Renamed(from, to, row.RemotePath, null, fileIdOf(to), beforeStart: true);
+        }
+
+        return leftOut;
+    }
+
+    /// <summary>A delete or rename reported since the start has to do with this name, or with what is above or below it.</summary>
+    public bool WasReportedAt(string localPath)
+    {
+        lock (_gate)
+        {
+            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } &&
+                                     (Touch(c.LocalPath, localPath) || (c.NewLocalPath is { } to && Touch(to, localPath))));
+        }
     }
 
     /// <summary>
@@ -150,18 +186,13 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         written.ForEach(Changed);
     }
 
-    /// <summary>The deletes and renames the journal kept from before the service started.</summary>
+    /// <summary>The deletes and renames the journal kept from before the service started; asked for once, before any new one is recorded.</summary>
     public void LoadJournal()
     {
         foreach (var row in store.GetPendingChanges())
         {
             lock (_gate)
             {
-                if (_changes.Any(c => c.JournalId == row.Id))
-                {
-                    continue;
-                }
-
                 var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
                 _changes.Add(new LocalChange(
                     ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),
@@ -311,6 +342,8 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     }
 
     internal static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Touch(string a, string b) => IsAtOrUnder(a, b) || IsAtOrUnder(b, a);
 
     internal static bool IsAtOrUnder(string path, string root) =>
         Same(path, root) || IsUnder(path, root);
@@ -522,13 +555,13 @@ public static class LocalChangePlanner
         // the item first). Or if a renamed one never was at its new name: it
         // is not there, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
-        // For the same reason a folder deleted before that was not, if it is
-        // anywhere in the drive (of a file, that is found to be a move), and an
-        // item was not renamed before that if another one that was reported as
-        // deleted there, as one it was to replace is, is still at that name, and
-        // nothing says that the item ever was. A
-        // rename that changes only the case leaves it at both, as Windows has
-        // it: there the name itself tells.
+        // (What was renamed meanwhile is found by the look at the start, unless
+        // that failed.) For the same reason a folder deleted before that was
+        // not, if it is anywhere in the drive (of a file, that is found to be a
+        // move), and an item was not renamed before that if the file it was to
+        // replace, reported as deleted there, is, and nothing says that the
+        // item ever was at that name. A rename that changes only the case
+        // leaves it at both, as Windows has it: there the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var happened = new Dictionary<long, bool?>();
         bool? Happened(int index)
@@ -537,6 +570,14 @@ public static class LocalChangePlanner
             if (change.FileId == 0)
             {
                 return true;
+            }
+
+            if (change is { BeforeStart: true, NewLocalPath: { } taken } && side.Find(taken)?.FileId != change.FileId &&
+                left.Take(index).LastOrDefault(c => c.FileId != change.FileId && LocalChanges.Same(c.LocalPath, taken)) is { Kind: LocalChangeKind.Deleted, FileId: not 0 } replaced &&
+                side.Has(replaced.FileId) &&
+                !left.Skip(index + 1).Any(c => c.FileId == change.FileId && LocalChanges.Same(c.LocalPath, taken)))
+            {
+                return false;
             }
 
             var stayed = change.LocalPath; // where it is then, whatever its folder is called since
@@ -555,9 +596,9 @@ public static class LocalChangePlanner
                     {
                         stayed = to + stayed[next.LocalPath.Length..];
                     }
-                    else if (LocalChanges.IsUnder(stayed, to) || (next.FileId == change.FileId && LocalChanges.Same(to, stayed)))
+                    else if (LocalChanges.IsUnder(stayed, to) || (LocalChanges.Same(stayed, to) && (change.NewLocalPath is not null || next.FileId == change.FileId)))
                     {
-                        return true; // brought back since
+                        return true; // it was brought back since; or, renamed, had left its name to another one
                     }
                 }
             }
@@ -568,13 +609,6 @@ public static class LocalChangePlanner
             }
 
             if (change is { BeforeStart: true, Kind: LocalChangeKind.Deleted, IsDirectory: true } && side.Has(change.FileId))
-            {
-                return false;
-            }
-
-            if (change is { BeforeStart: true, NewLocalPath: { } taken } && side.Find(taken) is { FileId: not 0 } holder && holder.FileId != change.FileId &&
-                left.Take(index).Any(c => c.Kind == LocalChangeKind.Deleted && c.FileId == holder.FileId && LocalChanges.Same(c.LocalPath, taken)) &&
-                !left.Skip(index + 1).Any(c => c.FileId == change.FileId && LocalChanges.Same(c.LocalPath, taken)))
             {
                 return false;
             }

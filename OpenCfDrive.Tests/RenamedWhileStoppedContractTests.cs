@@ -1,0 +1,278 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Tests.TestSupport;
+using Xunit.Abstractions;
+using static OpenCfDrive.Tests.UploadContractTests;
+
+namespace OpenCfDrive.Tests;
+
+/// <summary>
+/// What is renamed or moved in a real drive while the service is stopped is
+/// renamed on the server once it runs again: the names there are the ones
+/// here, every file still holds what it did, nothing is sent again, and
+/// nothing comes back under its old name. The sync runs of the interval are
+/// off, so each test has the runs it asks for.
+/// </summary>
+[Collection(SettingsCollection.Name)]
+public sealed partial class RenamedWhileStoppedContractTests : IDisposable
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
+
+    private readonly ITestOutputHelper _output;
+    private readonly string? _interval = Environment.GetEnvironmentVariable(SyncScheduler.IntervalVariable);
+    private readonly RcloneTestEnvironment? _env;
+
+    public RenamedWhileStoppedContractTests(ITestOutputHelper output)
+    {
+        _output = output;
+        Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, "86400");
+        _env = Prerequisites.RcloneEnvironmentAvailable && Prerequisites.CloudFilesAvailable ? RcloneTestEnvironment.Start() : null;
+    }
+
+    public void Dispose()
+    {
+        _env?.Dispose();
+        Environment.SetEnvironmentVariable(SyncScheduler.IntervalVariable, _interval);
+    }
+
+    /// <summary>
+    /// The drive has a\1.txt (downloaded), a\sub\2.txt, b\3.txt, c\4.txt and
+    /// 5.txt, each holding its own number; all but the first are only online.
+    /// </summary>
+    /// <param name="commands">Done in the drive while the service is stopped, as cmd takes them.</param>
+    /// <param name="files">What the server and the drive have then: each file's path and what is in it. "~" stands for a conflict name.</param>
+    [SkippableTheory]
+    [InlineData(@"ren a z", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"move a b", "b/a/1.txt=1 b/a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"md new & move a new", "new/a/1.txt=1 new/a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & ren z\sub deep", "z/1.txt=1 z/deep/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"move a\sub top & ren a z", "z/1.txt=1 top/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"move a\sub top & move a top", "top/a/1.txt=1 top/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren c d & ren b c & ren a b", "b/1.txt=1 b/sub/2.txt=2 c/3.txt=3 d/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & md a & echo new>a\1.txt", "z/1.txt=1 z/sub/2.txt=2 a/1.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & echo new>z\1.txt", "z/1.txt=new z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren b\3.txt 9.txt & ren a\1.txt 8.txt", "a/8.txt=1 a/sub/2.txt=2 b/9.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a\1.txt 8.txt & echo new>>a\8.txt", "a/8.txt=1new a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"del b\3.txt & move a\1.txt b\3.txt", "a/sub/2.txt=2 b/3.txt=1 c/4.txt=4 5.txt=5")]
+    [InlineData(@"move 5.txt b & ren b z & move a\1.txt c\6.txt & ren a y", "y/sub/2.txt=2 z/3.txt=3 z/5.txt=5 c/6.txt=1 c/4.txt=4")]
+    [InlineData(@"ren a t & ren b a & ren t b", "b/1.txt=1 b/sub/2.txt=2 a~/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd /s /q b & ren a b", "b~/1.txt=1 b~/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd /s /q b & ren a b & echo new>>b\1.txt & move 5.txt b", "b~/1.txt=1new b~/sub/2.txt=2 b~/5.txt=5 b/3.txt=3 c/4.txt=4")]
+    [InlineData(@"ren a t & md a & move t a\old", "a~/old/1.txt=1 a~/old/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren c d & move a d & md a & move 5.txt a\1.txt", "d/4.txt=4 d/a/1.txt=1 d/a/sub/2.txt=2 a/1.txt=5 b/3.txt=3")]
+    [InlineData(@"move a\sub zz & ren a z", "z/1.txt=1 zz/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    public async Task WhatIsRenamed_WhileTheServiceIsStopped_IsRenamedOnTheServer(string commands, string files)
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
+
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.Equal(files.Contains("new ") ? 1 : 0, drive.Logged.Count(m => m.StartsWith("Uploaded", StringComparison.Ordinal)));
+        Assert.Equal(files.Contains('~') ? 1 : 0, drive.Problems.Count);
+        Assert.DoesNotContain(drive.Logged, m => m.Contains("no longer has it", StringComparison.Ordinal));
+
+        // Found once.
+        await drive.StopAsync();
+        drive.Logged.Clear();
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.DoesNotContain(drive.Logged, m => m.StartsWith("Renamed remote", StringComparison.Ordinal) || m.StartsWith("Changes found", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// With what was done just before the service stopped, and did not get to
+    /// the server: a rename, and a delete or rename that Windows refused.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(@"ren a y", @"ren y z", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a y", @"md a & move y\1.txt a", "a/1.txt=1 y/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a y", @"ren y a", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a b", @"ver>nul", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a b", @"ren b z & ren a b", "b/1.txt=1 b/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd b", @"ren b z", "a/1.txt=1 a/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"attrib +r b\3.txt & del /a b\3.txt", @"ren b z", "a/1.txt=1 a/sub/2.txt=2 z/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"attrib +r b\3.txt & del /a b\3.txt", @"move b\3.txt c", "a/1.txt=1 a/sub/2.txt=2 c/3.txt=3 c/4.txt=4 5.txt=5")]
+    public async Task WhatWasNotSentYet_AndThenRenamed_WhileTheServiceIsStopped_EndsAsItIsHere(string before, string commands, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        In(drive, before);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
+
+        server.ComeBack();
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        In(drive, "attrib -r /s"); // or it cannot be removed
+        AssertHolds(drive, files);
+    }
+
+    /// <summary>
+    /// A file moved out of a folder while the service was stopped, and the
+    /// folder deleted before the server could be told: the file stays there.
+    /// </summary>
+    [SkippableFact]
+    public async Task WhatWasMovedOutOfAFolder_WhileTheServiceIsStopped_IsNotDeletedWithIt()
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, @"move a\sub\2.txt b"));
+
+        await drive.StartAsync();
+        Assert.Equal("", In(drive, "rd /s /q a"));
+        await SyncAsync(drive);
+        var online = drive.Next("The server answers again");
+        server.ComeBack();
+        await SyncAsync(drive);
+        await online.WaitAsync(Timeout);
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "b/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+    }
+
+    /// <summary>
+    /// Something done once the drive can be used, but before what was done
+    /// earlier was found or sent, comes after that: b was deleted offline, and
+    /// is made again while the service is stopped. What is told of it then is
+    /// no rename to find.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(@"move a\sub\2.txt b", "a/1.txt=1 b/2.txt=2 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z", "z/1.txt=1 z/sub/2.txt=2 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd b & ren c b", "a/1.txt=1 a/sub/2.txt=2 b/4.txt=4 5.txt=5")]
+    public async Task WhatIsDone_BeforeTheSyncStarts_ComesAfterWhatWasDoneEarlier(string commands, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.Equal("", In(drive, "rd /s /q b"));
+        await SyncAsync(drive);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, "md b"));
+
+        server.ComeBack();
+        await drive.StartAsync(connected: () => Assert.Equal("", In(drive, commands)));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.DoesNotContain(drive.Problems, p => p.Contains("while OpenCfDrive was not running", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A file and the conflict copy of it swap names, to make the other version
+    /// the main one, and their folder is renamed as well: both versions stay.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileAndItsConflictCopy_ThatTookEachOthersNames_KeepBothVersions()
+    {
+        const string Copy = "2 (conflicted copy 2026-01-02 030405).txt";
+        await using var drive = await StartAsync();
+        Assert.Equal("", In(drive, $"echo mine>\"a\\sub\\{Copy}\""));
+        await SyncTwiceAsync(drive);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, $"cd a\\sub & ren 2.txt t & ren \"{Copy}\" 2.txt & ren t \"{Copy}\" & cd ..\\.. & ren a z"));
+
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=mine z/sub/2~~.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+    }
+
+    /// <summary>
+    /// Another item that says it is one the drive still has at its own place
+    /// (its server path was not brought up to date) is no rename of it.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnItem_ThatSaysItIsAnotherOne_WhichIsThere_IsNotRenamed()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        var placeholders = new CloudPlaceholderService();
+        Assert.Equal("b/", placeholders.ServerPathOf(drive.PathOf("b")));
+        Assert.True(placeholders.UpdateFileIdentity(drive.PathOf("b"), CloudPlaceholderService.BuildFileIdentity("a/")));
+
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+        Assert.DoesNotContain(drive.Logged, m => m.StartsWith("Renamed remote", StringComparison.Ordinal));
+    }
+
+    /// <summary>The server and the drive have these files and no others, as WhatIsRenamed_ says them.</summary>
+    private void AssertHolds(Drive drive, string files)
+    {
+        static string Named(string path, string content) => ConflictName().Replace(path, "~") + "=" + content;
+        var expected = files.Split(' ').Order(StringComparer.Ordinal);
+        In(drive, "dir /s /b"); // a folder that came back lists what is in it once it is opened
+        Assert.Equal(expected, FilesIn(Path.Combine(_env!.TempRoot, "server-data")).Select(file => Named(file, File.ReadAllText(Path.Combine(_env.TempRoot, "server-data", file)).Trim())).Order(StringComparer.Ordinal));
+        Assert.Equal(expected, FilesIn(drive.Root).Select(file => Named(file, In(drive, $"type \"{file.Replace('/', '\\')}\""))).Order(StringComparer.Ordinal));
+    }
+
+    [GeneratedRegex(@" \(conflicted copy [^)]*\)")]
+    private static partial Regex ConflictName();
+
+    /// <summary>Every file there, seen from this process: it has the provider list nothing.</summary>
+    private static List<string> FilesIn(string root) =>
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(root, path).Replace('\\', '/'))
+            .ToList();
+
+    /// <summary>Offline, so that no run sends what is done next.</summary>
+    private static async Task GoOfflineAsync(Drive drive, TamperingServer server)
+    {
+        var offline = drive.Next("working offline until it answers");
+        server.GoDown();
+        await SyncAsync(drive);
+        await offline.WaitAsync(Timeout);
+    }
+
+    private static Task SyncAsync(Drive drive) => drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+    /// <summary>What one run finds, the next applies.</summary>
+    private static async Task SyncTwiceAsync(Drive drive)
+    {
+        await SyncAsync(drive);
+        await SyncAsync(drive);
+    }
+
+    private async Task<Drive> StartAsync(string? url = null)
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        foreach (var file in new[] { "a/1.txt", "a/sub/2.txt", "b/3.txt", "c/4.txt", "5.txt" })
+        {
+            RcloneTestEnvironment.PutFile(_env.WebDavUrl, file, Encoding.UTF8.GetBytes(Path.GetFileNameWithoutExtension(file)));
+        }
+
+        await AddRemoteAsync(_env.RcUrl, "probe", url ?? _env.WebDavUrl);
+        var drive = new Drive(_output, new RcloneEndpoint(_env.RcUrl), "probe:");
+        await drive.StartAsync();
+        In(drive, "dir /s /b");
+        Assert.Equal("1", In(drive, @"type a\1.txt"));
+        await SyncTwiceAsync(drive);
+        await drive.RestAsync();
+        return drive;
+    }
+
+    /// <summary>Done in the drive's folder by another program: what it said, but for what it moved.</summary>
+    private static string In(Drive drive, string commands) =>
+        Cmd($"cd /d \"{drive.Root}\" & ({commands}) 2>&1").Replace("1 file(s) moved.", "").Replace("1 dir(s) moved.", "").Trim();
+
+    private static string Cmd(string command)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /s /c \"{command}\"")
+        {
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        var text = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return text.TrimEnd('\r', '\n', ' ');
+    }
+}

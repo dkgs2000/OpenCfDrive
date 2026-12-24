@@ -23,6 +23,15 @@ public class CfInteropLayoutTests
     }
 
     [Fact]
+    public void PlaceholderBasicInfo_MatchesNativeLayout()
+    {
+        Assert.Equal(8, OffsetOf<CF_PLACEHOLDER_BASIC_INFO>(nameof(CF_PLACEHOLDER_BASIC_INFO.FileId)));
+        Assert.Equal(16, OffsetOf<CF_PLACEHOLDER_BASIC_INFO>(nameof(CF_PLACEHOLDER_BASIC_INFO.SyncRootFileId)));
+        Assert.Equal(24, OffsetOf<CF_PLACEHOLDER_BASIC_INFO>(nameof(CF_PLACEHOLDER_BASIC_INFO.FileIdentityLength)));
+        Assert.Equal(28, OffsetOf<CF_PLACEHOLDER_BASIC_INFO>(nameof(CF_PLACEHOLDER_BASIC_INFO.FileIdentity)));
+    }
+
+    [Fact]
     public void PlaceholderCreateInfo_MatchesNativeLayout()
     {
         Assert.Equal(88, Marshal.SizeOf<CF_PLACEHOLDER_CREATE_INFO>());
