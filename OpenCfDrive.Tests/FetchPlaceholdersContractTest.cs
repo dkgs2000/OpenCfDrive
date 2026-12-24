@@ -365,10 +365,22 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
         using var folder = new SlowFolder(this);
 
+        var above = Path.GetDirectoryName(folder.SyncRoot)!;
+        var ending = new ConcurrentQueue<(string Path, bool Counts)>();
+        folder.Connection.ReadEnding += path => ending.Enqueue((path, folder.Connection.IsBeingRead(above)));
+
+        // While Windows waits, the folder and those above it are being read.
+        // Not checked before: Explorer may open a new drive's folder at once.
         var opened = await folder.OpenAndCheckAsync();
         await folder.ListingGetsFiveMinutesAsync();
+        Assert.True(folder.Connection.IsBeingRead(folder.SyncRoot));
+        Assert.True(folder.Connection.IsBeingRead(above));
+        Assert.False(folder.Connection.IsBeingRead(folder.SyncRoot + "2"));
+        Assert.Empty(ending);
         folder.Answer("photo-1.jpg", "photo-2.jpg");
         var names = await opened.WaitAsync(Wait);
+        Assert.NotEmpty(ending);
+        Assert.All(ending, end => Assert.Equal((folder.SyncRoot, true), end));
 
         Assert.NotNull(names);
         Assert.Contains("photo-1.jpg", names);

@@ -477,9 +477,12 @@ The invariants below spell out how.
   into it.
 - **A delete is read from the drive when the run plans it.** It is reported
   before it happens, and it may not end in a delete:
-  - A move out of the drive (Recycle Bin) is announced before Windows downloads
-    the file to take it along. Deleting the server copy at once made that
-    download fail and the move with it.
+  - A move out of the drive (Recycle Bin, another drive) is announced before
+    Windows downloads the file to take it along. Deleting the server copy at once
+    made that download fail and the move with it. `move` in a command prompt
+    does the same with a whole folder: it is announced, then its subfolders are
+    listed and its files downloaded, one by one. (Explorer reads a folder first,
+    and moves it then.)
   - Replacing a file (an editor saving through a temp file, or delete then
     rename into place) reports a delete of the original.
 
@@ -487,8 +490,9 @@ The invariants below spell out how.
   file (another NTFS file id) is there, it was replaced: its upload (or the
   rename that put it there) updates the server copy, with no delete. If the
   same file is still there, the delete waits for a later run (the next
-  download that completes starts one), and 30 s after it was reported the
-  operation counts as failed and the server copy is kept.
+  download that completes starts one), and once nothing at or below it was
+  listed or downloaded for 30 s the operation counts as failed and the server
+  copy is kept.
 - **Explorer leaves an empty folder where one with subfolders was,** in a cloud
   drive (seen on Windows 11 build 26300, with both of the shell's file
   operations, and with no delete callback registered too). It deletes the files

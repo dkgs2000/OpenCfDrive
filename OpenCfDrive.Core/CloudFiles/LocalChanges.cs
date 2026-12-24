@@ -46,8 +46,9 @@ public sealed record MovedItem(string From, string To, string RemotePath, long F
 /// Uploads and new folders need no journal: the look at the drive at start
 /// finds them again.
 /// </summary>
-public sealed class LocalChanges(SqliteMetadataStore store)
+public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time = null)
 {
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
     private readonly List<LocalChange> _changes = [];
     private long _seq;
@@ -78,7 +79,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             var index = _changes.FindIndex(c => c.Kind == LocalChangeKind.Changed && Same(c.LocalPath, localPath));
             if (index < 0)
             {
-                _changes.Add(new LocalChange(++_seq, LocalChangeKind.Changed, localPath, RecordedAt: DateTimeOffset.UtcNow));
+                _changes.Add(new LocalChange(++_seq, LocalChangeKind.Changed, localPath, RecordedAt: _time.GetUtcNow()));
             }
             else
             {
@@ -106,7 +107,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             before = index >= 0 && _changes[index] is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath) ? last : null;
             if (before is not null && !isDirectory)
             {
-                _changes[index] = before with { RecordedAt = DateTimeOffset.UtcNow };
+                _changes[index] = before with { RecordedAt = _time.GetUtcNow() };
             }
         }
 
@@ -124,6 +125,26 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         if (before is not null)
         {
             Complete([before]);
+        }
+    }
+
+    /// <summary>
+    /// Something at or below the path was read just now. Windows announces a
+    /// move out of the drive before it reads what is only online, which takes
+    /// as long as it takes: whether such a move was refused is told from the
+    /// last thing read, not from when it was announced.
+    /// </summary>
+    public void WasRead(string localPath)
+    {
+        lock (_gate)
+        {
+            for (var i = 0; i < _changes.Count; i++)
+            {
+                if (_changes[i] is { Kind: not LocalChangeKind.Changed } change && IsAtOrUnder(localPath, change.LocalPath))
+                {
+                    _changes[i] = change with { RecordedAt = _time.GetUtcNow() };
+                }
+            }
         }
     }
 
@@ -199,7 +220,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
                 var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
                 _changes.Add(new LocalChange(
                     ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),
-                    JournalId: row.Id, RecordedAt: DateTimeOffset.UtcNow, BeforeStart: true));
+                    JournalId: row.Id, RecordedAt: _time.GetUtcNow(), BeforeStart: true));
             }
         }
     }
@@ -463,7 +484,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     {
         lock (_gate)
         {
-            _changes.Add(change with { Seq = ++_seq, RecordedAt = DateTimeOffset.UtcNow });
+            _changes.Add(change with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() });
         }
 
         Recorded?.Invoke();
@@ -497,8 +518,8 @@ public interface ILocalSide
     /// <summary>Whether the item with this file id is anywhere in the drive.</summary>
     bool Has(long fileId);
 
-    /// <summary>A download is on its way at or below the path.</summary>
-    bool IsHydrating(string localPath);
+    /// <summary>A download, or a listing Windows asked for, is on its way at or below the path.</summary>
+    bool IsBeingRead(string localPath);
 
     /// <summary>The file was last written by the provider and not edited since.</summary>
     bool IsOwnWrite(string localPath);
@@ -679,10 +700,10 @@ public static class LocalChangePlanner
         // refuse it then (the file it would replace is open). The item tells,
         // by its file id: it was refused if the item stayed where it was,
         // which something reported of it later says, or the drive now (it may
-        // then only not be done yet: null; a move out of the drive downloads
-        // the item first). Or if a renamed one never was at its new name:
-        // something else is there, or nothing is and the item is nowhere in the
-        // drive, and nothing reported took it from there; but one from
+        // then only not be done yet: null; a move out of the drive first lists
+        // and downloads what is only online). Or if a renamed one never was at
+        // its new name: something else is there, or nothing is and the item is
+        // nowhere in the drive, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
         // (What was renamed meanwhile is found by the look at the start, unless
         // that failed.) For the same reason a folder deleted before that was
@@ -734,7 +755,7 @@ public static class LocalChangePlanner
 
             if (side.Find(stayed)?.FileId == change.FileId && (!onlyCase || side.NameOf(stayed) == Path.GetFileName(stayed)))
             {
-                return stayed == change.LocalPath && (side.IsHydrating(stayed) || now - change.RecordedAt < LeaveTimeout) ? null : false;
+                return stayed == change.LocalPath && (side.IsBeingRead(stayed) || now - change.RecordedAt < LeaveTimeout) ? null : false;
             }
 
             if (change is { BeforeStart: true, Kind: LocalChangeKind.Deleted, IsDirectory: true } && side.Has(change.FileId))
@@ -883,7 +904,7 @@ public static class LocalChangePlanner
             {
                 folders.Add(item);
             }
-            else if (side.IsHydrating(item.LocalPath))
+            else if (side.IsBeingRead(item.LocalPath))
             {
                 later.AddRange(item.From);
             }

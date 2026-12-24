@@ -688,6 +688,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
                 _connection.DirectoryListed += _ => _scheduler.RequestLocalRun();
+                _connection.ReadEnding += _changes.WasRead;
                 _connection.DownloadStarted += path =>
                 {
                     _downloads[path] = _transfers.Begin(TransferKind.Download, RelativeOf(path), SizeOf(path));
@@ -1955,7 +1956,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     bool ILocalSide.Has(long fileId) => LocalFileVersion.FindIn(_syncRootPath, fileId) is not null;
 
-    bool ILocalSide.IsHydrating(string localPath) => _connection?.IsHydratingUnder(localPath) == true;
+    bool ILocalSide.IsBeingRead(string localPath) => _connection?.IsBeingRead(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);
 

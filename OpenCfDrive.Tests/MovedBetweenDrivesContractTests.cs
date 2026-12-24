@@ -80,6 +80,7 @@ public sealed class MovedBetweenDrivesContractTests : IDisposable
         Assert.Empty(first.Problems);
         Assert.Empty(second.Problems);
 
+        await second.RestAsync();
         foreach (var file in new[] { "4.txt", "a/closed/deep/3.txt" })
         {
             var path = second.PathOf(file.Replace('/', '\\'));

@@ -91,6 +91,10 @@ public sealed class SyncRootConnection : IDisposable
     private readonly ConcurrentDictionary<string, int> _hydratingPaths =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // The same for a folder: Windows' requests for its content.
+    private readonly ConcurrentDictionary<string, int> _requestedFolders =
+        new(StringComparer.OrdinalIgnoreCase);
+
     // Full local path -> its download's restarts in a row (Restart).
     private readonly ConcurrentDictionary<string, int> _restarts =
         new(StringComparer.OrdinalIgnoreCase);
@@ -222,6 +226,13 @@ public sealed class SyncRootConnection : IDisposable
     /// What waited for it can go now.
     /// </summary>
     public event Action<string>? DownloadEnded;
+
+    /// <summary>
+    /// Raised with the full local path when a download of the file, or
+    /// Windows' request for the folder's content, is about to end: it still
+    /// counts in <see cref="IsBeingRead"/>.
+    /// </summary>
+    public event Action<string>? ReadEnding;
 
     /// <summary>Raised with the file's full local path when a download of it starts.</summary>
     public event Action<string>? DownloadStarted;
@@ -928,6 +939,7 @@ public sealed class SyncRootConnection : IDisposable
 
             var clock = Stopwatch.StartNew();
             var localDirectory = normalized.Length == 0 ? _syncRootPath : ToLocalPath(normalized);
+            using var request = new FolderRequest(this, localDirectory);
             var (entries, listed, notListed, fromDisk) = ListCoalesced(directory, localDirectory, requester);
 
             // Offline, or a listing that failed: a folder that was listed
@@ -1510,27 +1522,47 @@ public sealed class SyncRootConnection : IDisposable
     /// <summary>One download of the file has ended, sent or failed.</summary>
     private void EndDownload(string guardKey)
     {
-        while (_hydratingPaths.TryGetValue(guardKey, out var active))
+        ReadEnding?.Invoke(guardKey);
+        CountDown(_hydratingPaths, guardKey);
+        DownloadEnded?.Invoke(guardKey);
+    }
+
+    private static void CountDown(ConcurrentDictionary<string, int> counts, string path)
+    {
+        while (counts.TryGetValue(path, out var active))
         {
             var done = active <= 1
-                ? _hydratingPaths.TryRemove(new KeyValuePair<string, int>(guardKey, active))
-                : _hydratingPaths.TryUpdate(guardKey, active - 1, active);
+                ? counts.TryRemove(new KeyValuePair<string, int>(path, active))
+                : counts.TryUpdate(path, active - 1, active);
             if (done)
             {
                 break;
             }
         }
-
-        DownloadEnded?.Invoke(guardKey);
     }
 
-    /// <summary>A download is under way for the item or anything below it.</summary>
-    public bool IsHydratingUnder(string localPath)
+    /// <summary>Windows' request for a folder's content, from here until it was answered.</summary>
+    private sealed class FolderRequest : IDisposable
     {
-        var prefix = localPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return IsHydrating(localPath) || _hydratingPaths.Keys.Any(path =>
-            path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && IsHydrating(path));
+        private readonly SyncRootConnection _connection;
+        private readonly string _localDirectory;
+
+        public FolderRequest(SyncRootConnection connection, string localDirectory)
+        {
+            (_connection, _localDirectory) = (connection, localDirectory);
+            connection._requestedFolders.AddOrUpdate(localDirectory, 1, (_, active) => active + 1);
+        }
+
+        public void Dispose()
+        {
+            _connection.ReadEnding?.Invoke(_localDirectory);
+            CountDown(_connection._requestedFolders, _localDirectory);
+        }
     }
+
+    /// <summary>A download is under way of the item or of anything below it, or Windows waits for the content of such a folder.</summary>
+    public bool IsBeingRead(string localPath) =>
+        _hydratingPaths.Keys.Concat(_requestedFolders.Keys).Any(path => LocalChanges.IsAtOrUnder(path, localPath));
 
     /// <summary>The item's server path, which is what its identity blob holds; null for an item without one.</summary>
     private static string? ResolveRemotePath(CF_CALLBACK_INFO info)

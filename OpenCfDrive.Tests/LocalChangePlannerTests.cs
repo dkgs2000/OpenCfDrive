@@ -1,5 +1,6 @@
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Tests.TestSupport;
 
 namespace OpenCfDrive.Tests;
 
@@ -40,7 +41,7 @@ public class LocalChangePlannerTests
 
         public bool Has(long fileId) => _items.Values.Any(item => item.FileId == fileId);
 
-        public bool IsHydrating(string localPath) => Hydrating.Contains(localPath);
+        public bool IsBeingRead(string localPath) => Hydrating.Contains(localPath);
 
         public bool IsOwnWrite(string localPath) => OwnWrites.Contains(localPath);
     }
@@ -591,6 +592,36 @@ public class LocalChangePlannerTests
         Assert.Contains("never left the drive", Assert.Single(plan.Dropped).Reason);
     }
 
+    /// <summary>
+    /// A folder on its way out of the drive: Windows says so first, then lists
+    /// its subfolders and downloads its files. However long that takes, the
+    /// delete is kept until nothing was read in it for a while.
+    /// </summary>
+    [Fact]
+    public void AFolderLeavingTheDrive_IsWaitedFor_AsLongAsItIsRead()
+    {
+        using var temp = new TempDatabase();
+        var time = new ManualTime();
+        var changes = new LocalChanges(temp.Store, time);
+        changes.Deleted(Local("docs"), "docs/", 5, isDirectory: true);
+        changes.Deleted(Local("other"), "other/", 6, isDirectory: true);
+        var drive = new Drive().Folder("docs", fileId: 5).Folder("other", fileId: 6);
+        IEnumerable<string> Waiting() => LocalChangePlanner.Plan(changes.Pending(), drive, time.GetUtcNow()).Later.Select(c => c.RemotePath!);
+
+        for (var file = 0; file < 5; file++)
+        {
+            time.Pass(LocalChangePlanner.LeaveTimeout - TimeSpan.FromSeconds(1));
+            changes.WasRead(Local($"docs/sub/{file}.txt"));
+        }
+
+        time.Pass(TimeSpan.FromSeconds(1));
+        Assert.Equal(["docs/"], Waiting());
+        Assert.Contains("'other/' never left the drive", Assert.Single(LocalChangePlanner.Plan(changes.Pending(), drive, time.GetUtcNow()).Dropped).Reason);
+
+        time.Pass(LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(Waiting());
+    }
+
     [Fact]
     public void ARenameOfARename_IsOneMove()
     {
@@ -850,7 +881,7 @@ public class LocalChangePlannerTests
 
         public bool Has(long fileId) => _drive.Values.Any(node => node.Id == fileId);
 
-        public bool IsHydrating(string localPath) => false;
+        public bool IsBeingRead(string localPath) => false;
 
         public bool IsOwnWrite(string localPath) => false;
 

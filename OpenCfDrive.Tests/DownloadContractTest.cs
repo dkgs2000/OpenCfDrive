@@ -84,7 +84,7 @@ public class DownloadContractTest(ITestOutputHelper output)
         using var server = new OneByteServer(
             () =>
             {
-                during = (drive!.Connection.IsHydrating(drive.PathOf("a.txt")), drive.Connection.IsHydratingUnder(drive.SyncRoot));
+                during = (drive!.Connection.IsHydrating(drive.PathOf("a.txt")), drive.Connection.IsBeingRead(drive.SyncRoot));
                 return Task.CompletedTask;
             },
             fail: fails);
