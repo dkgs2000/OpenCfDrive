@@ -4,6 +4,7 @@ using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Tests.TestSupport;
 
 namespace OpenCfDrive.Tests;
 
@@ -193,8 +194,7 @@ public sealed class ServiceStartTests : IDisposable
         Environment.SetEnvironmentVariable(DriveSettingsFile.PathVariable, _settings);
         foreach (var drive in new[] { Drive, Second })
         {
-            SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(drive));
-            File.Delete(SyncStatePaths.LogPath(drive));
+            DriveTraces.Delete(drive);
         }
 
         Directory.Delete(_folder, recursive: true);
