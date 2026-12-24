@@ -1,17 +1,15 @@
 using System.Diagnostics;
 using Microsoft.Win32;
-using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
-using OpenCfDrive.Core.Services;
-using OpenCfDrive.Core.Storage;
 using OpenCfDrive.Core.Updates;
 
 namespace OpenCfDrive.App;
 
 /// <summary>
 /// The icon in the notification area (behind the arrow next to the clock,
-/// unless the user pins it to the taskbar), its menu, and the window it opens.
+/// unless the user pins it to the taskbar), its menu, and the window it opens,
+/// for every drive in the settings (<see cref="DriveList"/>).
 /// </summary>
 internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
 {
@@ -24,17 +22,18 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     private readonly SingleInstance _instance;
     private readonly SynchronizationContext _ui;
     private readonly NotifyIcon _tray;
-    private readonly TrayMenu _menu = new();
+    private readonly TrayMenu _menu;
     private readonly System.Windows.Forms.Timer _timer = new();
     private readonly System.Windows.Forms.Timer _transfersTimer = new() { Interval = (int)TransfersRefresh.TotalMilliseconds };
     private readonly WindowsNotifications _notifications = WindowsNotifications.Create();
     private readonly TrayIcons _icons = new(SystemInformation.SmallIconSize);
     private readonly UpdateNotifier _updateNotices;
-    private readonly Drive _drive;
+    private readonly DriveList _drives;
     private DriveIndicator? _indicatorShown;
     private MainForm? _window;
     private TrayFlyout? _flyout;
     private bool _readingTransfers;
+    private bool _transfersAgain;
     private Action? _balloonClicked;
     private bool _exiting;
     private bool _followingColors;
@@ -43,22 +42,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     {
         _instance = instance;
 
-        _menu.OpenFolder.Click += (_, _) => _drive!.OpenFolder();
-        _menu.OpenWindow.Click += (_, _) => ShowWindow();
-        _menu.NotSynced.Click += (_, _) => ShowStatus();
-        _menu.Conflicts.Click += (_, _) => ShowStatus();
-        _menu.SyncNow.Click += async (_, _) => await _drive!.SyncNowAsync();
-        _menu.Start.Click += async (_, _) => await _drive!.StartAsync();
-        _menu.Stop.Click += async (_, _) => await _drive!.StopAsync();
-        _menu.Restart.Click += async (_, _) => await _drive!.RestartAsync();
-        _menu.OpenLog.Click += (_, _) => _drive!.OpenLog();
-        _menu.InstallUpdate.Click += async (_, _) => await InstallUpdateAsync();
+        _menu = new TrayMenu(this);
         _menu.Exit.Click += (_, _) => Exit();
-        _menu.Opening += (_, _) => UpdateMenu();
+        _menu.Opening += (_, _) => _menu.Follow();
 
         // Creating the menu installed the UI thread's synchronization context.
         _ui = SynchronizationContext.Current!;
-        _drive = new Drive(this, _ui);
+        _drives = new DriveList(this, _ui);
 
         _tray = new NotifyIcon
         {
@@ -74,7 +64,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
                 ToggleFlyout();
             }
         };
-        _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? (() => ShowWindow(settings: _drive.Latest?.NotSetUp ?? true)))();
+        _tray.BalloonTipClicked += (_, _) => (_balloonClicked ?? ShowWindowOrSetUp)();
 
         _instance.OnSignal(_instance.ShowRequested, () => _ui.Post(_ => ShowWindow(), null));
         _instance.OnSignal(_instance.QuitRequested, () => _ui.Post(_ => Exit(), null));
@@ -100,6 +90,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         // Windows' app mode turned light or dark (or high contrast on or off).
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
 
+        // What the menu and the windows list, should one open before the drives were looked at.
+        _drives.Read();
         _ui.Post(async _ => await StartupAsync(showWindow), null);
     }
 
@@ -142,17 +134,17 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
 
     public Updater Updates { get; }
 
-    public bool Busy => _drive.Busy;
+    public IReadOnlyList<IDrive> Drives => _drives.All;
 
-    public bool Checking => _drive.Checking;
+    public DriveSettings Saved => _drives.Saved;
+
+    public string? SettingsProblem => _drives.Problem;
 
     /// <summary>What "Sync now" is called, in the menu and on the window's button.</summary>
     public const string SyncNowText = "Sync now";
 
     /// <summary>What it says instead while the service looks at the server.</summary>
     public const string CheckingText = "Checking the server...";
-
-    public DriveSnapshot? Latest => _drive.Latest;
 
     public Version CurrentVersion => Updates.Current;
 
@@ -163,19 +155,13 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     private async Task StartupAsync(bool showWindow)
     {
         ApplyDefaultSignInStartup();
-        await RefreshAsync(probeRclone: true);
-
-        var latest = _drive.Latest!;
-        if (latest.SettingsProblem is null && latest.Settings.HasRemote && !latest.Running)
-        {
-            await _drive.StartAsync();
-        }
-
+        await RefreshAsync(anew: true);
+        await _drives.StartAllAsync();
         if (showWindow)
         {
-            ShowWindow(settings: latest.NotSetUp);
+            ShowWindowOrSetUp();
         }
-        else if (latest.NotSetUp)
+        else if (NotSetUp)
         {
             ShowBalloon("OpenCfDrive is not set up", "Click here to choose your rclone remote.", ToolTipIcon.Info);
         }
@@ -206,81 +192,90 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
     }
 
-    public async Task RefreshAsync(bool probeRclone = false)
+    /// <summary>No remote is chosen for any drive.</summary>
+    private bool NotSetUp => SettingsProblem is null && !_drives.All.Any(drive => drive.Settings.HasRemote);
+
+    public async Task RefreshAsync(bool anew = false)
     {
         // The files that could not be synced come with the status: read as
         // often while the window at the icon shows them.
         _timer.Interval = (int)(WindowOpen || FlyoutListsFiles ? VisibleRefresh : HiddenRefresh).TotalMilliseconds;
-        await _drive.RefreshAsync(probeRclone);
+        await _drives.RefreshAsync(anew);
     }
 
     public bool WindowOpen => _window is { Visible: true };
 
+    public string Called(Drive drive) => _drives.Called(drive);
+
     public void DriveChanged(Drive drive, bool pulse)
     {
-        if (_exiting || drive.Latest is not { } snapshot)
+        if (_exiting)
         {
             return;
         }
 
-        ShowOnTray(snapshot);
+        ShowOnTray();
+        if (FlyoutListsFiles)
+        {
+            _flyout!.ShowDrive(drive);
+        }
+
         if (!pulse)
         {
-            _window?.ShowSnapshot(snapshot);
+            _window?.ShowDrive(drive);
         }
     }
 
-    public void DriveBusy(Drive drive, string? what) => _window?.ShowBusy(what);
+    public void DrivesChanged()
+    {
+        if (_exiting)
+        {
+            return;
+        }
 
-    public void Warn(Drive drive, string title, string text) => ShowBalloon(title, text, ToolTipIcon.Warning, ShowStatus);
+        // It is as high as its drives, and the menu's lines are theirs.
+        CloseFlyout();
+        _menu.Close();
+        _menu.Follow();
+        _window?.ShowDrives();
+        ShowOnTray();
+    }
+
+    public void Warn(Drive? drive, string title, string text) => ShowBalloon(title, text, ToolTipIcon.Warning, () => ShowWindow(drive, WindowPage.Status));
+
+    /// <summary>
+    /// One notification for all drives that are offline, in the place of the
+    /// last: a lost network takes them all, one after the other.
+    /// </summary>
+    public void WentOffline(Drive drive, string why)
+    {
+        var (title, text) = DriveTexts.Offline(drive, Called(drive), why, _drives.All);
+        ShowBalloon(title, text, ToolTipIcon.Warning, () => ShowWindow(drive, WindowPage.Status), tag: "offline");
+    }
 
     public void Log(string message) => CrashLog.Write(message);
 
     /// <summary>
-    /// The icon for the drive's state (see <see cref="TrayIcons"/>), and a
-    /// tooltip with the headline and, while it syncs, is offline or has
-    /// files it could not sync or in conflict, what it is doing. During a "Sync now", that
-    /// it is checking the server.
+    /// The icon for the worst state of the drives (see <see cref="TrayIcons"/>),
+    /// and how they are doing in its tooltip.
     /// </summary>
-    private void ShowOnTray(DriveSnapshot snapshot)
+    private void ShowOnTray()
     {
-        var indicator = snapshot.Indicator;
+        // Not before the first look at any of them.
+        if (!_drives.All.Any(drive => drive.Latest is not null))
+        {
+            return;
+        }
+
+        var indicator = DriveTexts.IndicatorOf(DriveTexts.WorstFirst(_drives.All.Where(drive => drive.Latest is not null)).First());
         if (indicator != _indicatorShown)
         {
             _tray.Icon = _icons.For(indicator);
             _indicatorShown = indicator;
         }
 
-        var (_, headline, _) = snapshot.Summary;
-        var text = $"OpenCfDrive: {headline}";
-        if (_drive.Checking)
-        {
-            text += "\n" + CheckingText;
-        }
-        else if (indicator == DriveIndicator.Warning && snapshot.Status?.NotSynced is { Count: > 0 })
-        {
-            text += "\nClick to see which, and what went wrong.";
-        }
-        else if (indicator == DriveIndicator.Warning && snapshot.Status?.Conflicts is { Count: > 0 })
-        {
-            text += "\nClick to see which, and what to do.";
-        }
-        else if (indicator is DriveIndicator.Syncing or DriveIndicator.Offline or DriveIndicator.Warning &&
-                 snapshot.Status?.Activity?.Describe() is { Length: > 0 } doing)
-        {
-            text += "\n" + doing;
-        }
-
-        if (_flyout is { IsDisposed: false, Visible: true } flyout)
-        {
-            flyout.ShowSnapshot(snapshot);
-        }
-
-        // Windows takes 127 characters.
-        _tray.Text = text.Length <= 127 ? text : text[..126] + "…";
+        _tray.Text = DriveTexts.Tooltip(_drives.All);
     }
-
-    private void UpdateMenu() => _menu.Show(_drive.Latest, Updates.Status, _drive.Busy, _drive.Checking);
 
     private void OnUpdateChanged(UpdateStatus status)
     {
@@ -313,7 +308,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
         catch (System.ComponentModel.Win32Exception ex)
         {
-            ShowProblem($"{target} could not be opened: {ex.Message}");
+            Tell($"{target} could not be opened: {ex.Message}");
         }
     }
 
@@ -330,25 +325,25 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
             return;
         }
 
-        if (ask && MessageBox.Show(
-                $"Install OpenCfDrive {GitHubReleases.Format(version)} now?\n\nOpenCfDrive closes, stops syncing for the moment " +
-                "the installer takes, and opens again.",
+        if (ask && !Ask(
                 "Update OpenCfDrive",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Information) != DialogResult.OK)
+                $"Install OpenCfDrive {GitHubReleases.Format(version)} now?\n\nOpenCfDrive closes, stops syncing for the moment " +
+                "the installer takes, and opens again."))
         {
             return;
         }
 
-        if (_drive.Latest is { Running: true } && await _drive.StopAsync("Stopping syncing for the update") is not null)
+        if (await _drives.WithAllStoppedAsync("Stopping syncing for the update", StartInstaller) is { } problem)
         {
-            return;
+            Tell(problem);
         }
+    }
 
+    private string? StartInstaller()
+    {
         if (Updates.BeginInstall() is not { } installer)
         {
-            ShowProblem("The downloaded update is gone; check for updates again.");
-            return;
+            return "The downloaded update is gone; check for updates again.";
         }
 
         try
@@ -357,23 +352,23 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
         catch (System.ComponentModel.Win32Exception ex)
         {
-            ShowProblem($"The installer could not be started: {ex.Message}");
-            return;
+            return $"The installer could not be started: {ex.Message}";
         }
 
         Exit();
+        return null;
     }
 
     /// <summary>
-    /// The click on the icon: the window of the drive's files, or away with
+    /// The click on the icon: the window of the drives' files, or away with
     /// it. Without a remote there is nothing to show yet: the app's window,
     /// to choose one.
     /// </summary>
     private void ToggleFlyout()
     {
-        if (_drive.Latest is { Settings.HasRemote: false } none)
+        if (!_drives.All.Any(drive => drive.Settings.HasRemote))
         {
-            ShowWindow(settings: none.NotSetUp);
+            ShowWindowOrSetUp();
             return;
         }
 
@@ -387,13 +382,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
 
         CloseFlyout();
+        _drives.Read(); // the drives there are now: a change found later would close it again
         var flyout = _flyout = new TrayFlyout(this);
         flyout.VisibleChanged += (_, _) => FollowTransfers();
-        if (_drive.Latest is { } latest)
-        {
-            flyout.ShowSnapshot(latest);
-        }
-
+        flyout.DriveChosen += async () => await RefreshTransfersAsync();
         flyout.PlaceNear(Cursor.Position);
         flyout.Show();
         flyout.Activate();
@@ -415,26 +407,25 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     /// <summary>The files are asked for while a window that can list them is open.</summary>
     private void FollowTransfers() => _transfersTimer.Enabled = FlyoutListsFiles || _window is { IsDisposed: false, Visible: true };
 
+    /// <summary>The files of the drive that each of the two windows shows.</summary>
     private async Task RefreshTransfersAsync()
     {
-        if (_readingTransfers || !(FlyoutListsFiles || WindowListsFiles))
+        if (_readingTransfers)
         {
+            _transfersAgain = true; // another drive was chosen meanwhile, maybe
             return;
         }
 
         _readingTransfers = true;
         try
         {
-            var transfers = await _drive.TransfersAsync();
-            if (FlyoutListsFiles)
+            do
             {
-                _flyout!.ShowTransfers(transfers);
+                _transfersAgain = false;
+                var shown = new[] { FlyoutListsFiles ? _flyout!.Drive : null, WindowListsFiles ? _window!.Drive : null };
+                await Task.WhenAll(shown.OfType<Drive>().Distinct().Select(ReadTransfersAsync));
             }
-
-            if (WindowListsFiles)
-            {
-                _window!.ShowTransfers(transfers);
-            }
+            while (_transfersAgain);
         }
         catch (OperationCanceledException)
         {
@@ -446,16 +437,24 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
     }
 
-    public void ShowItem(string path) => _drive.ShowItem(path);
-
-    /// <summary>The window's Status page: how the drive is doing, which files could not be synced and why.</summary>
-    public void ShowStatus()
+    private async Task ReadTransfersAsync(Drive drive)
     {
-        ShowWindow();
-        _window?.ShowStatusPage();
+        var transfers = await drive.TransfersAsync();
+        if (FlyoutListsFiles && _flyout!.Drive == drive)
+        {
+            _flyout.ShowTransfers(transfers);
+        }
+
+        if (WindowListsFiles && _window!.Drive == drive)
+        {
+            _window.ShowTransfers(transfers);
+        }
     }
 
-    public void ShowWindow(bool settings = false)
+    /// <summary>The window; on the Settings page while no remote is chosen.</summary>
+    private void ShowWindowOrSetUp() => ShowWindow(page: NotSetUp ? WindowPage.Settings : null);
+
+    public void ShowWindow(IDrive? drive = null, WindowPage? page = null)
     {
         if (_window is null || _window.IsDisposed)
         {
@@ -464,22 +463,21 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
             {
                 FollowTransfers();
                 _ = RefreshTransfersAsync();
-                await RefreshAsync(probeRclone: _window.Visible);
+                await RefreshAsync(anew: _window.Visible);
             };
+            _window.DriveChosen += async () => await RefreshTransfersAsync();
         }
 
         // The first time, where the icon was clicked.
         _window.PlaceOn(Screen.FromPoint(Cursor.Position));
 
-        if (_drive.Latest is { } latest)
-        {
-            _window.ShowSnapshot(latest);
-        }
-
         _window.ShowUpdate(Updates.Status);
-        if (settings)
+
+        // Another drive may have to ask about unsaved changes: then over the window.
+        var ask = _window.Edited;
+        if (!ask)
         {
-            _window.ShowSettingsPage();
+            _window.Go(drive, page);
         }
 
         _window.Show();
@@ -489,85 +487,39 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
 
         _window.Activate();
+        if (ask)
+        {
+            _window.Go(drive, page);
+        }
     }
 
-    public Task StartAsync() => _drive.StartAsync();
+    public Task<string?> SaveDriveAsync(IDrive drive, SavedDrive saved) => _drives.SaveDriveAsync((Drive)drive, saved);
 
-    public Task StopAsync() => _drive.StopAsync();
+    public Task<string?> SaveRcloneAsync(Func<DriveSettings, DriveSettings> change) => _drives.SaveRcloneAsync(change);
 
-    public Task RestartAsync() => _drive.RestartAsync();
-
-    public Task SyncNowAsync() => _drive.SyncNowAsync();
-
-    public void OpenFolder() => _drive.OpenFolder();
-
-    public void OpenLog() => _drive.OpenLog();
-
-    public void OpenRcloneLog() => _drive.OpenRcloneLog();
-
-    /// <summary>
-    /// Saves new settings and carries them out: a moved drive is unregistered
-    /// from its old folder (left as an ordinary folder, and what was known about
-    /// its files is deleted), and a running service restarts with them. Returns
-    /// why it could not, or null.
-    /// </summary>
-    public async Task<string?> ApplySettingsAsync(DriveSettings settings, DriveChange change)
+    public string? SaveGeneral(Func<DriveSettings, DriveSettings> change)
     {
-        var before = _drive.Latest!.Settings;
-        var after = DriveSettingsFile.Resolve(settings);
-        var syncChanged =
-            !string.Equals(before.SyncRoot.Value, after.SyncRoot.Value, StringComparison.OrdinalIgnoreCase) ||
-            before.Remote.Value != after.Remote.Value ||
-            // The service gives the drive its name as it starts.
-            before.DisplayName != after.DisplayName ||
-            before.ManageRclone != after.ManageRclone ||
-            (after.ManageRclone
-                ? before.RclonePath != after.RclonePath || before.RcloneConfig != after.RcloneConfig
-                : before.RcUrl.Value != after.RcUrl.Value || before.RcUser != after.RcUser || before.RcPassword != after.RcPassword);
-
-        return await _drive.RunAsync("Applying the settings", async () =>
+        if (_drives.Save(change) is { } problem)
         {
-            // Not over a file someone else broke meanwhile, nor over drives
-            // someone added to it that these settings know nothing of.
-            settings = settings with { MoreDrives = DriveSettingsFile.Load().MoreDrives };
+            return problem;
+        }
 
-            // The new folder's too: after the settings were lost, its drive may
-            // still run.
-            foreach (var root in syncChanged ? new[] { before.SyncRoot.Value, after.SyncRoot.Value } : [])
-            {
-                if (await SyncService.StopAsync(root) is { } notStopped)
-                {
-                    return notStopped;
-                }
-            }
+        // Not while the click on the choice is still being handled: the
+        // window's controls are made again in the other colours.
+        _ui.Post(_ => FollowColorMode(Theme.ModeFor(Saved.Theme)), null);
+        return null;
+    }
 
-            // First, while nothing else has changed yet: the state of a folder
-            // that held another remote's drive no longer applies. It starts
-            // with a new one, as the service takes a missing one for lost.
-            if (change.DiscardOldState)
-            {
-                var database = SyncStatePaths.DatabasePath(after.SyncRoot.Value);
-                SqliteMetadataStore.Delete(database);
-                new SqliteMetadataStore(database).Initialize();
-            }
+    public string? SetSignInStart(bool start)
+    {
+        if (_drives.Save(settings => settings with { StartAtSignIn = start }) is { } problem)
+        {
+            return problem;
+        }
 
-            // One on a disk that is not there stays a drive: the files in it
-            // that are only online can't be removed now. A folder that was
-            // deleted leaves nothing behind: made again, it would be this
-            // drive still, and send the deletes from back then.
-            var gone = change.OldSyncRootToUnregister is { } moved && DriveChange.IsDiskThere(moved) ? moved : null;
-            if (gone is not null && SyncRootRegistrar.IsRegistered(gone))
-            {
-                var result = await Task.Run(() => new SyncRootRegistrar().Unregister(gone));
-                if (!result.Success)
-                {
-                    return $"The old drive folder could not be unregistered: {result.Message}";
-                }
-            }
-
-            DriveSettingsFile.Save(settings);
-            FollowColorMode(Theme.ModeFor(settings.Theme));
-            if (settings.StartAtSignIn == true)
+        try
+        {
+            if (start)
             {
                 SignInStartup.Enable();
             }
@@ -575,67 +527,40 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
             {
                 SignInStartup.Disable();
             }
-
-            // Last, when nothing needs it any more. Left there it does no harm:
-            // a folder that is no drive any more starts with a new one.
-            string? leftOver = null;
-            if (gone is not null)
-            {
-                try
-                {
-                    SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(gone));
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    leftOver = $"The drive moved, but the old folder's database could not be deleted; it is not used any more. {ex.Message}";
-                }
-            }
-
-            return (syncChanged && after.HasRemote ? await _drive.StartServiceAsync(after.SyncRoot.Value) : null) ?? leftOver;
-        }, report: false);
-    }
-
-    /// <summary>
-    /// Downloads rclone from rclone.org into OpenCfDrive's own folder (it is
-    /// used when none was chosen and none is on PATH), then lets a service
-    /// that was missing it start again. Returns why it failed, or null.
-    /// </summary>
-    public async Task<string?> DownloadRcloneAsync(IProgress<string> progress)
-    {
-        return await _drive.RunAsync("Downloading rclone", async () =>
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            try
-            {
-                await RcloneDownloader.DownloadAsync(RcloneLocator.DownloadFolder, progress);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidDataException or IOException
-                                           or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-            {
-                return $"rclone could not be downloaded: {ex.Message}";
-            }
+            return $"Windows did not let OpenCfDrive change what starts at sign-in: {ex.Message}";
+        }
 
-            var latest = _drive.Latest;
-            if (latest is null || !latest.Settings.HasRemote || !latest.Settings.ManageRclone)
-            {
-                return null;
-            }
-
-            var root = latest.Settings.SyncRoot.Value;
-            return latest.Status?.Rclone?.State is "NotFound" or "Failed"
-                ? await SyncService.StopAsync(root) ?? await _drive.StartServiceAsync(root)
-                : latest.Running ? null : await _drive.StartServiceAsync(root);
-        }, report: false);
+        return null;
     }
 
-    public void ShowProblem(string problem)
+    public Task CheckRcloneAsync() => _drives.CheckRcloneAsync();
+
+    public Task<string?> DownloadRcloneAsync(IProgress<string> progress) => _drives.DownloadRcloneAsync(progress);
+
+    public void ShowProblem(string problem, Drive drive) => Tell(problem, Called(drive), () => ShowWindow(drive, WindowPage.Status));
+
+    public bool Ask(string title, string question) => MessageBox.Show(
+        _window is { Visible: true } window ? window : null,
+        question,
+        title,
+        MessageBoxButtons.OKCancel,
+        MessageBoxIcon.Information) == DialogResult.OK;
+
+    public void Tell(string problem, string title = "OpenCfDrive") => Tell(problem, title, clicked: null);
+
+    /// <param name="clicked">Where a click on the notification leads, when it is one.</param>
+    private void Tell(string problem, string title, Action? clicked)
     {
         if (_window is { Visible: true })
         {
-            MessageBox.Show(_window, problem, "OpenCfDrive", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(_window, problem, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         else
         {
-            ShowBalloon("OpenCfDrive", problem, ToolTipIcon.Warning);
+            ShowBalloon(title, problem, ToolTipIcon.Warning, clicked);
         }
     }
 
@@ -644,10 +569,16 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     /// runs <paramref name="clicked"/>, or opens the window. Where Windows
     /// refuses one, the tray icon's balloon.
     /// </summary>
-    private void ShowBalloon(string title, string text, ToolTipIcon icon, Action? clicked = null)
+    /// <param name="tag">It takes the place of the last one with this tag.</param>
+    private void ShowBalloon(string title, string text, ToolTipIcon icon, Action? clicked = null, string? tag = null)
     {
-        var onClick = clicked ?? (() => ShowWindow(settings: _drive.Latest?.NotSetUp ?? true));
-        if (_notifications.Show(title, text, () => _ui.Post(_ => onClick(), null)))
+        if (_exiting)
+        {
+            return;
+        }
+
+        var onClick = clicked ?? ShowWindowOrSetUp;
+        if (_notifications.Show(title, text, () => _ui.Post(_ => onClick(), null), tag))
         {
             return;
         }
@@ -655,9 +586,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         _balloonClicked = clicked;
 
         // What Windows takes: 63 characters of title, 255 of text.
-        title = title.Length <= 63 ? title : title[..62] + "…";
-        text = string.IsNullOrWhiteSpace(text) ? " " : text.Length <= 255 ? text : text[..254] + "…";
-        _tray.ShowBalloonTip(10_000, title, text, icon);
+        text = string.IsNullOrWhiteSpace(text) ? " " : DriveTexts.Cut(text, 255);
+        _tray.ShowBalloonTip(10_000, DriveTexts.Cut(title, 63), text, icon);
     }
 
     private void Exit()
@@ -670,7 +600,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         _exiting = true;
         SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
         _timer.Stop();
-        _drive.Dispose();
+        _drives.Dispose();
         Updates.Dispose();
         _window?.CloseForExit();
         _tray.Visible = false;

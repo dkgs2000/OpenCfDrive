@@ -59,8 +59,16 @@ folder or remote, nor one inside the other's (`DriveOverlap`): a file moved from
 one to the other would be deleted by the first where the second has just put it.
 The service refuses such a drive too, as the settings can be edited by hand.
 In the app, `Drive` has what belongs to one: what is known of it, its start and
-stop, its start again after a crash, and the user told of its failures.
-`TrayApp` shows it.
+stop, its start again after a crash, and the user told of its failures. One
+start, stop or save of a drive runs at a time, whatever the others are at.
+`DriveList` has them all. It reads the settings file again at every look and
+before every change, as it can be edited by hand: a drive whose folder is still
+in it goes on as it is, and saving one writes nothing of another. While the file
+can't be read, the drives known stay, and nothing is started or saved. How
+rclone runs is the same for all of them, so a change of that stops every drive
+first, as an update does; if one does not stop, nothing changes and the others
+start again. `TrayApp` shows them: one icon with the worst state of any
+(`DriveIndicators.Rank`), and one window, about the drive chosen in it.
 
 The provider behaviour is modelled on Microsoft's
 [CloudMirror sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/CloudMirror),

@@ -26,6 +26,13 @@ internal sealed class WrapRow : Panel
         Arrange(ClientSize.Width, place: true);
     }
 
+    /// <summary>
+    /// Asked with this, a control measures itself anew. With <see cref="Size.Empty"/>
+    /// it may answer what it measured before it was on screen: too narrow for
+    /// an option, whose circle has the size of a 96 DPI screen until then.
+    /// </summary>
+    private static readonly Size Unlimited = new(short.MaxValue, short.MaxValue);
+
     private Size Arrange(int width, bool place)
     {
         var inner = width == int.MaxValue ? int.MaxValue : Math.Max(1, width - Padding.Horizontal);
@@ -37,7 +44,7 @@ internal sealed class WrapRow : Panel
                 continue;
             }
 
-            var size = control.AutoSize ? control.GetPreferredSize(Size.Empty) : control.Size;
+            var size = control.AutoSize ? control.GetPreferredSize(Unlimited) : control.Size;
             size = new Size(Math.Max(size.Width, control.MinimumSize.Width), Math.Max(size.Height, control.MinimumSize.Height));
             var across = size.Width + control.Margin.Horizontal;
             if (x > 0 && x + across > inner)

@@ -37,9 +37,9 @@ internal sealed partial class MainForm
         rclone.AddRow(Theme.Caption("Remote"), _rcloneRemote);
 
         var openLog = Theme.Button("Open");
-        openLog.Click += (_, _) => _app.OpenLog();
+        openLog.Click += (_, _) => Drive.OpenLog();
         var openRcloneLog = Theme.Button("Open");
-        openRcloneLog.Click += (_, _) => _app.OpenRcloneLog();
+        openRcloneLog.Click += (_, _) => Drive.OpenRcloneLog();
         var openSettings = Theme.Button("Show");
         openSettings.Click += (_, _) => _app.Open(Path.GetDirectoryName(DriveSettingsFile.Path)!);
         var files = new Card(3);

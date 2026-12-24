@@ -270,6 +270,7 @@ internal static class Theme
     public const string InfoGlyph = "";
     public const string RepairGlyph = "";
 
+    public const string GeneralGlyph = "\uE771";
     public const string FolderGlyph = "\uE838";
     public const string PlayGlyph = "\uE768";
     public const string StopGlyph = "\uE71A";

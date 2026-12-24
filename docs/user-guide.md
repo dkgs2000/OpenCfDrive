@@ -54,10 +54,10 @@ running them. Choose **More info → Run anyway**.
 
 OpenCfDrive looks for rclone in this order and uses the first one it finds:
 
-1. the `rclone.exe` chosen in Settings;
+1. the `rclone.exe` chosen on the General page;
 2. the one on `PATH`, for example after `winget install Rclone.Rclone`;
 3. a copy it downloaded from rclone.org when you pressed **Download rclone
-   from rclone.org** in Settings. The download is checked against the
+   from rclone.org** on the General page. The download is checked against the
    release's published SHA-256 checksums and saved in
    `%LOCALAPPDATA%\OpenCfDrive\rclone`.
 
@@ -142,7 +142,7 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 - **Closing the window** only hides it. **Exit** in the icon's menu closes the
   app, and syncing carries on in the background.
 - The installed app **starts when you sign in** to Windows. You can turn that
-  off in Settings.
+  off on the General page.
 - **If the sync service crashes,** the app starts it again at once and tells
   you. After three such restarts within an hour it leaves the service stopped
   and tells you; start it again from the menu. A service you stop, or that
@@ -158,22 +158,22 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   Click the notification to open the app, whose Recent activity has the
   details.
 
-The window has four pages, listed on its left. The drive's state icon and
+The window has five pages, listed on its left. The drive's state icon, name and
 remote sit at the top of the list. The window opens as big as its pages need
 on the screen where you clicked the icon. You can make it smaller: text wraps
 and pages scroll. The window, the icon's menu and its flyout are light or dark as
 Windows' app mode is (**Settings → Personalization → Colors**, on Windows 11),
 and switch as soon as you change it. To keep them always light or always dark,
-choose **Theme** in Settings. Windows 10 has no dark mode for them.
+choose **Theme** on the General page. Windows 10 has no dark mode for them.
 
 **Status** shows:
 
 - **How the drive is doing,** with the icon's picture, a sentence on what
   it's doing, and buttons to open the drive folder, to check the server at
   once (**Sync now**, described below), and to start, stop or
-  restart syncing. Before a remote is chosen, or when rclone can't be found,
-  a button takes you to Settings; when something is wrong, another takes you
-  to Troubleshooting. An update ready to install shows above it.
+  restart syncing. Before a remote is chosen, a button takes you to Settings,
+  and when rclone can't be found, to General; when something is wrong, another
+  takes you to Troubleshooting. An update ready to install shows above it.
 - **Not synced,** while there are any: the files and folders that couldn't be
   synced, what went wrong, and when each is tried again.
 - **Conflicts,** while there are any: the [conflict copies](#conflicts) you
@@ -204,8 +204,8 @@ drive goes offline and a notification says why, also when it was offline
 already: pressing **Sync now** then tries the server again at once. If the
 check itself couldn't finish, a message says so.
 
-**Settings** holds the settings below. Changes take effect when you press
-**Save**; **Discard changes** puts back what's saved.
+**Settings** holds the drive's remote, folder and name. Changes take effect when
+you press **Save**; **Discard changes** puts back what's saved.
 
 **Troubleshooting** shows:
 
@@ -217,6 +217,10 @@ check itself couldn't finish, a message says so.
 - **Logs and settings:** where the service's log, rclone's log and the
   settings file are, with buttons to open them.
 - **Report a problem,** which opens a new issue on GitHub.
+
+**General** holds the app's own settings, and how rclone runs. The app's own
+(starting at sign-in, new versions, the theme) take effect as you choose them.
+How rclone runs takes effect when you press **Save**, which restarts syncing.
 
 **About** shows:
 
@@ -230,11 +234,18 @@ check itself couldn't finish, a message says so.
 
 ## Settings
 
+On the **Settings** page:
+
 | Setting | What it does |
 | --- | --- |
 | Drive folder | Where the drive lives: a normal folder, not one inside OneDrive or another synced folder. Default: `%USERPROFILE%\OpenCfDrive`. |
 | Name | The drive's name in Explorer's navigation pane. Leave it empty for the default: **OpenCfDrive**, or **OpenCfDrive - *folder name*** for a folder with another name. Changing it restarts the sync service, which renames the drive in place. A name can't start with `@`, because Windows refuses it. |
 | rclone remote | The remote to show, such as `myremote:` or `myremote:backup`. |
+
+On the **General** page:
+
+| Setting | What it does |
+| --- | --- |
 | rclone | **OpenCfDrive runs it** (the default), or **I run rclone rcd myself** at the address you give. |
 | rclone program | A specific `rclone.exe`. Leave it empty to use the one on `PATH`, or else the downloaded copy. |
 | rclone config file | A specific `rclone.conf`. Leave it empty for rclone's own default (`rclone config file` tells you where that is). |

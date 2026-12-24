@@ -157,7 +157,7 @@ public sealed class SyncWorker(
         if (program is null)
         {
             var why = settings.RclonePath is null
-                ? "rclone was not found: it is not on PATH and was not downloaded. Choose rclone.exe, or download it, in OpenCfDrive's Settings."
+                ? "rclone was not found: it is not on PATH and was not downloaded. Choose rclone.exe, or download it, on OpenCfDrive's General page."
                 : $"rclone was not found at '{settings.RclonePath}'.";
             logger.LogError("{Why}", why);
             _rcloneStatus = new RcloneStatus(true, "", settings.RclonePath, null, null, null, "NotFound", why, null);

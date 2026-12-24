@@ -111,9 +111,6 @@ internal sealed partial class MainForm
         _rcloneCredit.Text =
             $"Talks to your storage{(string.IsNullOrEmpty(version) ? "" : $"; this PC runs {version}")}. A separate project " +
             "under the MIT License: OpenCfDrive runs it, but isn't part of it or endorsed by it.";
-        var idle = _busy is null && !_app.Busy;
-        _installUpdate.Enabled = idle;
-        _updateNow.Enabled = idle;
     }
 
     /// <summary>Where updating stands: checked, downloading, ready to install, or why not.</summary>

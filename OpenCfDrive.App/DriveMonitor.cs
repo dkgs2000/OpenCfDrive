@@ -12,25 +12,28 @@ internal enum Health
     Problem,
 }
 
-/// <summary>Everything the app shows, read at one moment.</summary>
+/// <summary>Everything the app shows of a drive, read at one moment.</summary>
 internal sealed record DriveSnapshot(
-    DriveSettings Saved,
-    string? SettingsProblem,
-    EffectiveSettings Settings,
+    DriveEntry Entry,
     bool Running,
     ServiceStatus? Status,
     RcloneProbeResult? Rclone,
     RemoteInfo? RemoteInfo)
 {
+    public string? SettingsProblem => Entry.SettingsProblem;
+
+    public EffectiveSettings Settings => Entry.Settings;
+
     /// <summary>No remote is chosen yet. (Settings that can't be read say nothing about that.)</summary>
     public bool NotSetUp => SettingsProblem is null && !Settings.HasRemote;
 
     /// <summary>
     /// The folder that is the drive now, or null: no remote is chosen, and no
-    /// drive runs. One may still run after its settings were lost.
+    /// drive runs, or it is another drive's. One may still run after its
+    /// settings were lost.
     /// </summary>
     public string? DriveFolder =>
-        Settings.HasRemote || (Running && Status is not { State: ServiceState.Failed }) ? Settings.SyncRoot.Value : null;
+        Entry.FolderTaken ? null : Settings.HasRemote || (Running && Status is not { State: ServiceState.Failed }) ? Settings.SyncRoot.Value : null;
 
     /// <summary>
     /// What stays unsent when the folder stops being a drive now, in a
@@ -79,6 +82,11 @@ internal sealed record DriveSnapshot(
                 return (Health.Problem, "Settings problem", SettingsProblem);
             }
 
+            if (Entry.Overlap is not null)
+            {
+                return (Health.Problem, "Settings problem", Entry.Overlap);
+            }
+
             if (!Running)
             {
                 if (!Settings.HasRemote)
@@ -87,7 +95,7 @@ internal sealed record DriveSnapshot(
                 }
 
                 return Settings.ManageRclone && Rclone is { Answers: false }
-                    ? (Health.Problem, "rclone not found", $"{Rclone.Problem} Choose rclone.exe or download it in Settings.")
+                    ? (Health.Problem, "rclone not found", $"{Rclone.Problem} Choose rclone.exe or download it on the General page.")
                     : (Health.Idle, "Stopped", "The sync service is not running.");
             }
 
@@ -175,19 +183,19 @@ internal sealed record DriveSnapshot(
 }
 
 /// <summary>
-/// Reads the settings, the service's status and rclone's, whenever asked,
-/// and takes in what a watched service says between those reads.
+/// Reads one drive's service's status and rclone's, whenever asked, and takes
+/// in what a watched service says between those reads.
 /// </summary>
-internal sealed class DriveMonitor
+internal sealed class DriveMonitor(DriveEntry entry, RcloneChecks checks)
 {
-    private static readonly TimeSpan ProgramCheckInterval = TimeSpan.FromSeconds(30);
-
     private ServicePulse? _pulse;
     private bool _refreshing;
     private (TimeSpan Rclone, TimeSpan Remote)? _again;
     private bool _describing;
-    private DateTime _rcloneCheckedAt;
     private DateTime _remoteDescribedAt;
+
+    /// <summary>What the settings say of the drive; <see cref="Latest"/> has it from the next read on.</summary>
+    public DriveEntry Entry { get; set; } = entry;
 
     public DriveSnapshot? Latest { get; private set; }
 
@@ -228,40 +236,16 @@ internal sealed class DriveMonitor
         _refreshing = true;
         try
         {
-            DriveSettings saved;
-            string? problem = null;
-            try
-            {
-                saved = DriveSettingsFile.Load();
-            }
-            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
-            {
-                saved = new DriveSettings();
-                problem = ex.Message;
-            }
-
-            var settings = DriveSettingsFile.Resolve(saved);
-            var running = ServiceControl.IsRunning(settings.SyncRoot.Value);
+            var entry = Entry;
+            var settings = entry.Settings;
+            var running = !entry.FolderTaken && ServiceControl.IsRunning(settings.SyncRoot.Value);
             var status = running
                 ? (await ServiceControl.GetStatusAsync(settings.SyncRoot.Value, TimeSpan.FromSeconds(2)))?.With(_pulse)
                 : null;
 
-            // Asking the rclone program means running it a few times; the
-            // service reports its own rclone's state live anyway.
             var access = RcloneAccess.From(settings);
-            if (access.Managed && rcloneMaxAge > TimeSpan.Zero && rcloneMaxAge < ProgramCheckInterval)
-            {
-                rcloneMaxAge = ProgramCheckInterval;
-            }
-
-            var rclone = Latest?.Rclone;
-            if (rclone is null || rclone.Key != access.Key || DateTime.UtcNow - _rcloneCheckedAt >= rcloneMaxAge)
-            {
-                rclone = await RcloneProbe.CheckAsync(access);
-                _rcloneCheckedAt = DateTime.UtcNow;
-            }
-
-            var snapshot = new DriveSnapshot(saved, problem, settings, running, status, rclone, null);
+            var rclone = await checks.GetAsync(access, rcloneMaxAge);
+            var snapshot = new DriveSnapshot(entry, running, status, rclone, null);
             var described = Latest?.RemoteInfo;
             var known = (settings.HasRemote || running) && rclone.Usable;
             Latest = snapshot with { RemoteInfo = known && described?.Remote == snapshot.Remote ? described : null };

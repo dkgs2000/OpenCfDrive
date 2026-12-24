@@ -9,7 +9,9 @@ namespace OpenCfDrive.App;
 /// Nextcloud's do: how the drive is doing, its problems (files not synced,
 /// and conflicts), the files on their way and those lately sent or
 /// downloaded, and the things done most. It stands at the
-/// taskbar and goes when something else is clicked.
+/// taskbar and goes when something else is clicked. With several drives they
+/// are listed on top, and the rest is about the one chosen: at first the one
+/// that needs the user's attention, if one does.
 /// </summary>
 internal sealed class TrayFlyout : Form
 {
@@ -19,6 +21,9 @@ internal sealed class TrayFlyout : Form
     private readonly GlyphButton _sync = new(TrayApp.SyncNowText, Theme.SyncGlyph);
     private readonly GlyphButton _status = new("Status", Theme.InfoGlyph);
     private readonly TransferListBox _list = new();
+
+    // With several drives, in the place of what is said about the only one.
+    private readonly DriveRows? _rows;
     private readonly Label _nothing = new()
     {
         TextAlign = ContentAlignment.MiddleCenter,
@@ -41,6 +46,7 @@ internal sealed class TrayFlyout : Form
     public TrayFlyout(IDriveApp app)
     {
         _app = app;
+        Drive = DriveTexts.ToShow(app.Drives);
         Text = "OpenCfDrive";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -49,16 +55,50 @@ internal sealed class TrayFlyout : Form
         StartPosition = FormStartPosition.Manual;
         BackColor = Theme.Card;
         DoubleBuffered = true;
-        _settings.Click += (_, _) => Go(() => _app.ShowWindow(settings: true));
-        _folder.Click += (_, _) => Go(_app.OpenFolder);
-        _status.Click += (_, _) => Go(() => _app.ShowWindow());
-        _sync.Click += async (_, _) => await _app.SyncNowAsync();
-        _list.Chosen += transfer => Go(() => _app.ShowItem(transfer.Path));
+        _settings.Click += (_, _) => Go(() => _app.ShowWindow(Drive, WindowPage.Settings));
+        _folder.Click += (_, _) => Go(Drive.OpenFolder);
+        _status.Click += (_, _) => Go(() => _app.ShowWindow(Drive, app.Drives.Count > 1 ? WindowPage.Status : null));
+        _sync.Click += async (_, _) => await Drive.SyncNowAsync();
+        _list.Chosen += transfer => Go(() => Drive.ShowItem(transfer.Path));
         _list.TabIndex = 0;
         Controls.AddRange([_list, _nothing, _folder, _sync, _status, _settings]);
+        if (app.Drives.Count > 1)
+        {
+            _rows = new DriveRows(DriveTexts.State, drive => Go(() => _app.ShowWindow(drive, WindowPage.Settings))) { BackColor = Theme.Card };
+            _rows.Picked += Choose;
+            _rows.Show(app.Drives);
+            _rows.Chosen = Drive;
+            Controls.Add(_rows);
+            _settings.Visible = false;
+        }
+
         ShowTransfers(null);
+        ShowDrive(Drive);
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
+    }
+
+    /// <summary>The drive whose files it lists, and that its buttons are about.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public IDrive Drive { get; private set; }
+
+    /// <summary>Another drive was chosen: its files are asked for.</summary>
+    public event Action? DriveChosen;
+
+    private void Choose(IDrive drive)
+    {
+        if (drive == Drive)
+        {
+            return;
+        }
+
+        Drive = drive;
+        _rows!.Chosen = drive;
+        (_notSynced, _conflicts) = ([], []);
+        ShowTransfers(null);
+        _nothing.Text = ""; // until they are here
+        ShowDrive(drive);
+        DriveChosen?.Invoke();
     }
 
     /// <summary>When it went away, in <see cref="Environment.TickCount64"/>: the click that closes it must not open it again.</summary>
@@ -66,7 +106,17 @@ internal sealed class TrayFlyout : Form
 
     internal TransferListBox List => _list;
 
-    public void ShowSnapshot(DriveSnapshot snapshot)
+    /// <summary>Shows a drive as it is now.</summary>
+    public void ShowDrive(IDrive drive)
+    {
+        _rows?.Show(drive);
+        if (drive == Drive && drive.Latest is { } latest)
+        {
+            ShowSnapshot(latest);
+        }
+    }
+
+    private void ShowSnapshot(DriveSnapshot snapshot)
     {
         var (health, headline, detail) = snapshot.Summary;
         (_headline, _color) = (headline, SystemInformation.HighContrast ? SystemColors.WindowText : MainForm.ColorOf(health));
@@ -83,7 +133,7 @@ internal sealed class TrayFlyout : Form
             : quiet && activity!.Failing > 0 && notSynced.Count > 0 ? SeeBelow
             : activity?.Describe() is { Length: > 0 } doing ? doing
             : health == Health.Good ? snapshot.Remote : detail;
-        if (_app.Checking)
+        if (Drive.Checking)
         {
             _detail = TrayApp.CheckingText;
         }
@@ -103,8 +153,8 @@ internal sealed class TrayFlyout : Form
         }
 
         _folder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
-        _sync.Enabled = !_app.Busy && !_app.Checking && snapshot.CanSyncNow;
-        AccessibleName = $"OpenCfDrive: {_headline}. {_detail}";
+        _sync.Enabled = !Drive.Busy && !Drive.Checking && snapshot.CanSyncNow;
+        AccessibleName = $"{(_rows is null ? "OpenCfDrive" : Drive.Name)}: {_headline}. {_detail}";
         Invalidate();
     }
 
@@ -149,7 +199,11 @@ internal sealed class TrayFlyout : Form
         base.OnLoad(e);
         var area = Screen.FromPoint(_near).WorkingArea;
         var line = Font.Height;
-        var size = new Size(Math.Min(line * 24, area.Width * 9 / 10), Math.Min(line * 32, area.Height * 9 / 10));
+        _rows?.Fit();
+
+        // Higher with several drives: the files keep their room.
+        var height = (line * 32) + HeaderHeight - (IconSize + (Gap * 2));
+        var size = new Size(Math.Min(line * 24, area.Width * 9 / 10), Math.Min(height, area.Height * 9 / 10));
         Bounds = new Rectangle(PlaceFor(area, size, _near, LogicalToDeviceUnits(12)), size);
 
         // Measured again: the lines were added at another scale, maybe.
@@ -212,7 +266,7 @@ internal sealed class TrayFlyout : Form
 
     private int IconSize => Font.Height * 2;
 
-    private int HeaderHeight => IconSize + (Gap * 2);
+    private int HeaderHeight => _rows is null ? IconSize + (Gap * 2) : _rows.Height + (Font.Height * 2 / 3);
 
     private int FooterHeight => Font.Height * 3;
 
@@ -221,6 +275,12 @@ internal sealed class TrayFlyout : Form
         base.OnLayout(levent);
         var button = Font.Height * 2;
         _settings.Bounds = new Rectangle(ClientSize.Width - Gap - button, (HeaderHeight - button) / 2, button, button);
+        if (_rows is not null)
+        {
+            var edge = Font.Height / 3;
+            _rows.Bounds = new Rectangle(edge, edge, Math.Max(0, ClientSize.Width - (edge * 2)), _rows.Height);
+        }
+
         _list.Bounds = new Rectangle(1, HeaderHeight + 1, Math.Max(0, ClientSize.Width - 2), Math.Max(0, ClientSize.Height - HeaderHeight - FooterHeight - 2));
         _nothing.Bounds = Rectangle.Inflate(_list.Bounds, -Font.Height, 0);
 
@@ -241,6 +301,20 @@ internal sealed class TrayFlyout : Form
     {
         base.OnPaint(e);
         var g = e.Graphics;
+        if (_rows is null)
+        {
+            DrawHeader(g);
+        }
+
+        using var pen = new Pen(Theme.CardBorder);
+        g.DrawLine(pen, 0, HeaderHeight, ClientSize.Width, HeaderHeight);
+        g.DrawLine(pen, 0, ClientSize.Height - FooterHeight - 1, ClientSize.Width, ClientSize.Height - FooterHeight - 1);
+        g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+    }
+
+    /// <summary>How the only drive is doing.</summary>
+    private void DrawHeader(Graphics g)
+    {
         var picture = _picture is { } made && made.Width == IconSize ? made : _picture = Redraw();
         g.DrawImageUnscaled(picture, Gap, Gap);
 
@@ -253,11 +327,6 @@ internal sealed class TrayFlyout : Form
         var top = (HeaderHeight - (tall + line)) / 2;
         TextRenderer.DrawText(g, _headline, heading, new Rectangle(left, top, width, tall), _color, Flags | TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, _detail, Font, new Rectangle(left, top + tall, width, line), Theme.Subtle, Flags | TextFormatFlags.NoPadding);
-
-        using var pen = new Pen(Theme.CardBorder);
-        g.DrawLine(pen, 0, HeaderHeight, ClientSize.Width, HeaderHeight);
-        g.DrawLine(pen, 0, ClientSize.Height - FooterHeight - 1, ClientSize.Width, ClientSize.Height - FooterHeight - 1);
-        g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
     }
 
     protected override void OnFontChanged(EventArgs e)
@@ -339,7 +408,7 @@ internal sealed class GlyphButton : Button
     protected override void OnPaint(PaintEventArgs pevent)
     {
         var g = pevent.Graphics;
-        g.Clear(Parent?.BackColor ?? Theme.Card);
+        g.Clear((Parent as ChoiceItem)?.Back ?? Parent?.BackColor ?? Theme.Card);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         if (_hover && Enabled)
         {

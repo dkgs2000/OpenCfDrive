@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Services;
 
@@ -11,18 +12,25 @@ internal interface IDriveHost
     /// <summary>The app's window is open: rclone is asked more often.</summary>
     bool WindowOpen { get; }
 
-    /// <summary>What is known of the drive changed.</summary>
+    /// <summary>What a notification calls the drive.</summary>
+    string Called(Drive drive);
+
+    /// <summary>What is known of the drive, or what is done with it, changed.</summary>
     /// <param name="pulse">Only its state and activity, as a watched service tells them: this may come often.</param>
     void DriveChanged(Drive drive, bool pulse);
 
-    /// <summary>A start, stop or save began, with what it is called, or ended (null).</summary>
-    void DriveBusy(Drive drive, string? what);
+    /// <summary>There are others in the settings, or what they say of one changed.</summary>
+    void DrivesChanged();
 
     /// <summary>Tells the user of trouble, in a notification that leads to the drive's status.</summary>
-    void Warn(Drive drive, string title, string text);
+    /// <param name="drive">Null when it is not about one of them.</param>
+    void Warn(Drive? drive, string title, string text);
+
+    /// <summary>Tells the user that the drive went offline, in one notification with the others that are.</summary>
+    void WentOffline(Drive drive, string why);
 
     /// <summary>Tells the user why something they asked for did not work.</summary>
-    void ShowProblem(string problem);
+    void ShowProblem(string problem, Drive drive);
 
     /// <summary>Keeps what went wrong in the app's log.</summary>
     void Log(string message);
@@ -36,7 +44,7 @@ internal interface IDriveHost
 /// "Sync now", its start again after a crash, and the user told of each
 /// failure. What is shown of it is the app's (<see cref="IDriveHost"/>).
 /// </summary>
-internal sealed class Drive : IDisposable
+internal sealed class Drive : IDrive, IDisposable
 {
     /// <summary>
     /// How long an offline drive is given to say that the server answers
@@ -47,7 +55,8 @@ internal sealed class Drive : IDisposable
 
     private readonly IDriveHost _host;
     private readonly SynchronizationContext _ui;
-    private readonly DriveMonitor _monitor = new();
+    private readonly DriveMonitor _monitor;
+    private readonly RcloneChecks _rclone;
     private readonly ProblemNotifier _problems = new();
     private readonly ServiceRestarts _restarts = new();
     private readonly ServiceWatch _service = new();
@@ -58,20 +67,38 @@ internal sealed class Drive : IDisposable
     private int _actions;
     private bool _closed;
 
-    public Drive(IDriveHost host, SynchronizationContext ui)
+    public Drive(IDriveHost host, SynchronizationContext ui, DriveEntry entry, RcloneChecks rclone)
     {
         _host = host;
         _ui = ui;
+        _rclone = rclone;
+        _monitor = new DriveMonitor(entry, rclone);
         _monitor.Updated += OnUpdated;
         _monitor.Pulsed += _ => _host.DriveChanged(this, pulse: true);
         _service.Ended += exitCode => _ui.Post(async _ => await OnServiceEndedAsync(exitCode), null);
     }
 
+    /// <summary>What the settings say of it.</summary>
+    public DriveEntry Entry
+    {
+        get => _monitor.Entry;
+        set => _monitor.Entry = value;
+    }
+
+    public EffectiveSettings Settings => Entry.Settings;
+
+    public string Name => Settings.DisplayName;
+
     /// <summary>What was read last, or null before the first read.</summary>
     public DriveSnapshot? Latest => _monitor.Latest;
 
+    /// <summary>Its service runs, right now.</summary>
+    public bool IsRunning => !Entry.FolderTaken && ServiceControl.IsRunning(Entry.Folder);
+
     /// <summary>A start, stop or save is under way.</summary>
     public bool Busy { get; private set; }
+
+    public string? Doing { get; private set; }
 
     /// <summary>A "Sync now" is under way: the service is looking at the server.</summary>
     public bool Checking { get; private set; }
@@ -91,14 +118,14 @@ internal sealed class Drive : IDisposable
 
     // --- what is known of it ---------------------------------------------------
 
-    /// <param name="probeRclone">Asks rclone too, however lately it answered.</param>
-    public async Task RefreshAsync(bool probeRclone = false)
+    /// <param name="anew">Asks about the remote too, however lately rclone told.</param>
+    public async Task RefreshAsync(bool anew = false)
     {
         try
         {
             await _monitor.RefreshAsync(
-                rcloneMaxAge: probeRclone ? TimeSpan.Zero : _host.WindowOpen ? TimeSpan.FromSeconds(5) : TimeSpan.FromMinutes(1),
-                remoteMaxAge: probeRclone ? TimeSpan.Zero : TimeSpan.FromMinutes(5));
+                rcloneMaxAge: _host.WindowOpen ? TimeSpan.FromSeconds(5) : TimeSpan.FromMinutes(1),
+                remoteMaxAge: anew ? TimeSpan.Zero : TimeSpan.FromMinutes(5));
         }
         catch (Exception ex)
         {
@@ -154,7 +181,7 @@ internal sealed class Drive : IDisposable
     {
         _serviceLookedAt = 0;
         if (_closed || Busy || !ServiceRestarts.IsCrash(exitCode) ||
-            Latest is not { SettingsProblem: null, Settings.HasRemote: true } latest)
+            Latest is null || !Entry.MayRun)
         {
             return;
         }
@@ -162,21 +189,21 @@ internal sealed class Drive : IDisposable
         var crash = ServiceRestarts.Describe(exitCode);
         if (!_restarts.TryRestart(DateTime.UtcNow))
         {
-            _host.Log($"The sync service crashed ({crash}). Not started again: it crashed {ServiceRestarts.MaxRestarts} times within an hour before.");
+            _host.Log($"The sync service of {Name} crashed ({crash}). Not started again: it crashed {ServiceRestarts.MaxRestarts} times within an hour before.");
             _host.Warn(
                 this,
-                "OpenCfDrive: the sync service keeps crashing",
+                $"{_host.Called(this)}: the sync service keeps crashing",
                 $"It crashed again ({crash}), so it was left stopped. Start it again from the menu.");
             await RefreshAsync();
             return;
         }
 
-        _host.Log($"The sync service crashed ({crash}). Starting it again.");
+        _host.Log($"The sync service of {Name} crashed ({crash}). Starting it again.");
         _host.Warn(
             this,
-            "OpenCfDrive: syncing started again",
+            $"{_host.Called(this)}: syncing started again",
             $"The sync service crashed ({crash}) and was started again.");
-        await RunAsync("Starting again", () => StartServiceAsync(latest.Settings.SyncRoot.Value));
+        Tell(await RunAsync("Starting again", StartServiceAsync));
     }
 
     /// <summary>
@@ -248,19 +275,31 @@ internal sealed class Drive : IDisposable
     private void TellProblems(DriveSnapshot snapshot)
     {
         var (health, headline, detail) = snapshot.Summary;
-        var troubled = health == Health.Problem || snapshot.Status?.State == ServiceState.Offline;
-        if (!troubled)
+        var offline = snapshot.Status?.State == ServiceState.Offline;
+        if (snapshot.SettingsProblem is not null)
+        {
+            // Every drive's: told once (DriveList). The files of one that runs are still its own.
+        }
+        else if (health != Health.Problem && !offline)
         {
             _stateTold = null;
         }
         else if (headline != _stateTold)
         {
             _stateTold = headline;
-            _host.Warn(this, $"OpenCfDrive: {headline}", detail);
+            if (health == Health.Problem)
+            {
+                _host.Warn(this, $"{_host.Called(this)}: {headline}", detail);
+            }
+            else
+            {
+                _host.WentOffline(this, detail);
+            }
+
             return;
         }
 
-        if (_problems.Next(snapshot.Status) is { } notice)
+        if (_problems.Next(snapshot.Status, _host.Called(this)) is { } notice)
         {
             _host.Warn(this, notice.Title, notice.Text);
         }
@@ -268,28 +307,28 @@ internal sealed class Drive : IDisposable
 
     // --- what can be done with it ----------------------------------------------
 
-    /// <summary>Starts the drive's service, and follows it once it runs.</summary>
-    public Task<string?> StartServiceAsync(string syncRoot) => SyncService.StartAsync(syncRoot, _service.Follow);
+    /// <summary>Starts the drive's service, and follows it once it runs. Returns why it did not start, or null.</summary>
+    public Task<string?> StartServiceAsync() => Entry.MayRun
+        ? SyncService.StartAsync(Entry.Folder, _service.Follow)
+        : Task.FromResult<string?>(Entry.SettingsProblem ?? Entry.Overlap ?? "Choose a remote for it first.");
 
-    public async Task StartAsync()
+    /// <summary>Stops the drive's service. Returns why it did not stop, or null.</summary>
+    public Task<string?> StopServiceAsync() => Entry.FolderTaken
+        ? Task.FromResult<string?>(null) // what runs there is another drive's
+        : SyncService.StopAsync(Entry.Folder);
+
+    public async Task StartAsync() => Tell(await RunAsync("Starting", StartServiceAsync));
+
+    public async Task StopAsync() => Tell(await RunAsync("Stopping", StopServiceAsync));
+
+    public async Task RestartAsync() =>
+        Tell(await RunAsync("Restarting", async () => await StopServiceAsync() ?? await StartServiceAsync()));
+
+    private void Tell(string? problem)
     {
-        if (Latest is { } latest)
+        if (problem is not null && !_closed)
         {
-            await RunAsync("Starting", () => StartServiceAsync(latest.Settings.SyncRoot.Value));
-        }
-    }
-
-    /// <param name="what">What the window says meanwhile.</param>
-    /// <returns>Why it did not stop, which the user was told; null once it has.</returns>
-    public async Task<string?> StopAsync(string what = "Stopping") => Latest is { } latest
-        ? await RunAsync(what, () => SyncService.StopAsync(latest.Settings.SyncRoot.Value))
-        : null;
-
-    public async Task RestartAsync()
-    {
-        if (Latest?.Settings.SyncRoot.Value is { } root)
-        {
-            await RunAsync("Restarting", async () => await SyncService.StopAsync(root) ?? await StartServiceAsync(root));
+            _host.ShowProblem(problem, this);
         }
     }
 
@@ -348,7 +387,7 @@ internal sealed class Drive : IDisposable
         // A start, stop or save meanwhile ends the run: the user's own doing.
         if (!finished && _actions == actions)
         {
-            _host.ShowProblem(ServiceControl.IsRunning(root)
+            Tell(ServiceControl.IsRunning(root)
                 ? "OpenCfDrive could not finish checking the server: the sync run failed or took too long. The log may say why."
                 : "OpenCfDrive could not check the server: the sync service stopped.");
         }
@@ -395,24 +434,40 @@ internal sealed class Drive : IDisposable
     private void ShowChecking(bool checking)
     {
         Checking = checking;
-        if (!_closed && Latest is not null)
+        Changed();
+    }
+
+    private void Changed()
+    {
+        if (!_closed)
         {
             _host.DriveChanged(this, pulse: false);
         }
     }
 
-    /// <summary>Runs one start, stop or save at a time; returns why it failed, or null.</summary>
-    /// <param name="report">Tell the user why it failed; not when who asked shows it.</param>
-    public async Task<string?> RunAsync(string what, Func<Task<string?>> action, bool report = true)
+    /// <summary>Runs one start, stop or save of the drive at a time; returns why it failed, or null.</summary>
+    /// <param name="what">What the window says meanwhile.</param>
+    public Task<string?> RunAsync(string what, Func<Task<string?>> action) => RunAsync([this], _rclone, what, action);
+
+    /// <summary>The same with several drives: only when none of them is busy, and all of them are meanwhile.</summary>
+    public static async Task<string?> RunAsync(IReadOnlyList<Drive> drives, RcloneChecks rclone, string what, Func<Task<string?>> action)
     {
-        if (Busy)
+        if (drives.Any(drive => drive.Busy))
         {
             return "OpenCfDrive is busy with something else; try again in a moment.";
         }
 
-        Busy = true;
-        _actions++;
-        _host.DriveBusy(this, what);
+        foreach (var drive in drives)
+        {
+            drive.Busy = true;
+            drive.Doing = what;
+            drive._actions++;
+            drive.Changed();
+        }
+
+        // One may be done before the others, and be at something else by the end.
+        var actions = drives.Select(drive => (Drive: drive, Own: drive._actions)).ToList();
+
         string? problem;
         try
         {
@@ -424,38 +479,59 @@ internal sealed class Drive : IDisposable
         }
         finally
         {
-            Busy = false;
+            foreach (var (drive, own) in actions)
+            {
+                drive.Busy &= drive._actions != own;
+            }
         }
 
-        await RefreshAsync(probeRclone: true);
-        _host.DriveBusy(this, null);
-        if (problem is not null && report)
-        {
-            _host.ShowProblem(problem);
-        }
-
+        rclone.Forget();
+        await Task.WhenAll(actions.Where(a => a.Drive._actions == a.Own).Select(a => a.Drive.LookAgainAsync()));
         return problem;
+    }
+
+    /// <summary>
+    /// Its own part of what is done with several drives is over: it is as
+    /// free as any other, and a crash is no longer the action's, while the
+    /// others are still at it.
+    /// </summary>
+    public void Done()
+    {
+        Busy = false;
+        _ = LookAgainAsync();
+    }
+
+    /// <summary>After a start, stop or save: only then is the window told that it is over.</summary>
+    private async Task LookAgainAsync()
+    {
+        if (_closed)
+        {
+            return;
+        }
+
+        var action = _actions;
+        await RefreshAsync(anew: true);
+        if (action == _actions)
+        {
+            Doing = null;
+            Changed();
+        }
     }
 
     // --- its folder and logs ---------------------------------------------------
 
     public void OpenFolder()
     {
-        if (Latest?.Settings.SyncRoot.Value is { } root && Directory.Exists(root))
+        if (Directory.Exists(Entry.Folder))
         {
-            _host.Open(root);
+            _host.Open(Entry.Folder);
         }
     }
 
     /// <summary>Shows a file of the drive in Explorer (its path in the drive, with forward slashes).</summary>
     public void ShowItem(string path)
     {
-        if (Latest?.Settings.SyncRoot.Value is not { } root)
-        {
-            return;
-        }
-
-        var local = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+        var local = Path.Combine(Entry.Folder, path.Replace('/', Path.DirectorySeparatorChar));
         if (File.Exists(local) || Directory.Exists(local))
         {
             Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{local}\"") { UseShellExecute = false })?.Dispose();
@@ -478,7 +554,7 @@ internal sealed class Drive : IDisposable
     {
         if (log is null)
         {
-            _host.ShowProblem("OpenCfDrive is still looking at the drive. Try again in a moment.");
+            Tell("OpenCfDrive is still looking at the drive. Try again in a moment.");
         }
         else if (File.Exists(log))
         {
@@ -486,7 +562,7 @@ internal sealed class Drive : IDisposable
         }
         else
         {
-            _host.ShowProblem($"{none} ({log}).");
+            Tell($"{none} ({log}).");
         }
     }
 }

@@ -8,11 +8,13 @@ namespace OpenCfDrive.App;
 /// <summary>
 /// The window the notification area icon opens, laid out as Windows 11's
 /// Settings and OneDrive's settings window are: a navigation pane with the
-/// drive's state and remote, and four pages. Status says how the drive is
-/// doing and what it did lately; Settings chooses what it syncs with and how
-/// rclone runs; Troubleshooting has what the sync service and rclone report,
-/// and the logs; About has the version and updates, the project's links, and
-/// the credits. Closing it only hides it; the icon stays.
+/// drives, each with its state and remote, and the pages. Three are about the
+/// drive chosen: Status says how it is doing and what it did lately; Settings
+/// chooses what it syncs with; Troubleshooting has what its sync service and
+/// rclone report, and the logs. Two are about the app: General has its own
+/// settings and how rclone runs, for all drives; About has the version and
+/// updates, the project's links, and the credits. Closing it only hides it;
+/// the icon stays.
 /// </summary>
 /// <remarks>
 /// No size in it is fixed. Text wraps to the width there is, cards grow with
@@ -41,19 +43,17 @@ internal sealed partial class MainForm : Form
     private readonly NavItem _statusNav = new("Status", Theme.SyncGlyph);
     private readonly NavItem _settingsNav = new("Settings", Theme.SettingsGlyph);
     private readonly NavItem _troubleshootingNav = new("Troubleshooting", Theme.RepairGlyph);
+    private readonly NavItem _generalNav = new("General", Theme.GeneralGlyph);
     private readonly NavItem _aboutNav = new("About", Theme.InfoGlyph);
-    private readonly PictureBox _driveIcon = new() { SizeMode = PictureBoxSizeMode.AutoSize, Margin = new Padding(0, 2, 10, 0) };
-    private readonly Label _driveName = new() { Text = "OpenCfDrive", AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 1), UseMnemonic = false };
-    private readonly Label _driveRemote = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = Theme.Subtle, Margin = Padding.Empty, UseMnemonic = false };
+    private readonly DriveRows _drives = new(drive => Shortened(RemoteOf(drive))) { Dock = DockStyle.Top, BackColor = Theme.Page, Whole = RemoteOf };
+    private readonly NavLine _belowDrives = new();
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, BackColor = Theme.Page };
-    private ToolTip _tips = new();
 
     private Panel _statusPage = null!;
     private Panel _settingsPage = null!;
     private Panel _troubleshootingPage = null!;
+    private Panel _generalPage = null!;
     private Panel _aboutPage = null!;
-    private DriveSnapshot? _snapshot;
-    private string? _busy;
     private bool _exiting;
     private bool _placed;
     private DriveIndicator? _indicator;
@@ -62,6 +62,7 @@ internal sealed partial class MainForm : Form
     public MainForm(IDriveApp app)
     {
         _app = app;
+        Drive = app.Drives[0];
 
         // Nothing is laid out until all of it is built: then once.
         var building = Theme.OneLayout(this);
@@ -72,11 +73,11 @@ internal sealed partial class MainForm : Form
         BackColor = Theme.Page;
         _titleFont = Theme.Title(Font);
         _headingFont = Theme.Heading(Font);
-        _driveName.Font = _headingFont;
 
         _pages.Controls.Add(BuildStatusPage());
         _pages.Controls.Add(BuildSettingsPage());
         _pages.Controls.Add(BuildTroubleshootingPage());
+        _pages.Controls.Add(BuildGeneralPage());
         _pages.Controls.Add(BuildAboutPage());
         BuildNav();
         Controls.Add(_pages);
@@ -92,6 +93,7 @@ internal sealed partial class MainForm : Form
         building.Dispose();
 
         _statusNav.Checked = true;
+        ShowDrives();
         FormClosing += (_, e) =>
         {
             if (!_exiting && e.CloseReason == CloseReason.UserClosing)
@@ -108,26 +110,18 @@ internal sealed partial class MainForm : Form
     {
         _nav.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        // The drive at the top, as Settings shows the account.
-        var drive = new TableLayoutPanel
+        // The drives at the top, as Settings shows the account; the pages of
+        // the chosen one; and the app's own.
+        Control[] rows = [_drives, _belowDrives, _statusNav, _settingsNav, _troubleshootingNav, new NavLine(), _generalNav, _aboutNav];
+        _drives.Picked += drive => BeginInvoke(() =>
         {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 2,
-            Margin = new Padding(6, 0, 0, 18),
-        };
-        drive.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        drive.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        drive.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        drive.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        drive.Controls.Add(_driveIcon, 0, 0);
-        drive.SetRowSpan(_driveIcon, 2);
-        drive.Controls.Add(_driveName, 1, 0);
-        drive.Controls.Add(_driveRemote, 1, 1);
-
-        Control[] rows = [drive, .. NavItems];
+            // Not while the focus still moves to it: a question may come
+            // first. Also the chosen one, clicked again to go back to it.
+            if (_app.Drives.Contains(drive) && Choose(drive) && (_generalNav.Checked || _aboutNav.Checked))
+            {
+                ShowStatusPage(); // these say nothing of a drive
+            }
+        });
         _nav.RowCount = rows.Length + 1;
         foreach (var row in rows)
         {
@@ -144,9 +138,28 @@ internal sealed partial class MainForm : Form
     }
 
     /// <summary>The pages in the navigation pane, in its order.</summary>
-    private NavItem[] NavItems => [_statusNav, _settingsNav, _troubleshootingNav, _aboutNav];
+    private NavItem[] NavItems => [_statusNav, _settingsNav, _troubleshootingNav, _generalNav, _aboutNav];
 
-    private Panel[] Pages => [_statusPage, _settingsPage, _troubleshootingPage, _aboutPage];
+    private Panel[] Pages => [_statusPage, _settingsPage, _troubleshootingPage, _generalPage, _aboutPage];
+
+    /// <summary>A line between the parts of the navigation pane.</summary>
+    private sealed class NavLine : Control
+    {
+        public NavLine()
+        {
+            Dock = DockStyle.Top;
+            Height = 13;
+            Margin = Padding.Empty;
+            TabStop = false;
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using var line = new Pen(Theme.CardBorder);
+            e.Graphics.DrawLine(line, 0, Height / 2, Width, Height / 2);
+        }
+    }
 
     private void ShowPage()
     {
@@ -184,9 +197,7 @@ internal sealed partial class MainForm : Form
 
         glyphs?.Dispose();
 
-        // Wide enough for the longest page name, and for a remote's name.
-        var items = NavItems.Max(i => i.GetPreferredSize(Size.Empty).Width);
-        _nav.Width = Math.Max(items, Font.Height * 10) + _nav.Padding.Horizontal;
+        FitNavigation();
 
         // Measured in this screen's pixels, so after the window scaled what it holds.
         foreach (var page in Pages)
@@ -195,9 +206,9 @@ internal sealed partial class MainForm : Form
         }
 
         _indicator = null; // drawn again at the new size
-        if (_snapshot is not null)
+        if (Drive.Latest is { } latest)
         {
-            ShowIndicator(_snapshot);
+            ShowIndicator(latest);
         }
 
         using (var icon = AppIcon.Load(Square(48)))
@@ -270,7 +281,7 @@ internal sealed partial class MainForm : Form
     /// <summary>
     /// As big as the pages want, in this screen's pixels: the navigation pane
     /// beside a page 40 lines of text wide (640 pixels at 100%), as tall as
-    /// the Settings page; never more than nine tenths of the screen, never
+    /// the taller of the pages with fields; never more than nine tenths of the screen, never
     /// less than what keeps every page usable. Centred on the screen.
     /// </summary>
     private void FitToScreen()
@@ -302,30 +313,139 @@ internal sealed partial class MainForm : Form
 
     public void ShowTroubleshootingPage() => _troubleshootingNav.Checked = true;
 
-    /// <summary>Marks a start, stop or save in progress (or none).</summary>
-    public void ShowBusy(string? what)
+    public void ShowGeneralPage() => _generalNav.Checked = true;
+
+    /// <summary>The drive that the Status, Settings and Troubleshooting pages are about.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public IDrive Drive { get; private set; }
+
+    /// <summary>Another drive was chosen: its files are asked for.</summary>
+    public event Action? DriveChosen;
+
+    /// <summary>To a drive and a page, when given.</summary>
+    public void Go(IDrive? drive, WindowPage? page)
     {
-        _busy = what;
-        UseWaitCursor = what is not null;
-        if (_snapshot is not null)
+        if (drive is not null && _app.Drives.Contains(drive) && !Choose(drive))
         {
-            ShowSnapshot(_snapshot);
+            return;
+        }
+
+        if (page is { } to)
+        {
+            (to == WindowPage.Settings ? _settingsNav : _statusNav).Checked = true;
         }
     }
 
-    public void ShowSnapshot(DriveSnapshot snapshot)
+    /// <summary>Shows another drive, unless the user would rather keep what they typed for this one.</summary>
+    private bool Choose(IDrive drive)
+    {
+        if (drive == Drive)
+        {
+            return true;
+        }
+
+        if (Edited && !_app.Ask(
+                "Unsaved changes",
+                $"What you changed in the settings of {Drive.Name} is not saved. Show {drive.Name} and discard the changes?"))
+        {
+            _drives.FocusChosen();
+            return false;
+        }
+
+        Turn(drive);
+        return true;
+    }
+
+    private void Turn(IDrive drive)
     {
         using var batch = Theme.OneLayout(this);
-        _snapshot = snapshot;
-        var remote = snapshot.Settings.HasRemote || snapshot.Status is not null ? snapshot.Remote : null;
-        _driveRemote.Text = remote is not null ? Shortened(remote) : snapshot.NotSetUp ? "Not set up" : "Settings problem";
-        _tips.SetToolTip(_driveRemote, remote);
-        ShowIndicator(snapshot);
-        ShowStatus(snapshot);
-        ShowTroubleshooting(snapshot);
-        ShowAbout(snapshot);
-        ShowSettingsState(snapshot);
+        Drive = drive;
+        _drives.Chosen = drive;
+
+        // Nothing of the one before stays.
+        _loaded = null;
+        _driveSave.Clear();
+        _describeSoon.Stop();
+        _remoteDetails.Text = "";
+        _shownActivity = (-1, default);
+        ShowTransfers(null);
+        ShowChosen();
+        DriveChosen?.Invoke();
     }
+
+    /// <summary>Lists the drives there are now, and shows the one chosen as it is.</summary>
+    public void ShowDrives()
+    {
+        using var batch = Theme.OneLayout(this);
+        _drives.Show(_app.Drives);
+        FitNavigation();
+        _belowDrives.Visible = _app.Drives.Count > 1;
+        _drives.Margin = new Padding(0, 0, 0, _app.Drives.Count > 1 ? 0 : LogicalToDeviceUnits(8));
+        if (_app.Drives.Contains(Drive))
+        {
+            _drives.Chosen = Drive;
+            ShowChosen();
+        }
+        else
+        {
+            Turn(_app.Drives[0]);
+        }
+    }
+
+    /// <summary>Wide enough for the longest page name, and for a remote's name; beside a scroll bar too.</summary>
+    private void FitNavigation()
+    {
+        _drives.Fit();
+        var items = NavItems.Max(i => i.GetPreferredSize(Size.Empty).Width);
+        var scrollBar = _app.Drives.Count > DriveRows.Most ? SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi) : 0;
+        _nav.Width = Math.Max(items, (Font.Height * 10) + scrollBar) + _nav.Padding.Horizontal;
+    }
+
+    /// <summary>Shows a drive as it is now.</summary>
+    public void ShowDrive(IDrive drive)
+    {
+        using var batch = Theme.OneLayout(this);
+        _drives.Show(drive);
+        if (drive == Drive)
+        {
+            ShowChosen();
+        }
+        else
+        {
+            ShowIdle();
+        }
+    }
+
+    private void ShowChosen()
+    {
+        UseWaitCursor = Drive.Doing is not null;
+        if (Drive.Latest is { } snapshot)
+        {
+            ShowIndicator(snapshot);
+            ShowStatus(snapshot);
+            ShowTroubleshooting(snapshot);
+            ShowAbout(snapshot);
+            ShowSettingsState(snapshot);
+            ShowGeneral();
+        }
+
+        ShowIdle();
+    }
+
+    /// <summary>Nothing is under way with any drive: what concerns all of them can be done.</summary>
+    private bool AllIdle => _app.Drives.All(drive => drive.Idle);
+
+    private void ShowIdle()
+    {
+        _installUpdate.Enabled = _updateNow.Enabled = AllIdle;
+        ShowRcloneButtons();
+    }
+
+    private static string RemoteOf(IDrive drive) =>
+        drive.Latest is { } latest && (latest.Settings.HasRemote || latest.Status is not null) ? latest.Remote
+        : drive.Settings.HasRemote ? drive.Settings.Remote.Value
+        : drive.Latest is { NotSetUp: false } ? "Settings problem"
+        : "Not set up";
 
     /// <summary>A long remote by its name and the last folder of its path: "photos:…/edited".</summary>
     private static string Shortened(string remote)
@@ -341,7 +461,7 @@ internal sealed partial class MainForm : Form
         return $"{remote[..(colon + 1)]}…/{last}";
     }
 
-    /// <summary>The notification area icon's picture, in the navigation pane and on the Status page.</summary>
+    /// <summary>The drive's state as the notification area icon's picture, on the Status page.</summary>
     private void ShowIndicator(DriveSnapshot snapshot)
     {
         var indicator = snapshot.Indicator;
@@ -351,7 +471,6 @@ internal sealed partial class MainForm : Form
         }
 
         _indicator = indicator;
-        _driveIcon.Image = Swap(_driveIcon.Image, TrayIcons.Draw(indicator, Square(32)));
         _heroIcon.Image = Swap(_heroIcon.Image, TrayIcons.Draw(indicator, Square(48)));
     }
 
@@ -364,12 +483,6 @@ internal sealed partial class MainForm : Form
     {
         Theme.FollowColorMode(this);
         _updateBar.BackColor = UpdateBarColor;
-
-        // A tooltip's window takes its look when made, as a control's does.
-        var remote = _tips.GetToolTip(_driveRemote);
-        _tips.Dispose();
-        _tips = new ToolTip();
-        _tips.SetToolTip(_driveRemote, remote);
     }
 
     /// <summary>Closes for real: the app is exiting.</summary>
@@ -423,7 +536,7 @@ internal sealed partial class MainForm : Form
 
     private static string SourceText(string? source) => source switch
     {
-        nameof(RcloneSource.Chosen) => "chosen in Settings",
+        nameof(RcloneSource.Chosen) => "chosen on the General page",
         nameof(RcloneSource.Path) => "found on PATH",
         nameof(RcloneSource.Downloaded) => "downloaded from rclone.org",
         _ => "found",

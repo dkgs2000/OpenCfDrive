@@ -111,7 +111,10 @@ them:
 With `OPENCFDRIVE_ROOT` or `OPENCFDRIVE_REMOTE` set there is one drive, the
 first, and `MoreDrives` is ignored. A drive whose folder or remote is that of
 one before it, inside it or around it is not run (`DriveOverlap`): what is moved
-from one to the other could be deleted.
+from one to the other could be deleted. The app follows the file: a drive
+added there shows at once, stopped until you press **Start syncing** or start
+the app again. Stop a drive before you take it out: the app no longer knows of it
+after that.
 
 `OPENCFDRIVE_SETTINGS` points both the app and the service at another
 settings file.

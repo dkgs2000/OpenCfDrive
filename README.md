@@ -65,7 +65,7 @@ You need **64-bit Windows 10 (version 2004 or later) or Windows 11**.
    ```
 
    Don't have rclone? Press **Download rclone from rclone.org** on
-   OpenCfDrive's Settings page instead.
+   OpenCfDrive's General page instead.
 3. **Pick the remote.** On OpenCfDrive's **Settings** page, choose your remote,
    for example `myremote:` or `myremote:backup`, and press **Save**.
 
