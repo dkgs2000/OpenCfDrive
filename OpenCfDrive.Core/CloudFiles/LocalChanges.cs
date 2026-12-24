@@ -243,14 +243,19 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     /// the server would delete them, and before what is reported of them next.
     /// </summary>
     /// <param name="folder">The folder deleted: what was in it by the reports is looked for.</param>
-    /// <param name="sentIn">What the server has in a folder already, with file ids, by the path it has here.</param>
+    /// <param name="sentIn">
+    /// What the server has in a folder already, with file ids, by the path it
+    /// has here. Null when that is another folder's, which had the name before:
+    /// what left that one is reported, so only what was reported last in the
+    /// folder is looked for.
+    /// </param>
     /// <param name="find">Where the item with an id is now.</param>
     /// <param name="isInNewFolder">Whether the folder a path is in is not synced yet.</param>
     public static List<MovedItem> MovedWithFolders(
-        IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>> sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
+        IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>>? sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
     {
         var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
-        var sent = UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
+        var sent = sentIn is not null && UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
 
         // Nothing was moved into it or out of it: so for nearly all that is deleted, and thousands of changes can be waiting.
         bool Concerns(LocalChange step, string path) => IsUnder(path, folder) || (IsFolder(step) && IsAtOrUnder(folder, path));
@@ -259,7 +264,11 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             return [];
         }
 
-        int In(List<string> places) => places.FindLastIndex(place => IsUnder(place, folder));
+        int In(List<string> places)
+        {
+            var at = places.FindLastIndex(place => IsUnder(place, folder));
+            return sentIn is null && at < places.Count - 1 ? -1 : at;
+        }
 
         // Folders before what is in them, which goes with them.
         var moved = new List<MovedItem>();

@@ -225,6 +225,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q a\N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move /y 5.txt b\N\4.txt & move b\N a", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=5 b/3.txt=3")]
     [InlineData(@"md b\N & move c\4.txt b\N & move /y 5.txt b\N\4.txt & ren b\N\4.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/6.txt=5")]
+    [InlineData(@"md N & move c\4.txt N & rd /s /q c & ren N M", "M/4.txt=4 a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
+    [InlineData(@"md N & move c\4.txt N & rd /s /q c & move N b", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/4.txt=4 5.txt=5")]
     [InlineData(@"ren b z & md b & move c\4.txt b & move b a", "a/1.txt=1 a/sub/2.txt=2 a/b/4.txt=4 z/3.txt=3 5.txt=5")]
     [InlineData(@"move c\4.txt b & move /y 5.txt b\4.txt & ren b\4.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/6.txt=5")]
     public async Task ANewFolderMoved_BeforeItWasSent_TakesWhatWasMovedIntoItAlong(string commands, string files)

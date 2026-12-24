@@ -1992,9 +1992,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>Before the delete of a folder is recorded: what went elsewhere with a new folder in it was moved, not deleted.</summary>
-    private void RecordMovedWithFolders(string localFolder, bool withSent = true) =>
+    private void RecordMovedWithFolders(string localFolder, bool isNameOfAnother = false) =>
         LocalChanges.MovedWithFolders(
-            _changes.Pending(), localFolder, folder => withSent ? _store.GetWithFileIdIn(ServerPathFor(folder)) : [], id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
+            _changes.Pending(), localFolder, isNameOfAnother ? null : folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
             .ForEach(RecordMoved);
 
     private void RecordMoved(MovedItem? item)
@@ -4120,9 +4120,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // and reports a move to another folder as a rename. The watcher sees
             // that same move as delete-old + create-new. It only matters for
             // what is no placeholder yet. That can be a new folder with the name
-            // one had that is elsewhere by now: the store's rows are that one's.
+            // of one that was deleted or moved.
             var isPlaceholder = record is { IsPlaceholder: true };
-            RecordMovedWithFolders(localPath, withSent: !isPlaceholder);
+            RecordMovedWithFolders(localPath, isNameOfAnother: isPlaceholder);
             if (isPlaceholder)
             {
                 return;
