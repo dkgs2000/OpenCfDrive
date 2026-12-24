@@ -627,6 +627,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
+        _changes.LoadJournal(); // before anything new is reported, which comes after it
         _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
         _keptVersions.Clear();
 
@@ -1214,7 +1215,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Starts what runs beside the drive once it is connected and watched, as
     /// Nextcloud does on start: the deletes and renames the journal kept, and
     /// what changed here while the service was not running, go with the first
-    /// run, which starts now; then a full run every interval.
+    /// run, which starts once the drive was looked at; then a full run every
+    /// interval.
     /// </summary>
     public void StartBackgroundSync()
     {
@@ -1223,8 +1225,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _changes.LoadJournal();
-        _lookedAtStart = Task.Run(() =>
+        _ = Task.Run(() =>
         {
             try
             {
@@ -1242,6 +1243,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             // Whatever happened above, the drive syncs.
+            _lookedAtStart.TrySetResult();
             _scheduler?.Start();
         });
     }
@@ -1324,9 +1326,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
-        // One asked for meanwhile ("sync now") would bring back under its old
-        // name what the look is about to find renamed.
-        await _lookedAtStart.ConfigureAwait(false);
+        // One asked for before ("sync now", or a change made here) would bring
+        // back under its old name what the look is about to find renamed.
+        await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         LookAtWholeDriveIfDue(full);
 
         // Windows does not report the mark of the top folder itself.
@@ -2294,7 +2296,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task<bool> LookAtNowAsync(string directory, bool leaveToWindows, CancellationToken cancellationToken)
     {
-        await _lookedAtStart.ConfigureAwait(false); // as a run does
+        await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false); // as a run does
         if (_server is not { IsOnline: true } server)
         {
             _server?.CheckNow();
@@ -4782,8 +4784,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
 
-    /// <summary>The look at the whole drive when the service starts.</summary>
-    private Task _lookedAtStart = Task.CompletedTask;
+    /// <summary>The look at the whole drive when the service starts is over.</summary>
+    private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// New folders that look gave their conflict name: the watcher tells of
@@ -4892,9 +4894,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <returns>How many; null when one was given its conflict name: the drive is to be read again.</returns>
     private int? DiscoverRenames(IEnumerable<string> localPaths)
     {
-        // What the server is yet to be told of from before, but for what Windows refused.
-        var before = _changes.Pending().Where(c => c.BeforeStart).ToList();
-        var plan = LocalChangePlanner.Plan(before, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
+        // What the server is yet to be told of, but for what Windows refused.
+        var waiting = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var plan = LocalChangePlanner.Plan(waiting, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
         var refused = plan.Dropped.Where(d => d.Reason is not null).SelectMany(d => d.Changes).Concat(plan.Later).ToHashSet();
 
         var (renames, taken) = UnreportedRenames.Find(
@@ -4902,7 +4904,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 .Select(path => (Path: path, Row: _placeholders.ServerPathOf(path) is { } known ? _store.GetByRemotePath(known) : null))
                 .Where(item => item.Row is not null)
                 .Select(item => new UnreportedRenames.Item(item.Path, item.Row!)),
-            before.Where(c => !refused.Contains(c)).ToList(),
+            waiting.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
         if (taken is not null && !_changes.WasReportedAt(taken))
@@ -4921,7 +4923,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var leftOut = _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
         if ((taken ?? leftOut.FirstOrDefault()?.To) is { } name)
         {
-            ReportProblem($"Something was renamed or moved while OpenCfDrive was not running, and its name was used again since ('{RelativeOf(name)}'): the server still has it under its old name.");
+            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', keeps its old name on the server: something there was renamed or deleted again before that was found.");
         }
 
         return renames.Count - leftOut.Count;

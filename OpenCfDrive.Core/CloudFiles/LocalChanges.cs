@@ -186,18 +186,13 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         written.ForEach(Changed);
     }
 
-    /// <summary>The deletes and renames the journal kept from before the service started.</summary>
+    /// <summary>The deletes and renames the journal kept from before the service started; asked for once, before any new one is recorded.</summary>
     public void LoadJournal()
     {
         foreach (var row in store.GetPendingChanges())
         {
             lock (_gate)
             {
-                if (_changes.Any(c => c.JournalId == row.Id))
-                {
-                    continue;
-                }
-
                 var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
                 _changes.Add(new LocalChange(
                     ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),

@@ -140,6 +140,33 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     }
 
     /// <summary>
+    /// Something done once the drive can be used, but before what was done
+    /// earlier was found or sent, comes after that: b was deleted offline, and
+    /// is made again while the service is stopped. What is told of it then is
+    /// no rename to find.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(@"move a\sub\2.txt b", "a/1.txt=1 b/2.txt=2 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z", "z/1.txt=1 z/sub/2.txt=2 c/4.txt=4 5.txt=5")]
+    [InlineData(@"rd b & ren c b", "a/1.txt=1 a/sub/2.txt=2 b/4.txt=4 5.txt=5")]
+    public async Task WhatIsDone_BeforeTheSyncStarts_ComesAfterWhatWasDoneEarlier(string commands, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.Equal("", In(drive, "rd /s /q b"));
+        await SyncAsync(drive);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, "md b"));
+
+        server.ComeBack();
+        await drive.StartAsync(connected: () => Assert.Equal("", In(drive, commands)));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.DoesNotContain(drive.Problems, p => p.Contains("while OpenCfDrive was not running", StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// Another item that says it is one the drive still has at its own place
     /// (its server path was not brought up to date) is no rename of it.
     /// </summary>

@@ -2165,7 +2165,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         public string PathOf(string name) => Path.Combine(Root, name);
 
         /// <param name="started">Waited for before the first run that is asked for here.</param>
-        public async Task StartAsync(Task? started = null)
+        /// <param name="connected">Done once the drive can be used, before the sync starts.</param>
+        public async Task StartAsync(Task? started = null, Action? connected = null)
         {
             Directory.CreateDirectory(_folder);
             Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time, reads: Reads);
@@ -2176,6 +2177,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             };
             var status = await Engine.InitializeAsync().WaitAsync(Timeout);
             Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
+            connected?.Invoke();
             Engine.StartWatcher();
             Engine.StartBackgroundSync();
 

@@ -355,8 +355,8 @@ The invariants below spell out how.
   meanwhile (which is still on the server), a folder that something with its
   name was moved into. A rename that changes only upper and lower case is
   not found, and one is left out if something was deleted or renamed at its
-  names since the start, before it was found, and so is what can only be renamed
-  after it; the user is told.
+  names, above or below them since the start, before it was found, and so is what
+  can only be renamed after it; the user is told.
 - **New folders, empty ones too, are created on the server**
   (`operations/mkdir`) by the run after they are made, so Explorer's "New
   folder" renamed right away reaches the server under the name that stays. A
