@@ -80,7 +80,8 @@ public static class UnreportedRenames
 
             renames.Add(new Rename(from, path, row));
             steps.Add((from, path));
-            for (var i = 0; i < places.Count; i++)
+            places[moved[next]] = path;
+            for (var i = 0; row.IsDirectory && i < places.Count; i++)
             {
                 places[i] = After(places[i], (from, path));
             }
