@@ -136,6 +136,11 @@ public sealed class ServiceControlTests
     [Fact]
     public async Task ManyRequests_AreAllAnswered()
     {
+        // The service and its clients are one process only here, and each client
+        // that waits to connect holds a thread: the service needs one as well.
+        ThreadPool.GetMinThreads(out var threads, out var ports);
+        ThreadPool.SetMinThreads(Math.Max(threads, 32), ports);
+
         var root = UniqueRoot();
         await using var server = new ServiceControlServer(ServiceControl.PipeName(root), () => SampleStatus(root), () => { });
         server.Start();
