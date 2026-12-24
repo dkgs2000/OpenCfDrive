@@ -1639,7 +1639,9 @@ public sealed class SyncRootConnection : IDisposable
     /// acknowledgement lets it happen, with the item's state from before it.
     /// A move out of the drive (the Recycle Bin, another folder) is a delete
     /// for the server, not a move to some outside path; Windows downloads the
-    /// item's data to take along first, which the run waits for.
+    /// item's data to take along first, which the run waits for. Into another
+    /// drive, or another client's, is out of this one too, though Windows says
+    /// "in scope" of any sync root.
     /// </summary>
     private void OnNotifyRename(IntPtr callbackInfoPtr, IntPtr callbackParametersPtr)
     {
@@ -1663,7 +1665,7 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             if ((parameters.RenameFlags & CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE) == 0 ||
-                string.IsNullOrEmpty(targetLocal))
+                !LocalChanges.IsUnder(targetLocal, _syncRootPath))
             {
                 _log?.Invoke($"NOTIFY_RENAME '{remotePath}' moved out of the sync root -> deleted on the server with the next sync run.");
                 _localDelete?.Invoke(sourceFull, remotePath, info.FileId, isDirectory);

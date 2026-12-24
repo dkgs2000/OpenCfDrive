@@ -572,6 +572,14 @@ The invariants below spell out how.
   deleted one is the same file moved, and becomes one server move instead of a
   delete and an upload. A renamed item the server never had is sent under its
   new name.
+- **A file moved into another sync folder is moved out of the drive.** Windows
+  says "target in scope" of a rename when the target is in any sync root:
+  another drive, or OneDrive's folder. Only a target in this drive is a rename;
+  the rest is a delete here. Taken for a rename, the first drive went on to
+  send the file from the other one, to a path outside its remote's folder.
+  Windows downloads what is only online before such a move and leaves ordinary
+  files in the other drive, which sends them as new. With this drive's service
+  stopped, it refuses to move what is only online.
 - **In-sync alone does not prove a file unchanged.** The platform clears
   in-sync on most writes, but not all: an append that starts on a page boundary
   (to a downloaded 4 KiB file, say) leaves it set. So, like other sync clients
