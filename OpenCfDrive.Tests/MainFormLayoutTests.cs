@@ -525,7 +525,7 @@ public sealed class MainFormLayoutTests
     /// The Status page lists the files on their way and the last that ended,
     /// as the window at the icon does; one that is listed as not synced only
     /// there. It has no such list while there are none, or while the service
-    /// does not say. They are asked for only while the page is on screen.
+    /// does not say. The window tells whether the page is on screen.
     /// </summary>
     [Fact]
     public void TheStatusPage_ListsTheFilesOnTheirWay() => Sta.Run(() =>
@@ -554,6 +554,13 @@ public sealed class MainFormLayoutTests
         form.ShowTransfers(transfers with { Active = [transfers.Active[0] with { Bytes = 60_000_000 }, .. transfers.Active.Skip(1)] });
         Assert.Equal(60_000_000, list.Rows.First().Transfer.Bytes);
         Assert.Equal(before, list.Rows.Count());
+
+        // The last one on its way ends: one heading less, and the page stays as it is.
+        var height = list.Height;
+        form.ShowTransfers(new TransferList([], [.. transfers.Active.Select(t => t with { State = TransferState.Done }), .. transfers.Recent]));
+        Assert.Equal(["Recent"], list.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Equal(height, list.Height);
+        form.ShowTransfers(transfers);
 
         form.ShowSnapshot(Samples.App("files not synced").Latest!);
         Assert.DoesNotContain(list.Rows, r => r.Transfer.Path == "Backups/backup.zip");

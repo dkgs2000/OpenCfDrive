@@ -614,8 +614,17 @@ internal sealed class TransferListBox : ListBox
 
     private int HeightOf(Row row) => (Font.Height * 7 / 2) + ExtraHeight(row);
 
-    /// <summary>How high the first <paramref name="count"/> lines are, at the width the list has.</summary>
-    internal int HeightOfLines(int count) => Rows.Take(count).Sum(HeightOf);
+    /// <summary>
+    /// How high the first <paramref name="count"/> lines are, at the width the
+    /// list has. With more lines than that, there is room for both headings of
+    /// the files: the page would jump each time the last one on its way ends.
+    /// </summary>
+    internal int HeightOfLines(int count)
+    {
+        var first = Rows.Take(count).ToList();
+        var headings = first.Count(row => row.Heading is not null);
+        return first.Sum(HeightOf) + (headings == 1 && Items.Count > count ? HeadingHeight : 0);
+    }
 
     /// <summary>Wider or narrower, a problem may take another number of lines.</summary>
     protected override void OnSizeChanged(EventArgs e)

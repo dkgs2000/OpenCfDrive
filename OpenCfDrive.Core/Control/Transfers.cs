@@ -61,8 +61,8 @@ public sealed record TransferList(IReadOnlyList<Transfer> Active, IReadOnlyList<
 
 /// <summary>
 /// Keeps what the drive sends and downloads, file by file, for the app's
-/// window at the notification area: what is on its way, and the last
-/// <see cref="Capacity"/> that ended, as OneDrive's shows them. A file that
+/// window at the notification area and its Status page: what is on its way,
+/// and the last <see cref="Capacity"/> that ended, as OneDrive's shows them. A file that
 /// comes again takes its earlier line's place.
 /// </summary>
 public sealed class TransferLog
