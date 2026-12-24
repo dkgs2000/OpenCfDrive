@@ -119,7 +119,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly LocalChanges _changes;
 
-    /// <summary>Held while a delete or rename is recorded: what goes before it (see <see cref="RecordMoved"/>) is recorded once, and right before.</summary>
+    /// <summary>Held while what was moved with a new folder is looked for and recorded (see <see cref="RecordMoved"/>), with the delete or rename after it: so it is recorded once, and right before.</summary>
     private readonly object _reporting = new();
 
     /// <summary>Changes already logged as kept while offline, by sequence number.</summary>
@@ -1992,9 +1992,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>Before the delete of a folder is recorded: what went elsewhere with a new folder in it was moved, not deleted.</summary>
-    private void RecordMovedWithFolders(string localFolder) =>
+    private void RecordMovedWithFolders(string localFolder, bool withSent = true) =>
         LocalChanges.MovedWithFolders(
-            _changes.Pending(), localFolder, folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
+            _changes.Pending(), localFolder, folder => withSent ? _store.GetWithFileIdIn(ServerPathFor(folder)) : [], id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
             .ForEach(RecordMoved);
 
     private void RecordMoved(MovedItem? item)
@@ -2006,19 +2006,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    /// <summary>Whether a folder above it was made here and is not synced yet.</summary>
-    private bool IsInNewFolder(string localPath)
-    {
-        for (var folder = Path.GetDirectoryName(localPath); folder is not null && LocalChanges.IsUnder(folder, _syncRootPath); folder = Path.GetDirectoryName(folder))
-        {
-            if (!_placeholders.QueryState(folder).IsPlaceholder)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    /// <summary>Whether the folder it is in was made here and is not synced yet. (What is in a synced folder goes with that.)</summary>
+    private bool IsInNewFolder(string localPath) =>
+        Path.GetDirectoryName(localPath) is { } folder && LocalChanges.IsUnder(folder, _syncRootPath) && !_placeholders.QueryState(folder).IsPlaceholder;
 
     /// <summary>
     /// A rename Cloud Files reported, before it happens. A file that has the
@@ -4118,27 +4108,35 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // Directory rows carry a trailing '/', so a folder is handled as one.
         var record = _store.GetByLocalPath(localPath);
-
-        // Cloud Files reports every delete of a placeholder (NOTIFY_DELETE),
-        // and reports a move to another folder as a rename. The watcher sees
-        // that same move as delete-old + create-new. It only matters for
-        // files that are not placeholders yet.
-        if (record is { IsPlaceholder: true })
+        var remotePath = record?.RemotePath ?? RelativeOf(localPath);
+        if (IsServerDelete(remotePath))
         {
             return;
         }
 
-        var remotePath = record?.RemotePath ?? RelativeOf(localPath);
-        if (!IsServerDelete(remotePath))
+        lock (_reporting)
         {
-            lock (_reporting)
+            // Cloud Files reports every delete of a placeholder (NOTIFY_DELETE),
+            // and reports a move to another folder as a rename. The watcher sees
+            // that same move as delete-old + create-new. It only matters for
+            // what is no placeholder yet. That can be a new folder with the name
+            // one had that is elsewhere by now: the store's rows are that one's.
+            var isPlaceholder = record is { IsPlaceholder: true };
+            RecordMovedWithFolders(localPath, withSent: !isPlaceholder);
+            if (isPlaceholder)
             {
-                RecordMovedWithFolders(localPath);
-                _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true);
+                return;
             }
 
-            ClearState(localPath);
+            // One that is there again is another one, or came back: the server
+            // never had it, and what was moved into it stays.
+            if (record is not null || !Path.Exists(localPath))
+            {
+                _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true);
+            }
         }
+
+        ClearState(localPath);
     }
 
     private void RecordWatcherRename(string oldLocalPath, string newLocalPath)

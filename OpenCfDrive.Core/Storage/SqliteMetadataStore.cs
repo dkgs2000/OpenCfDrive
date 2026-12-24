@@ -511,7 +511,8 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// The rows below a directory whose file ids are known. Found by the
-    /// index: asked for each folder that is deleted, and each new file.
+    /// index: asked for each folder deleted, and each file deleted that was
+    /// not sent yet.
     /// </summary>
     public IReadOnlyList<FileRecord> GetWithFileIdIn(string directoryRemotePath)
     {

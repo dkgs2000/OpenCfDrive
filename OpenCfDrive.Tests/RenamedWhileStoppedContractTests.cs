@@ -216,12 +216,17 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q b", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q b & rd c", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & move a\N c", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/N/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & move a\N b", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & move a\N\4.txt c", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & md b\N & echo new>b\N\4.txt", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 b/3.txt=3 b/N/4.txt=new 5.txt=5")]
     [InlineData(@"md b\N & md b\N\S & move c\4.txt b\N\S & echo new>b\N\6.txt & move b\N a", "a/1.txt=1 a/sub/2.txt=2 a/N/S/4.txt=4 a/N/6.txt=new b/3.txt=3 5.txt=5")]
     [InlineData(@"md b\N & move a\1.txt b\N & move b\N c & ren c z", "a/sub/2.txt=2 b/3.txt=3 z/N/1.txt=1 z/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & rd /s /q b\N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
     [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q a\N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move /y 5.txt b\N\4.txt & move b\N a", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=5 b/3.txt=3")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move /y 5.txt b\N\4.txt & ren b\N\4.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/6.txt=5")]
+    [InlineData(@"ren b z & md b & move c\4.txt b & move b a", "a/1.txt=1 a/sub/2.txt=2 a/b/4.txt=4 z/3.txt=3 5.txt=5")]
+    [InlineData(@"move c\4.txt b & move /y 5.txt b\4.txt & ren b\4.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/6.txt=5")]
     public async Task ANewFolderMoved_BeforeItWasSent_TakesWhatWasMovedIntoItAlong(string commands, string files)
     {
         using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
@@ -300,6 +305,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"md b\N & move 5.txt b\N & (ren b d <b\3.txt) & move b\N\5.txt a & rd /s /q b", "a/1.txt=1 a/5.txt=5 a/sub/2.txt=2 c/4.txt=4")]
     [InlineData(@"md b\N & move 5.txt b\N & (move /y b\N\5.txt b\3.txt <b\3.txt) & move b\N a", "a/1.txt=1 a/N/5.txt=5 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4")]
     [InlineData(@"md b\N & move 5.txt b\N & (move /y b\N\5.txt b\3.txt <b\3.txt) & ren b\3.txt 6.txt & move b\N\5.txt b\3.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=5 b/6.txt=3 c/4.txt=4")]
+    [InlineData(@"(move /y c\4.txt b\3.txt <b\3.txt) & move c b & md N & move b\c N", "N/c/4.txt=4 a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
+    [InlineData(@"ren b z & md N & move z\3.txt N & (move /y N\3.txt c\4.txt <c\4.txt) & rd z", "N/3.txt=3 a/1.txt=1 a/sub/2.txt=2 c/4.txt=4 5.txt=5")]
     [InlineData(@"md b\N & move a\sub b\N & rd b\N\sub & move b\N c", "a/1.txt=1 b/3.txt=3 c/4.txt=4 c/N/sub/2.txt=2 5.txt=5")]
     public async Task WhatWindowsRefused_WasNotMade(string commands, string files)
     {

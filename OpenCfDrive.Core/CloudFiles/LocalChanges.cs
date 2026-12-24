@@ -245,22 +245,32 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     /// <param name="folder">The folder deleted: what was in it by the reports is looked for.</param>
     /// <param name="sentIn">What the server has in a folder already, with file ids, by the path it has here.</param>
     /// <param name="find">Where the item with an id is now.</param>
-    /// <param name="isInNewFolder">Whether a folder above a path is not synced yet.</param>
+    /// <param name="isInNewFolder">Whether the folder a path is in is not synced yet.</param>
     public static List<MovedItem> MovedWithFolders(
         IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>> sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
     {
         var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
-        var before = UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder);
+        var sent = UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
 
-        string? In(List<string> places) => places.LastOrDefault(place => IsUnder(place, folder));
+        // Nothing was moved into it or out of it: so for nearly all that is deleted, and thousands of changes can be waiting.
+        bool Concerns(LocalChange step, string path) => IsUnder(path, folder) || (IsFolder(step) && IsAtOrUnder(folder, path));
+        if (sent.Count == 0 && !steps.Any(c => c.NewLocalPath is { } to && (Concerns(c, c.LocalPath) || Concerns(c, to))))
+        {
+            return [];
+        }
+
+        int In(List<string> places) => places.FindLastIndex(place => IsUnder(place, folder));
 
         // Folders before what is in them, which goes with them.
         var moved = new List<MovedItem>();
-        foreach (var (fileId, (remotePath, places)) in Follow(steps, before is null ? [] : sentIn(before))
-                     .Where(i => In(i.Value.Places) is not null).OrderBy(i => In(i.Value.Places), StringComparer.OrdinalIgnoreCase))
+        foreach (var (fileId, (remotePath, places)) in Follow(steps, sent)
+                     .Where(i => In(i.Value.Places) >= 0).OrderBy(i => i.Value.Places[In(i.Value.Places)], StringComparer.OrdinalIgnoreCase))
         {
-            var from = moved.Aggregate(In(places)!, (path, other) => IsUnder(path, other.From) ? other.To + path[other.From.Length..] : path);
-            if (find(fileId) is { } now && !Same(places[^1], now) && !Same(from, now) && isInNewFolder(now))
+            var last = In(places);
+            var from = moved.Aggregate(places[last], (path, other) => IsUnder(path, other.From) ? other.To + path[other.From.Length..] : path);
+
+            // Not if it was reported there since: what was reported after that, Windows refused.
+            if (find(fileId) is { } now && !places.Skip(last + 1).Any(place => Same(place, now)) && !Same(from, now) && isInNewFolder(now))
             {
                 moved.Add(new MovedItem(from, now, remotePath, fileId));
             }
@@ -299,8 +309,8 @@ public sealed class LocalChanges(SqliteMetadataStore store)
                 continue;
             }
 
-            // What is in a folder goes with it. (One without an id may be a new folder.)
-            if (step.IsDirectory || step.FileId == 0)
+            // What is in a folder goes with it.
+            if (IsFolder(step))
             {
                 foreach (var (_, places) in items.Values)
                 {
@@ -322,7 +332,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
 
         return items;
 
-        // Each once: a folder can be renamed to and fro many times.
+        // Each once: a folder can be renamed back and forth many times.
         static void AddPlace(List<string> places, string place, bool isLast)
         {
             if (isLast)
@@ -336,6 +346,9 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             }
         }
     }
+
+    /// <summary>It is of a folder, or may be: one without an id can be of a new one.</summary>
+    private static bool IsFolder(LocalChange change) => change.IsDirectory || change.FileId == 0;
 
     /// <summary>
     /// A delete or rename of the item, or of a folder above it, is waiting for
