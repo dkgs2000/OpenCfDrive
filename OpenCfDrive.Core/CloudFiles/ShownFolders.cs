@@ -21,13 +21,6 @@ internal sealed class ShownFolders : IAsyncDisposable
     /// <summary>A folder opened or gone to is not looked at again within this time.</summary>
     internal static readonly TimeSpan OpenedAgain = TimeSpan.FromSeconds(10);
 
-    /// <summary>
-    /// One that is refreshed within this time is looked at once it is over:
-    /// holding F5 down is not a request each time, and what was added on the
-    /// server since the last look is still found.
-    /// </summary>
-    internal static readonly TimeSpan RefreshedAgain = TimeSpan.FromSeconds(2);
-
     /// <summary>One that stays open waits this many times as long as its last look took...</summary>
     internal const int LooksApart = 10;
 
@@ -41,13 +34,11 @@ internal sealed class ShownFolders : IAsyncDisposable
     private readonly Action<string>? _log;
     private readonly TimeProvider _time;
     private readonly ITimer _timer;
-    private readonly ITimer _refreshTimer;
     private readonly CancellationTokenSource _stopping = new();
 
     private readonly object _gate = new();
     private readonly List<Asked> _asked = [];
     private readonly List<Asked> _waiting = [];
-    private readonly List<(string Directory, DateTimeOffset At)> _refreshed = [];
     private readonly Dictionary<string, (DateTimeOffset At, TimeSpan Took)> _listed = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>When each was last looked at because the uploads to it were over.</summary>
     private readonly Dictionary<string, DateTimeOffset> _uploadsOver = new(StringComparer.OrdinalIgnoreCase);
@@ -73,7 +64,6 @@ internal sealed class ShownFolders : IAsyncDisposable
         (_windows, _directoryOf, _look, _interval, _log) = (windows, directoryOf, look, interval, log);
         _time = time ?? TimeProvider.System;
         _timer = _time.CreateTimer(_ => Find(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        _refreshTimer = _time.CreateTimer(_ => AskRefreshed(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _windows.Shown += OnShown;
     }
 
@@ -232,35 +222,10 @@ internal sealed class ShownFolders : IAsyncDisposable
     {
         lock (_gate)
         {
-            var now = _time.GetUtcNow();
-            var age = _listed.TryGetValue(directory, out var last) ? now - last.At : TimeSpan.MaxValue;
-            if (age >= (refreshed ? RefreshedAgain : OpenedAgain))
+            if (refreshed || !_listed.TryGetValue(directory, out var last) || _time.GetUtcNow() - last.At >= OpenedAgain)
             {
-                Ask(directory, read: read);
+                Ask(directory, read);
             }
-            else if (refreshed && !_stopping.IsCancellationRequested)
-            {
-                _refreshed.RemoveAll(other => Same(other.Directory, directory));
-                _refreshed.Add((directory, now));
-                if (_refreshed.Count == 1)
-                {
-                    _refreshTimer.Change(age > TimeSpan.Zero ? RefreshedAgain - age : RefreshedAgain, Timeout.InfiniteTimeSpan);
-                }
-            }
-        }
-    }
-
-    /// <summary>The folders refreshed too soon after their last look have their turn, but for one listed since.</summary>
-    private void AskRefreshed()
-    {
-        lock (_gate)
-        {
-            foreach (var (directory, at) in _refreshed)
-            {
-                Ask(directory, at);
-            }
-
-            _refreshed.Clear();
         }
     }
 
@@ -287,7 +252,7 @@ internal sealed class ShownFolders : IAsyncDisposable
 
     private static TimeSpan Apart(TimeSpan took) => took < LongestApart / LooksApart ? took * LooksApart : LongestApart;
 
-    private void Ask(string directory, DateTimeOffset? at = null, bool read = false)
+    private void Ask(string directory, bool read = false)
     {
         lock (_gate)
         {
@@ -298,7 +263,7 @@ internal sealed class ShownFolders : IAsyncDisposable
             _asked.RemoveAll(asked => Same(asked.Directory, directory));
             _asked.Add(new(
                 directory,
-                waited ? DateTimeOffset.MaxValue : at ?? _time.GetUtcNow(),
+                waited ? DateTimeOffset.MaxValue : _time.GetUtcNow(),
                 ByWindow: !read || waited || before.ByWindow,
                 ByProgram: read || before.ByProgram));
             LookSoon();
@@ -413,7 +378,6 @@ internal sealed class ShownFolders : IAsyncDisposable
 
         // Not waited for: the timer may be asking Explorer, which may hang.
         _timer.Dispose();
-        _refreshTimer.Dispose();
         _windows.Dispose();
     }
 }

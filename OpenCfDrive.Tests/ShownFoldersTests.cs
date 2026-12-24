@@ -197,13 +197,9 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt();
     }
 
-    /// <summary>
-    /// F5 just after a look, as after opening the folder or by the interval:
-    /// what was added in between is found at the end of the two seconds, with
-    /// one look for however many times it was pressed.
-    /// </summary>
+    /// <summary>F5 just after a look: something may have been added in between. Held down, it is one look after the other, and one more at the end.</summary>
     [Fact]
-    public void RefreshedJustAfterALook_ItIsLookedAtTwoSecondsAfterThat()
+    public void RefreshedJustAfterALook_ItIsLookedAtAgain()
     {
         _windows.Open(At("a"));
         Look("a").SetResult(true);
@@ -211,34 +207,33 @@ public sealed class ShownFoldersTests : IAsyncLifetime
 
         _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
         _windows.Refresh(At("a"));
-        Assert.Equal(TimeSpan.FromSeconds(1.5), _windows.Time.DueInFor(1));
-        _windows.Time.Pass(TimeSpan.FromSeconds(1));
-        _windows.Refresh(At("a"));
-        OnlyAMarkerIsLookedAt();
+        var look = Look("a");
+        for (var i = 0; i < 3; i++)
+        {
+            _windows.Time.Pass(TimeSpan.FromSeconds(0.1));
+            _windows.Refresh(At("a"));
+        }
 
-        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
-        _windows.Time.Fire(1);
+        look.SetResult(true);
         Look("a").SetResult(true);
         OnlyAMarkerIsLookedAt();
-        Assert.Null(_windows.Time.DueInFor(1));
     }
 
     [Fact]
-    public void RefreshedJustAfterALook_ThenListedByARun_ItNeedsNoLook()
+    public void ListedByARun_WhileItWaitsForItsTurn_ItNeedsNoLook()
     {
-        _windows.Open(At("a"));
-        Look("a").SetResult(true);
-        OnlyAMarkerIsLookedAt();
-
-        _windows.Refresh(At("a"));
-        _windows.Time.Pass(ShownFolders.RefreshedAgain);
+        _windows.Open(At("under way"));
+        var underWay = Look("under way");
+        _windows.Open(At("b"));
+        _windows.Open(At("a")); // before b, as the one opened last
         _shown.Listed("a", TimeSpan.Zero);
-        _windows.Time.Fire(1);
+        underWay.SetResult(true);
+        Look("b").SetResult(true);
         OnlyAMarkerIsLookedAt();
     }
 
     [Fact]
-    public void OpenedAgain_ItIsLookedAtAfterTenSeconds_AndRefreshedAfterTwo()
+    public void OpenedAgain_ItIsLookedAtAfterTenSeconds_AndRefreshedAtOnce()
     {
         _windows.Open(At("a"));
         Look("a").SetResult(true);
@@ -286,26 +281,6 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         _windows.Time.Pass(TimeSpan.FromSeconds(2));
         _shown.UploadsOver(At("a"));
         look.SetResult(true);
-        Look("a").SetResult(true);
-        OnlyAMarkerIsLookedAt();
-    }
-
-    /// <summary>A program that saves one file after the other: one look for those of two seconds.</summary>
-    [Fact]
-    public void UploadsOverJustAfterALook_ItIsLookedAtTwoSecondsAfterThat()
-    {
-        _windows.Open(At("a"));
-        Look("a").SetResult(true);
-        OnlyAMarkerIsLookedAt();
-
-        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
-        _shown.UploadsOver(At("a"));
-        _windows.Time.Pass(TimeSpan.FromSeconds(0.5));
-        _shown.UploadsOver(At("a"));
-        OnlyAMarkerIsLookedAt();
-
-        _windows.Time.Pass(TimeSpan.FromSeconds(1));
-        _windows.Time.Fire(1);
         Look("a").SetResult(true);
         OnlyAMarkerIsLookedAt();
     }
@@ -473,10 +448,8 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         OnlyAMarkerIsLookedAt();
 
         _windows.Open(At("a"));
-        _windows.Refresh(At("a"));
         OnlyAMarkerIsLookedAt();
-        _windows.Time.Pass(ShownFolders.RefreshedAgain);
-        _windows.Time.Fire(1);
+        _windows.Refresh(At("a"));
         Look("a").SetResult(false);
         OnlyAMarkerIsLookedAt();
 

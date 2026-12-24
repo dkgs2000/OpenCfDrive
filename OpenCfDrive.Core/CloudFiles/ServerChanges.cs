@@ -23,9 +23,6 @@ public sealed class Expect
 
     public static Expect Nothing { get; } = Of("nothing", found => found is null);
 
-    /// <summary>Whatever is there: the path is not looked up for it.</summary>
-    public static Expect Anything { get; } = Of("anything", _ => true);
-
     public static Expect AnyFile { get; } = Of("a file", found => found is { IsDirectory: false });
 
     public static Expect Folder { get; } = Of("a folder", found => found is { IsDirectory: true });
@@ -226,8 +223,7 @@ public sealed class ServerChanges(
         {
             var found = await LookUpAsync(guard.Path, seen, cancellationToken).ConfigureAwait(false);
             var after = await guard.After.MatchesAsync(found, cancellationToken).ConfigureAwait(false);
-            var before = ReferenceEquals(guard.Before, Expect.Anything) ||
-                         await guard.Before.MatchesAsync(found, cancellationToken).ConfigureAwait(false);
+            var before = await guard.Before.MatchesAsync(found, cancellationToken).ConfigureAwait(false);
             if (!before && !after)
             {
                 return (ServerChangeOutcome.Conflict, guard);
@@ -273,14 +269,8 @@ public sealed class ServerChanges(
     {
         foreach (var guard in guards)
         {
-            var expect = expected(guard);
-            if (ReferenceEquals(expect, Expect.Anything))
-            {
-                continue;
-            }
-
             var found = await LookUpAsync(guard.Path, seen, cancellationToken).ConfigureAwait(false);
-            if (!await expect.MatchesAsync(found, cancellationToken).ConfigureAwait(false))
+            if (!await expected(guard).MatchesAsync(found, cancellationToken).ConfigureAwait(false))
             {
                 return guard;
             }

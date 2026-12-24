@@ -161,13 +161,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>The store's note of the hash type its hashes are of.</summary>
     private const string HashTypeKey = "HashType";
 
-    /// <summary>
-    /// The most a listing without times may leave for lookups one by one;
-    /// past that, the folder is listed again with times, one call to rclone
-    /// instead of many (each file's time still costs the server a request).
-    /// </summary>
-    private const int MaxTimeLookups = 8;
-
     /// <summary>Listings and lookups return the remote's hash, when it keeps one.</summary>
     private ListingOptions Listing(bool withTimes = true) => new(_capabilities.HashType, withTimes);
 
@@ -960,7 +953,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
         if (withoutTimes)
         {
-            items = await WithTimesWhereNeededAsync(relativeDirectory, items, known, cancellationToken).ConfigureAwait(false);
+            items = await WithTimesWhereNeededAsync(items, known, cancellationToken).ConfigureAwait(false);
         }
 
         items = LeaveOutUnusable(items);
@@ -1170,11 +1163,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A listing without times still needs the time of a file without a hash,
     /// whose time is what tells a change, and of a file whose hash changed
     /// (see <see cref="ListingTimes.Needed"/>). A new file needs none: its
-    /// placeholder shows the listing's time. Those few are looked up one by
-    /// one; past a few, the folder is listed again with times.
+    /// placeholder shows the listing's time. They are looked up one by one.
     /// </summary>
     private async Task<IReadOnlyList<CloudItem>> WithTimesWhereNeededAsync(
-        string relativeDirectory,
         IReadOnlyList<CloudItem> items,
         IReadOnlyDictionary<string, FileRecord> known,
         CancellationToken cancellationToken)
@@ -1195,11 +1186,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (needed.Count == 0)
         {
             return items;
-        }
-
-        if (needed.Count > MaxTimeLookups)
-        {
-            return await Rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false);
         }
 
         var looked = new Dictionary<string, CloudItem>(StringComparer.Ordinal);

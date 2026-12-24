@@ -174,9 +174,8 @@ The invariants below spell out how.
   from the navigation pane gives the folder's path too. The window shows what
   is on this PC at once, and Explorer is told when the look finds more.
   - A folder is looked at as a window opens on it or goes to it, unless it was
-    listed less than 10 s ago; as it is refreshed, at the earliest 2 s after
-    the last look; and every poll interval for as long as it is shown, as
-    Nextcloud looks at its server. On a server that takes long to list a
+    listed less than 10 s ago; as it is refreshed; and every poll interval for
+    as long as it is shown, as Nextcloud looks at its server. On a server that takes long to list a
     folder, it waits ten times as long as that took, up to 30 min. A look does
     not change how long the folder waits once its window is closed.
   - It is looked at once more when the last upload to it in a run is over, sent
@@ -1068,10 +1067,9 @@ line) and uses the most each one offers, the way rclone itself decides
   measured), **folders are listed without times**, the first time too. With
   times, a folder of 10,000 files would take minutes to open at 50 ms a
   request, and Windows gives up after 60 s. Unchanged files are told by their
-  hash, and only changed files, or ones without a hash, are looked up (or,
-  past eight, the folder is listed again with times). Anything else listed
-  shows the time of the listing, the best that can be shown without asking
-  (`ListingTimes`). That time is kept as the placeholder's own, so an edit
+  hash, and only changed files, or ones without a hash, are looked up. Anything
+  else listed shows the time of the listing, the best that can be shown without
+  asking (`ListingTimes`). That time is kept as the placeholder's own, so an edit
   here is still told, and never as the server's. A sync run of unchanged
   folders is then one request per folder.
 - **A local file is hashed only in a conflict**, with rclone
@@ -1102,11 +1100,9 @@ move exist on only some remotes, so they aren't used either.
   over.
   Another program that reads a folder (a file dialog, a script) gets what is on
   this PC, and has the folder looked at: what changed is there a moment later,
-  but such a program shows it only when it reads the folder again. Requests from
-  Windows Search for a folder listed before are answered from disk, so the
-  indexer never brings the per-folder listings back; but for one that has lost
-  something it was listed with, which would look empty then. Folders never opened are
-  listed when they are, and are empty while the server can't be reached.
+  but such a program shows it only when it reads the folder again. Folders never
+  opened are listed when they are, and are empty while the server can't be
+  reached.
 - The background sync lists every folder that was ever opened, one at a time,
   every 30 s at most, and less and less often while its listing does not
   change. Those that hold something local (a downloaded, kept or edited file, a
