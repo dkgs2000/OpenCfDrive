@@ -1487,6 +1487,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             held.Flush(flushToDisk: true);
             await waits.WaitAsync(Timeout);
             Assert.Equal(TransferState.Waiting, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+            Assert.Equal(1, drive.Engine.Activity.HeldOpen);
 
             var lookups = server.Lookups("/open.txt");
             await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
@@ -1499,6 +1500,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
         await sent.WaitAsync(Timeout);
         Assert.Equal("held open", RcloneTestEnvironment.GetFile(env.WebDavUrl, "open.txt"));
+        Assert.Equal(0, drive.Engine.Activity.HeldOpen);
         Assert.Empty(drive.Problems);
         Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
     }

@@ -342,7 +342,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
         Failing: _itemStates.Failing,
-        Conflicts: _conflicts.Count);
+        Conflicts: _conflicts.Count,
+        HeldOpen: _retries.HeldOpen);
 
     // The steps of the run's plan not yet done, and the changes the last
     // plan kept while offline.

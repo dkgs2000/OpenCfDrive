@@ -50,7 +50,30 @@ public sealed record DriveChange(
             return new DriveChange(true, null, root, remote, null, false);
         }
 
+        DriveChange Refused(string problem) => new(false, problem, root, remote, null, false);
+
+        // A folder on a disk that is not there would count as new, though it
+        // may be full: another remote's drive on a disk that was unplugged.
+        if (Path.GetPathRoot(root) is { } disk && !Directory.Exists(disk))
+        {
+            return Refused($"The disk of '{root}' is not there. Plug it in first, or choose another folder.");
+        }
+
+        // Windows allows no drive inside another one, be it ours or another
+        // client's. A registered folder without a state is either in one, or a
+        // drive whose state was lost: what is in it can't be told.
         var state = stateOf(root);
+        var existing = root;
+        while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } above)
+        {
+            existing = above;
+        }
+
+        if (isSyncRoot(existing) && (existing != root || state is null))
+        {
+            return Refused($"'{root}' is part of a folder that is synced already: a drive, OneDrive or another client's. Choose a new or empty folder outside it.");
+        }
+
         var thisRemotesDrive = state is not null && string.Equals(state.Remote, remote, StringComparison.Ordinal) &&
                                (sameRoot || isSyncRoot(root));
 
@@ -59,7 +82,7 @@ public sealed record DriveChange(
         // placeholders either.
         var empty = !Directory.Exists(root) ||
                     (isSyncRoot(root)
-                        ? state is null || state.Items == 0
+                        ? state!.Items == 0
                         : !Directory.EnumerateFileSystemEntries(root).Any());
 
         if (!empty && !thisRemotesDrive)
@@ -68,7 +91,7 @@ public sealed record DriveChange(
                 ? $"To use another remote, choose a new, empty drive folder. '{root}' is already the drive " +
                   $"for {state?.Remote ?? SyncStatePaths.NormalizeRemote(currentRemote)}."
                 : $"'{root}' is not empty. Choose a new or empty folder for the drive.";
-            return new DriveChange(false, problem, root, remote, null, false);
+            return Refused(problem);
         }
 
         return new DriveChange(

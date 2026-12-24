@@ -275,7 +275,7 @@ internal sealed partial class MainForm
     {
         var idle = _busy is null && !_app.Busy;
         _download.Enabled = idle && _manageRclone.Checked;
-        if (!Edited)
+        if (!Edited || (_loadedUnread && snapshot.SettingsProblem is null))
         {
             LoadSettings(snapshot);
         }
@@ -382,9 +382,16 @@ internal sealed partial class MainForm
             : $"Set in your environment, so the service uses those values instead of these: {string.Join(", ", overridden)}.";
     }
 
+    /// <summary>
+    /// The fields were filled while the settings could not be read, with none
+    /// of them: once they can be, they are filled again, edited or not.
+    /// </summary>
+    private bool _loadedUnread;
+
     private void LoadSettings(DriveSnapshot snapshot)
     {
         _loading = true;
+        _loadedUnread = snapshot.SettingsProblem is not null;
         try
         {
             var saved = snapshot.Saved;
@@ -665,8 +672,10 @@ internal sealed partial class MainForm
         if (change.OldSyncRootToUnregister is { } oldRoot &&
             MessageBox.Show(
                 this,
-                $"The drive moves to {change.NewSyncRoot}.\n\n{oldRoot} stops being a drive: it is removed from " +
-                "Explorer's navigation pane and stays as an ordinary folder with the files already downloaded." +
+                $"The drive moves to {change.NewSyncRoot}.\n\n" +
+                (Directory.Exists(oldRoot)
+                    ? $"{oldRoot} stops being a drive: it is removed from Explorer's navigation pane and stays as an ordinary folder with the files already downloaded."
+                    : $"{oldRoot} is not there now. If it is on a disk you can plug in, do that first: files in it that are only online can't be opened or deleted later.") +
                 (snapshot.UnsentChanges is { Length: > 0 } unsent ? $"\n\n{unsent}" : ""),
                 "Move the drive",
                 MessageBoxButtons.OKCancel,

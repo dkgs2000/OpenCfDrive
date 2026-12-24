@@ -90,7 +90,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         SyncNow.Enabled = !busy && !checking && latest is { CanSyncNow: true };
         Start.Enabled = !busy && latest is { Running: false, SettingsProblem: null } && latest.Settings.HasRemote;
         Stop.Enabled = !busy && running;
-        Restart.Enabled = !busy && running;
+        Restart.Enabled = !busy && latest is { Running: true, SettingsProblem: null };
         InstallUpdate.Visible = update.Stage == UpdateStage.Ready;
         InstallUpdate.Text = update.Available is { } version ? $"Restart and update to {GitHubReleases.Format(version)}" : "Restart and update";
         InstallUpdate.Enabled = !busy;

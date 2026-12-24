@@ -162,8 +162,8 @@ public static class DriveSettingsFile
         catch (JsonException ex)
         {
             throw new InvalidDataException(
-                $"'{path}' is not a valid settings file. Correct it, or delete it and choose the same remote and drive folder again in " +
-                $"Settings: the drive then goes on where it was. ({ex.Message})", ex);
+                $"'{path}' is not a valid settings file. Correct it and choose Start syncing, or delete it and choose the same remote " +
+                $"and drive folder again in Settings: the drive then goes on where it was. ({ex.Message})", ex);
         }
     }
 

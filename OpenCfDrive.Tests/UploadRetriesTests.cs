@@ -88,6 +88,7 @@ public sealed class UploadRetriesTests
         Assert.True(retries.InUse(File));
         Assert.False(retries.InUse(File));
         Assert.True(Assert.Single(retries.Due()).InUse);
+        Assert.Equal(1, retries.HeldOpen);
 
         var (retry, isNew) = retries.Failed(File, "no");
         Assert.Equal((UploadRetries.First, true), (retry.Wait, isNew));

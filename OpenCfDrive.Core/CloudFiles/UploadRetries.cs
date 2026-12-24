@@ -65,6 +65,18 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         }
     }
 
+    /// <summary>How many files wait for another program to close them.</summary>
+    public int HeldOpen
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _retries.Values.Count(r => r.InUse);
+            }
+        }
+    }
+
     /// <summary>When a file whose upload failed is sent again; null when it is not to be (or it waits for a program).</summary>
     public DateTimeOffset? NextTry(string localPath)
     {

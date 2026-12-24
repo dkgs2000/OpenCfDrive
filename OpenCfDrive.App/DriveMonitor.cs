@@ -33,13 +33,13 @@ internal sealed record DriveSnapshot(
         get
         {
             const string WhatHappens = "Files edited or added there stay in the folder; deletes and renames not sent yet are dropped.";
-            if (Status?.Activity is not { } activity)
+            if (Status is not { State: ServiceState.Syncing or ServiceState.Offline, Activity: { } activity })
             {
-                return $"{(Running ? "The sync service does not answer" : "The drive is stopped")}, so OpenCfDrive can't tell whether " +
-                       $"changes made there are still to be sent. {WhatHappens}";
+                var why = !Running ? "The drive is stopped" : Status is null ? "The sync service does not answer" : "The drive is not syncing";
+                return $"{why}, so OpenCfDrive can't tell whether changes made there are still to be sent. {WhatHappens}";
             }
 
-            return (activity.Sending + activity.Waiting + activity.Failing) switch
+            return (activity.Sending + activity.Waiting + activity.Failing + activity.HeldOpen) switch
             {
                 0 => "",
                 1 => $"1 change there is not synced yet. {WhatHappens}",

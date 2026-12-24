@@ -151,7 +151,7 @@ internal sealed partial class MainForm
         (_rcloneRemote.Text, _rcloneRemote.ForeColor) = rclone is null
             ? ("-", SystemColors.ControlText)
             : !snapshot.Settings.HasRemote && snapshot.Status is null
-                ? ("None chosen yet", SystemColors.ControlText)
+                ? (snapshot.NotSetUp ? "None chosen yet" : "-", SystemColors.ControlText)
                 : rclone.Remotes is null || name is null
                     ? (remote, SystemColors.ControlText)
                     : rclone.Remotes.Contains(name)

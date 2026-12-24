@@ -1024,6 +1024,14 @@ public sealed class MainFormLayoutTests
 
         Assert.Empty(app.Applied);
         Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Latest!.SettingsProblem);
+
+        // Corrected meanwhile: the page shows what is in the file, not what
+        // was typed over nothing.
+        form.ShowSnapshot(sample.Latest! with { Saved = new DriveSettings { Remote = "nas:", DriveName = "Nas", RcloneConfig = @"C:\my.conf" } });
+        Application.DoEvents();
+        Assert.Equal("nas:", Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text);
+        Assert.Contains(Descendants(form).OfType<TextBox>(), t => t.Text == @"C:\my.conf");
+        Assert.False(save.Enabled);
     });
 
     /// <summary>
@@ -1039,9 +1047,17 @@ public sealed class MainFormLayoutTests
         Assert.StartsWith("2 changes there are not synced yet.", Samples.App("offline").Latest!.UnsentChanges);
         Assert.StartsWith("7 changes there are not synced yet.", Samples.App("files not synced").Latest!.UnsentChanges);
         Assert.StartsWith("The drive is stopped, so OpenCfDrive can't tell", Samples.App("rclone not found").Latest!.UnsentChanges);
+
+        var running = Samples.App("up to date").Latest!;
+        Assert.StartsWith("The sync service does not answer, so OpenCfDrive can't tell", (running with { Status = null }).UnsentChanges);
+
+        // Saved by a program that still has it open.
+        Assert.StartsWith("1 change there is not synced yet.", (running with { Status = running.Status! with { Activity = new SyncActivity(HeldOpen: 1) } }).UnsentChanges);
+
+        // It runs, to say what is wrong, and does not know the drive's changes.
         Assert.StartsWith(
-            "The sync service does not answer, so OpenCfDrive can't tell",
-            (Samples.App("up to date").Latest! with { Status = null }).UnsentChanges);
+            "The drive is not syncing, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = SyncActivity.None } }).UnsentChanges);
     }
 
     /// <summary>

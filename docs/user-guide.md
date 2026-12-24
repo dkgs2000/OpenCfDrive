@@ -262,9 +262,9 @@ that the other remote doesn't have would be deleted here. Choose the folder's
 own remote again, or a new, empty folder. A remote has to keep its name in
 rclone's config while a drive uses it.
 
-**If the settings can't be read,** nothing is synced, and the app doesn't save
-over the file. Correct it, or delete it and choose the same remote and folder
-again: the drive then goes on where it was.
+**If the settings can't be read,** the drive isn't started, and the app doesn't
+save over the file. Correct it and choose **Start syncing**, or delete it and
+choose the same remote and folder again: the drive then goes on where it was.
 
 ## How syncing works
 

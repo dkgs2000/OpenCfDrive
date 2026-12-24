@@ -79,7 +79,9 @@ public sealed class ServiceStartTests : IDisposable
     {
         File.WriteAllText(SettingsPath, "{ \"SyncRoot\": ");
 
-        using var service = Start();
+        // Should it start all the same, then on this folder, not on the
+        // default one, which may be a real drive.
+        using var service = Start((DriveSettingsFile.SyncRootVariable, Drive));
         try
         {
             var said = await service.StandardOutput.ReadToEndAsync().WaitAsync(Patience);
@@ -95,9 +97,9 @@ public sealed class ServiceStartTests : IDisposable
         }
     }
 
-    private Process Start(params string[] arguments)
+    private Process Start(params (string Name, string Value)[] variables)
     {
-        var info = new ProcessStartInfo(SyncService.ExePath!, arguments)
+        var info = new ProcessStartInfo(SyncService.ExePath!)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -109,6 +111,11 @@ public sealed class ServiceStartTests : IDisposable
         }
 
         info.Environment[DriveSettingsFile.PathVariable] = SettingsPath;
+        foreach (var (name, value) in variables)
+        {
+            info.Environment[name] = value;
+        }
+
         return Process.Start(info)!;
     }
 

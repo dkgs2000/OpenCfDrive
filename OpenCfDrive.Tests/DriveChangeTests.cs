@@ -1,3 +1,4 @@
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Storage;
 
@@ -28,7 +29,11 @@ public sealed class DriveChangeTests : IDisposable
 
     /// <param name="root">The drive folder now, or null while no remote is chosen.</param>
     private DriveChange CheckFrom(string? root, string remote, string newRoot, string newRemote) =>
-        DriveChange.Check(root, remote, newRoot, newRemote, _syncRoots.Contains, folder => _states.GetValueOrDefault(folder));
+        DriveChange.Check(root, remote, newRoot, newRemote, IsSyncRoot, folder => _states.GetValueOrDefault(folder));
+
+    /// <summary>As Windows has it: also what is in one, but not what is not there.</summary>
+    private bool IsSyncRoot(string folder) =>
+        Directory.Exists(folder) && _syncRoots.Any(root => LocalChanges.IsAtOrUnder(folder, root));
 
     [Fact]
     public void NothingChanges_IsAllowed_AndTouchesNothing()
@@ -207,6 +212,50 @@ public sealed class DriveChangeTests : IDisposable
 
         SqliteMetadataStore.Delete(database);
         Assert.Null(DriveChange.StateIn(database));
+    }
+
+    /// <summary>
+    /// No drive goes into a synced folder, its own or OneDrive's, whether the
+    /// folder is there or would be made, empty or not. A folder of the drive's
+    /// own would be sent once more, to the top of the remote; in OneDrive's,
+    /// the new drive could not start once the old one is gone.
+    /// </summary>
+    [Fact]
+    public void AFolderInASyncedOne_IsRefused()
+    {
+        var oneDrive = Path.Combine(_folder, "OneDrive");
+        _syncRoots.Add(oneDrive);
+        var full = Path.Combine(Current, "work");
+        Directory.CreateDirectory(full);
+        File.WriteAllText(Path.Combine(full, "downloaded.txt"), "x");
+        Directory.CreateDirectory(Path.Combine(oneDrive, "empty"));
+
+        foreach (var folder in new[] { full, Path.Combine(oneDrive, "empty"), Path.Combine(oneDrive, "new", "drive") })
+        {
+            var change = Check(folder, "box:");
+            Assert.False(change.Allowed);
+            Assert.Contains("synced already", change.Problem);
+        }
+    }
+
+    /// <summary>
+    /// The disk of a folder is not there: the folder may be full, and another
+    /// remote's drive. Only moving away from it is possible.
+    /// </summary>
+    [Fact]
+    public void AFolderOnADiskThatIsNotThere_IsRefused()
+    {
+        var disk = Enumerable.Range('D', 'Z' - 'D' + 1).Select(letter => $@"{(char)letter}:\").Last(root => !Directory.Exists(root));
+        var unplugged = Path.Combine(disk, "drive");
+        _states[unplugged] = new DriveState("box:", 12);
+
+        foreach (var change in new[] { CheckFrom(unplugged, "box:", unplugged, "nas:"), Check(unplugged, "box:") })
+        {
+            Assert.False(change.Allowed);
+            Assert.Contains("disk", change.Problem);
+        }
+
+        Assert.True(CheckFrom(unplugged, "box:", Path.Combine(_folder, "new"), "box:").Allowed);
     }
 
     [Fact]

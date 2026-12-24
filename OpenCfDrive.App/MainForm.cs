@@ -318,7 +318,7 @@ internal sealed partial class MainForm : Form
         using var batch = Theme.OneLayout(this);
         _snapshot = snapshot;
         var remote = snapshot.Settings.HasRemote || snapshot.Status is not null ? snapshot.Remote : null;
-        _driveRemote.Text = remote is null ? "Not set up" : Shortened(remote);
+        _driveRemote.Text = remote is not null ? Shortened(remote) : snapshot.NotSetUp ? "Not set up" : "Settings problem";
         _tips.SetToolTip(_driveRemote, remote);
         ShowIndicator(snapshot);
         ShowStatus(snapshot);

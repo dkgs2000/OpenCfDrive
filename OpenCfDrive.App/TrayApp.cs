@@ -855,12 +855,14 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             // these settings know nothing of.
             DriveSettingsFile.Load();
 
-            // Without a remote there was no drive; one may run in the new folder
-            // all the same, when the settings were lost.
-            var running = before.HasRemote ? before.SyncRoot.Value : after.SyncRoot.Value;
-            if (syncChanged && await SyncService.StopAsync(running) is { } notStopped)
+            // The new folder's too: after the settings were lost, its drive may
+            // still run.
+            foreach (var root in syncChanged ? new[] { before.SyncRoot.Value, after.SyncRoot.Value } : [])
             {
-                return notStopped;
+                if (await SyncService.StopAsync(root) is { } notStopped)
+                {
+                    return notStopped;
+                }
             }
 
             // First, while nothing else has changed yet: the state of a folder
@@ -894,9 +896,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             }
 
             // Last, when nothing needs it any more. Left there it does no harm:
-            // a folder that is no drive any more starts with a new one.
+            // a folder that is no drive any more starts with a new one. On a
+            // disk that is not there, the folder stays a drive, and needs it.
             string? leftOver = null;
-            if (change.OldSyncRootToUnregister is { } moved)
+            if (change.OldSyncRootToUnregister is { } moved && Directory.Exists(moved))
             {
                 try
                 {

@@ -176,8 +176,8 @@ internal sealed partial class MainForm
         var setUp = snapshot.Settings.HasRemote;
 
         // What can be done: choose a remote, fix what keeps it from starting, or start, stop and restart it.
-        _setUp.Visible = !snapshot.Running && (!setUp || health == Health.Problem);
-        _setUp.Text = setUp ? "Open Settings" : "Choose a remote";
+        _setUp.Visible = !snapshot.Running && (snapshot.NotSetUp || (setUp && health == Health.Problem));
+        _setUp.Text = snapshot.NotSetUp ? "Choose a remote" : "Open Settings";
         _openFolder.Visible = setUp || snapshot.Running;
         _openFolder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
 
@@ -188,13 +188,14 @@ internal sealed partial class MainForm
         _start.Visible = setUp && !snapshot.Running;
         _start.Enabled = idle && snapshot.SettingsProblem is null;
         _stop.Visible = _restart.Visible = snapshot.Running;
-        _stop.Enabled = _restart.Enabled = idle;
-        _troubleshoot.Visible = setUp && health == Health.Problem;
+        _stop.Enabled = idle;
+        _restart.Enabled = idle && snapshot.SettingsProblem is null;
+        _troubleshoot.Visible = !snapshot.NotSetUp && health == Health.Problem;
 
         var root = snapshot.Status?.SyncRoot ?? snapshot.Settings.SyncRoot.Value;
         _folder.Text = root;
         _folder.LinkArea = Directory.Exists(root) ? new LinkArea(0, root.Length) : new LinkArea(0, 0);
-        _remote.Text = setUp || snapshot.Status is not null ? snapshot.Remote : "None chosen yet";
+        _remote.Text = setUp || snapshot.Status is not null ? snapshot.Remote : snapshot.NotSetUp ? "None chosen yet" : "-";
         (_storage.Text, _space.Text) = snapshot.RemoteInfo is { } info
             ? (info.Kind ?? info.Problem ?? "-", info.Problem is null ? SpaceText(info) : "-")
             : snapshot.Rclone is { Usable: true } && (setUp || snapshot.Status is not null)
