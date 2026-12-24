@@ -220,6 +220,19 @@ public sealed class ShownFoldersTests : IAsyncLifetime
     }
 
     [Fact]
+    public void ListedByARun_WhileItWaitsForItsTurn_ItNeedsNoLook()
+    {
+        _windows.Open(At("under way"));
+        var underWay = Look("under way");
+        _windows.Open(At("b"));
+        _windows.Open(At("a")); // before b, as the one opened last
+        _shown.Listed("a", TimeSpan.Zero);
+        underWay.SetResult(true);
+        Look("b").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
     public void OpenedAgain_ItIsLookedAtAfterTenSeconds_AndRefreshedAtOnce()
     {
         _windows.Open(At("a"));
