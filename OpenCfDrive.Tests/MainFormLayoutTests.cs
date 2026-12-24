@@ -67,6 +67,7 @@ public sealed class MainFormLayoutTests
 
             form.ShowSnapshot(app.Latest!);
             form.ShowUpdate(app.UpdateStatus);
+            form.ShowTransfers(state is "not set up" or "rclone not found" ? null : state == "offline" ? TransferList.Empty : Samples.Transfers());
             form.Show();
             Application.DoEvents();
 
@@ -521,6 +522,64 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
+    /// The Status page lists the files on their way and the last that ended,
+    /// as the window at the icon does; one that is listed as not synced only
+    /// there. It has no such list while there are none, or while the service
+    /// does not say. The window tells whether the page is on screen.
+    /// </summary>
+    [Fact]
+    public void TheStatusPage_ListsTheFilesOnTheirWay() => Sta.Run(() =>
+    {
+        var app = Samples.App("syncing");
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        Assert.False(form.ShowsFiles);
+        form.Show();
+        Application.DoEvents();
+        var list = Descendants(form).OfType<TransferListBox>().Single(l => l.AccessibleName == "Files");
+        Assert.True(form.ShowsFiles);
+        Assert.False(Shown(list));
+
+        var transfers = Samples.Transfers();
+        form.ShowTransfers(transfers);
+        Application.DoEvents();
+        Assert.True(Shown(list) && Shown(Descendants(form).OfType<Label>().Single(l => l.Text == "Files")));
+        Assert.Equal(list.HeightOfLines(5), list.Height);
+        Assert.Equal(["In progress", "Recent"], list.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Contains(list.Rows, r => r.Transfer.Path == "Backups/backup.zip");
+        var before = list.Rows.Count();
+
+        // The next look: the first file is further, and the list stays as it is.
+        form.ShowTransfers(transfers with { Active = [transfers.Active[0] with { Bytes = 60_000_000 }, .. transfers.Active.Skip(1)] });
+        Assert.Equal(60_000_000, list.Rows.First().Transfer.Bytes);
+        Assert.Equal(before, list.Rows.Count());
+
+        // The last one on its way ends: one heading less, and the page stays as it is.
+        var height = list.Height;
+        form.ShowTransfers(new TransferList([], [.. transfers.Active.Select(t => t with { State = TransferState.Done }), .. transfers.Recent]));
+        Assert.Equal(["Recent"], list.Rows.Select(r => r.Heading).OfType<string>());
+        Assert.Equal(height, list.Height);
+        form.ShowTransfers(transfers);
+
+        form.ShowSnapshot(Samples.App("files not synced").Latest!);
+        Assert.DoesNotContain(list.Rows, r => r.Transfer.Path == "Backups/backup.zip");
+        Assert.Equal(before - 1, list.Rows.Count());
+
+        form.ShowSettingsPage();
+        Assert.False(form.ShowsFiles);
+        form.ShowStatusPage();
+        Assert.True(form.ShowsFiles);
+        foreach (var none in new[] { TransferList.Empty, null })
+        {
+            form.ShowTransfers(transfers);
+            Assert.True(Shown(list));
+            form.ShowTransfers(none);
+            Assert.False(Shown(list));
+        }
+    });
+
+    /// <summary>
     /// Conflicts show as problems, as files not synced do: in the headline,
     /// in the window at the icon and on the Status page, each with what
     /// settles it and its folder, after the files not synced.
@@ -588,7 +647,8 @@ public sealed class MainFormLayoutTests
     [InlineData(TransferKind.Upload, TransferState.Done, "a.jpg", null, "Uploaded, 5 min ago")]
     [InlineData(TransferKind.Download, TransferState.Done, "Photos/a.jpg", null, "Downloaded from Photos, 5 min ago")]
     [InlineData(TransferKind.Upload, TransferState.Active, "a.jpg", null, "Uploading 2.0 MB")]
-    [InlineData(TransferKind.Upload, TransferState.Active, "a.jpg", 1048576L, "1.0 MB of 2.0 MB, 512.0 KB/s")]
+    [InlineData(TransferKind.Upload, TransferState.Active, "a.jpg", 1048576L, "Uploading 1.0 MB of 2.0 MB, 512.0 KB/s")]
+    [InlineData(TransferKind.Download, TransferState.Active, "a.jpg", 1048576L, "Downloading 1.0 MB of 2.0 MB, 512.0 KB/s")]
     [InlineData(TransferKind.Upload, TransferState.Failed, "a.jpg", null, "The server answered 413 Payload Too Large.")]
     public void AFilesLine_SaysWhatBecomesOfIt(TransferKind kind, TransferState state, string path, long? bytes, string expected)
     {

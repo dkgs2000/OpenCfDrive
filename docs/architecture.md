@@ -1237,8 +1237,9 @@ be kept never fails the upload it is about.
   no number: rclone counts what it was given, not what it sent.
 
 The app asks for the list with the pipe's `transfers` request, and only then
-does the service ask rclone; once a second while the window is open, which asks
-the server nothing. rclone has no request that waits for progress.
+does the service ask rclone; once a second while that window or the Status page,
+which has the same list (`TransferListBox`), is open, which asks the server
+nothing. rclone has no request that waits for progress.
 
 The icon shows the drive's state the way OneDrive's and Nextcloud's do: the
 plain icon when everything is synced, otherwise a badge in its corner

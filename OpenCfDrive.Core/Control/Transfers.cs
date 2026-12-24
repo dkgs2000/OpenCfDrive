@@ -50,12 +50,19 @@ public sealed record Transfer(
 public sealed record TransferList(IReadOnlyList<Transfer> Active, IReadOnlyList<Transfer> Recent)
 {
     public static TransferList Empty { get; } = new([], []);
+
+    /// <summary>Without the failed uploads of files that are listed as not synced already.</summary>
+    public TransferList Without(IReadOnlyList<NotSyncedItem> notSynced)
+    {
+        var listed = notSynced.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return this with { Recent = Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path))).ToList() };
+    }
 }
 
 /// <summary>
 /// Keeps what the drive sends and downloads, file by file, for the app's
-/// window at the notification area: what is on its way, and the last
-/// <see cref="Capacity"/> that ended, as OneDrive's shows them. A file that
+/// window at the notification area and its Status page: what is on its way,
+/// and the last <see cref="Capacity"/> that ended, as OneDrive's shows them. A file that
 /// comes again takes its earlier line's place.
 /// </summary>
 public sealed class TransferLog

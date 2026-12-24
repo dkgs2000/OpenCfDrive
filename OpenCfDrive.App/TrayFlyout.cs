@@ -436,10 +436,9 @@ internal sealed class TransferListBox : ListBox
 
         if (transfers is not null)
         {
-            var listed = failing.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var recent = transfers.Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path)));
-            rows.AddRange(transfers.Active.Select((t, i) => new Row(t, i == 0 ? "In progress" : null)));
-            rows.AddRange(recent.Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
+            var others = transfers.Without(failing);
+            rows.AddRange(others.Active.Select((t, i) => new Row(t, i == 0 ? "In progress" : null)));
+            rows.AddRange(others.Recent.Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
         }
 
         if (rows.Count == Items.Count && rows.Zip(Rows).All(p => p.First.Transfer.Id == p.Second.Transfer.Id && p.First.Heading == p.Second.Heading &&
@@ -511,17 +510,16 @@ internal sealed class TransferListBox : ListBox
     internal static string HeadingOf(IReadOnlyList<ConflictItem> items) =>
         items.Count >= ConflictItem.Most ? $"Conflicts: the first {items.Count}" : "Conflicts";
 
-    /// <summary>"Uploaded to Photos, 1 min ago", "46.0 MB of 92.0 MB, 3.1 MB/s", or why it failed.</summary>
+    /// <summary>"Uploaded to Photos, 1 min ago", "Uploading 46.0 MB of 92.0 MB, 3.1 MB/s", or why it failed.</summary>
     internal static string Describe(Transfer transfer, DateTimeOffset now)
     {
         var up = transfer.Kind == TransferKind.Upload;
         switch (transfer.State)
         {
-            case TransferState.Active when transfer.Bytes is { } bytes:
-                var sent = $"{MainForm.FormatBytes(bytes)} of {MainForm.FormatBytes(transfer.Size)}";
-                return transfer.Speed is { } speed and > 0 ? $"{sent}, {MainForm.FormatBytes((long)speed)}/s" : sent;
             case TransferState.Active:
-                return $"{(up ? "Uploading" : "Downloading")} {MainForm.FormatBytes(transfer.Size)}";
+                var soFar = transfer.Bytes is { } bytes ? $"{MainForm.FormatBytes(bytes)} of " : "";
+                var speed = transfer is { Bytes: not null, Speed: > 0 } ? $", {MainForm.FormatBytes((long)transfer.Speed)}/s" : "";
+                return $"{(up ? "Uploading" : "Downloading")} {soFar}{MainForm.FormatBytes(transfer.Size)}{speed}";
             case TransferState.Waiting:
                 return "Open in another program; it's sent once closed";
             case TransferState.Failed:
@@ -616,8 +614,17 @@ internal sealed class TransferListBox : ListBox
 
     private int HeightOf(Row row) => (Font.Height * 7 / 2) + ExtraHeight(row);
 
-    /// <summary>How high the first <paramref name="count"/> lines are, at the width the list has.</summary>
-    internal int HeightOfLines(int count) => Rows.Take(count).Sum(HeightOf);
+    /// <summary>
+    /// How high the first <paramref name="count"/> lines are, at the width the
+    /// list has. With more lines than that, there is room for both headings of
+    /// the files: the page would jump each time the last one on its way ends.
+    /// </summary>
+    internal int HeightOfLines(int count)
+    {
+        var first = Rows.Take(count).ToList();
+        var headings = first.Count(row => row.Heading is not null);
+        return first.Sum(HeightOf) + (headings == 1 && Items.Count > count ? HeadingHeight : 0);
+    }
 
     /// <summary>Wider or narrower, a problem may take another number of lines.</summary>
     protected override void OnSizeChanged(EventArgs e)
