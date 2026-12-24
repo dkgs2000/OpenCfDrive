@@ -4787,6 +4787,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>The look at the whole drive when the service starts is over.</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>The conflict names that look gave.</summary>
+    private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// New folders that look gave their conflict name: the watcher tells of
     /// that as of a rename the user made, of what had the name on the server.
@@ -4907,8 +4910,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             waiting.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
-        if (taken is not null && !_changes.WasReportedAt(taken) && !ConflictCopies.IsConflictCopy(Path.GetFileName(taken))) // once each: this ends
+        if (taken is not null && !_changes.WasReportedAt(taken))
         {
+            if (_renamedAtStart.Contains(taken))
+            {
+                throw new InvalidOperationException($"No free name was found for '{taken}'."); // or this could go on for ever
+            }
+
             var aside = ConflictCopies.PathFor(taken, Directory.GetLastWriteTime(taken));
             if (!_placeholders.QueryState(taken).IsPlaceholder)
             {
@@ -4916,6 +4924,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             Directory.Move(taken, aside); // files too
+            _renamedAtStart.Add(aside);
             ReportMovedAside(taken, aside);
             return null;
         }

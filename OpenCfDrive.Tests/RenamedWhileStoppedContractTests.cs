@@ -167,6 +167,25 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     }
 
     /// <summary>
+    /// A file and the conflict copy of it swap names, to make the other version
+    /// the main one, and their folder is renamed as well: both versions stay.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileAndItsConflictCopy_ThatTookEachOthersNames_KeepBothVersions()
+    {
+        const string Copy = "2 (conflicted copy 2026-01-02 030405).txt";
+        await using var drive = await StartAsync();
+        Assert.Equal("", In(drive, $"echo mine>\"a\\sub\\{Copy}\""));
+        await SyncTwiceAsync(drive);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, $"cd a\\sub & ren 2.txt t & ren \"{Copy}\" 2.txt & ren t \"{Copy}\" & cd ..\\.. & ren a z"));
+
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=mine z/sub/2~~.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+    }
+
+    /// <summary>
     /// Another item that says it is one the drive still has at its own place
     /// (its server path was not brought up to date) is no rename of it.
     /// </summary>
