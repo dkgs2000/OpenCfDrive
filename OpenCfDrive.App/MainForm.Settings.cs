@@ -275,13 +275,13 @@ internal sealed partial class MainForm
     {
         var idle = _busy is null && !_app.Busy;
         _download.Enabled = idle && _manageRclone.Checked;
+        if (snapshot.SettingsProblem is null && _toldUnread)
+        {
+            ShowSaveResult("", SystemColors.ControlText); // it can be read again
+        }
+
         if (!Edited || (_loadedUnread && snapshot.SettingsProblem is null))
         {
-            if (_loadedUnread && snapshot.SettingsProblem is null)
-            {
-                _saveResult.Text = ""; // it can be read again
-            }
-
             LoadSettings(snapshot);
         }
 
@@ -392,6 +392,9 @@ internal sealed partial class MainForm
     /// of them: once they can be, they are filled again, edited or not.
     /// </summary>
     private bool _loadedUnread;
+
+    /// <summary>What Save says is that the settings can't be read.</summary>
+    private bool _toldUnread;
 
     private void LoadSettings(DriveSnapshot snapshot)
     {
@@ -600,6 +603,7 @@ internal sealed partial class MainForm
         if (snapshot.SettingsProblem is { } unreadable)
         {
             ShowSaveResult(unreadable, Theme.Problem);
+            _toldUnread = true;
             return;
         }
 
@@ -711,6 +715,7 @@ internal sealed partial class MainForm
 
     private void ShowSaveResult(string text, Color color)
     {
+        _toldUnread = false;
         _saveResult.Text = text;
         _saveResult.ForeColor = color;
     }

@@ -44,7 +44,8 @@ internal sealed record DriveSnapshot(
             {
                 var why = !Running ? "The drive is stopped"
                     : Status is null ? "The sync service does not answer"
-                    : Status.Activity is { Looking: true } ? "The drive has just started and is still looked through"
+                    : Status is { State: ServiceState.Starting or ServiceState.Syncing or ServiceState.Offline, Activity: { Looking: true } }
+                        ? "The drive has just started and is still looked through"
                     : "The drive is not syncing";
                 return $"{why}, so OpenCfDrive can't tell whether changes made there are still to be sent. {WhatHappens}";
             }

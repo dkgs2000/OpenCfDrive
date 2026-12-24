@@ -179,9 +179,14 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
         try
         {
             Assert.False(SyncRootRegistrar.IsRegistered(syncRoot));
+            var inside = Directory.CreateDirectory(Path.Combine(syncRoot, "inside")).FullName;
             var registered = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid());
             Assert.True(registered.ShellIntegrated, registered.Message);
             Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+
+            // A folder in it is in a sync root, but has nothing of its own.
+            Assert.True(SyncRootRegistrar.IsSyncRoot(inside));
+            Assert.False(SyncRootRegistrar.IsRegistered(inside));
 
             Directory.Delete(syncRoot, recursive: true);
             Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));

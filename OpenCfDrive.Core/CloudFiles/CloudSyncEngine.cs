@@ -1330,12 +1330,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
-        if (!_changesCounted)
-        {
-            _changesCounted = true;
-            OnActivityChanged();
-        }
-
         if (_server is not { IsOnline: false })
         {
             _shown?.RunDone(); // offline, the folders wait on
@@ -1374,6 +1368,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_changes.IsEmpty)
         {
             SetWaiting(0);
+            ChangesCounted();
             return;
         }
 
@@ -1407,6 +1402,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_server is { IsOnline: false })
         {
             ReportKeptOffline(plan);
+            ChangesCounted();
             _server.CheckNow();
             return;
         }
@@ -1487,6 +1483,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         SetSending(steps);
+        ChangesCounted();
         IDisposable? noListing = null;
         try
         {
@@ -4835,9 +4832,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>The look at the whole drive when the service starts is over.</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    // The first run has sent the local changes from before the start, or
-    // counts them as waiting or failed (Activity).
+    // The first run knows how many local changes there are from before the
+    // start: it sends them now, or they wait for the server (Activity).
     private volatile bool _changesCounted;
+
+    private void ChangesCounted()
+    {
+        if (!_changesCounted)
+        {
+            _changesCounted = true;
+            OnActivityChanged();
+        }
+    }
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);

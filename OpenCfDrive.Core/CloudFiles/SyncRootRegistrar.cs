@@ -216,10 +216,13 @@ public sealed class SyncRootRegistrar
 
     /// <summary>
     /// Whether there is anything to unregister: the folder is a drive, or was
-    /// one until it was deleted, which leaves its Explorer entry behind.
+    /// one until it was deleted, which leaves its Explorer entry behind. A
+    /// folder inside another client's (OneDrive's) is none of its own, though
+    /// Windows gives it that one's sync root.
     /// </summary>
     public static bool IsRegistered(string folder) =>
-        IsSyncRoot(folder) || (!Directory.Exists(folder) && IsShellRegistered(ShellSyncRootId(folder)));
+        IsShellRegistered(ShellSyncRootId(folder)) ||
+        (IsSyncRoot(folder) && !(Path.GetDirectoryName(folder) is { } above && IsSyncRoot(above)));
 
     /// <summary>
     /// The drive's name in Explorer: <paramref name="name"/>, the one the user

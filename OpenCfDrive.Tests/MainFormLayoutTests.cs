@@ -1033,6 +1033,19 @@ public sealed class MainFormLayoutTests
         Assert.Contains(Descendants(form).OfType<TextBox>(), t => t.Text == @"C:\my.conf");
         Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => l.Text == app.Latest!.SettingsProblem);
         Assert.False(save.Enabled);
+
+        // Broken while the page was edited: what was typed stays, not what
+        // Save said meanwhile.
+        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        name.Text = "Photos";
+        form.ShowSnapshot(app.Latest!);
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Latest!.SettingsProblem);
+        form.ShowSnapshot(sample.Latest!);
+        Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => l.Text == app.Latest!.SettingsProblem);
+        Assert.Equal("Photos", name.Text);
+        Assert.Empty(app.Applied);
     });
 
     /// <summary>
@@ -1064,6 +1077,9 @@ public sealed class MainFormLayoutTests
         Assert.StartsWith(
             "The drive is not syncing, so OpenCfDrive can't tell",
             (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = SyncActivity.None } }).UnsentChanges);
+        Assert.StartsWith(
+            "The drive is not syncing, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = new SyncActivity(Looking: true) } }).UnsentChanges);
     }
 
     /// <summary>
