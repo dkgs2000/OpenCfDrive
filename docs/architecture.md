@@ -460,8 +460,9 @@ The invariants below spell out how.
   them. So before the delete of a folder is recorded, each synced item that the
   reports have in it is looked up by its file id (`LocalFileVersion.FindIn`),
   and one that is in a new folder elsewhere is recorded as moved there first
-  (`LocalChanges.MovedWithFolders`). The file id is the file system's own number
-  of the item, which stays with it wherever it is moved on the drive.
+  (`LocalChanges.MovedWithFolders`). The same goes for an item that Windows
+  reports there itself next. The file id is the file system's own number of the
+  item, which stays with it wherever it is moved on the drive.
 - **A delete is read from the drive when the run plans it.** It is reported
   before it happens, and it may not end in a delete:
   - A move out of the drive (Recycle Bin) is announced before Windows downloads

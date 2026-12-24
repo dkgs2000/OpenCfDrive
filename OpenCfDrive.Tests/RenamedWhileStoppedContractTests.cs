@@ -229,8 +229,10 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await GoOfflineAsync(drive, server);
         Assert.Equal("", In(drive, commands));
 
+        var online = drive.Next("The server answers again");
         server.ComeBack();
-        await SyncTwiceAsync(drive);
+        await SyncAsync(drive);
+        await online.WaitAsync(Timeout);
         await SyncTwiceAsync(drive);
         AssertHolds(drive, files);
         Assert.Empty(drive.Problems);
@@ -277,8 +279,10 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
             }
         };
 
+        var online = drive.Next("The server answers again");
         server.ComeBack();
-        await SyncTwiceAsync(drive);
+        await SyncAsync(drive);
+        await online.WaitAsync(Timeout);
         await SyncTwiceAsync(drive);
         Assert.Equal("", said);
         AssertHolds(drive, files);

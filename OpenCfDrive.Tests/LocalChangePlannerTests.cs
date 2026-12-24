@@ -763,6 +763,39 @@ public class LocalChangePlannerTests
         }
     }
 
+    /// <summary>
+    /// A new folder that is moved on takes along what was moved into it, and
+    /// what Windows refused (with a "!"), which is reported before, was not done.
+    /// </summary>
+    [Theory]
+    [InlineData("mv x/f N/f; mv N c/N")]
+    [InlineData("mv x/f N/f; mv N c/N; mv c/N N")]
+    [InlineData("mv x/f N/f; mv N c/N; rd x")]
+    [InlineData("mv x/f N/f; mv N c/N; rd c/N/f")]
+    [InlineData("mv x/f N/f; mv N c/N; mv c/N/f f; rd c/N")]
+    [InlineData("mv x/f N/f; mv N c/N; restart; mv c/N b/N; rd c")]
+    [InlineData("mv x N/x; mv N c/N; mv c/N/x/f b/f; rd c")]
+    [InlineData("mv x/f N/f; sync; mv N c/N; mv c/N b/N; rd c")]
+    [InlineData("mv x N/x; !rd N/x; mv N c/N")]
+    [InlineData("mv x/f N/f; !rd N/f; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/z; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv b/g b/h; mv N/f b/g")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv b/g b/h; rd N/f")]
+    [InlineData("mv x/f b/N/f; !mv b b2; mv b/N/f c/f; rd b")]
+    [InlineData("!mv b/k b/g; mv b b3; rd b3/k")]
+    [InlineData("!mv b/k b/g; mv b b3; mv b3/k b3/h")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; mv b3/f c/f; rd b3")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; rd b3/f")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; mv b3/f b3/h")]
+    public void WhatWentAlongWithANewFolder_IsMoved_AndWhatWindowsRefusedIsNot(string script)
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            new Model(2 + 12 * i).Play("md x; mk x/f; md b; mk b/g; mk b/k; md c; sync; md N; md b/N; " + script);
+        }
+    }
+
     private sealed class Model(int seed) : ILocalSide
     {
         private sealed record Node(long Id, bool IsFolder, int Version);
@@ -825,6 +858,51 @@ public class LocalChangePlannerTests
                 Run(failures: _random.Next(2) * 0.4);
             }
 
+            End();
+        }
+
+        /// <summary>Plays what is written down, one command after the other.</summary>
+        public void Play(string script)
+        {
+            foreach (var words in script.Split("; ").Select(command => command.Split(' ')))
+            {
+                var path = words.Length > 1 ? At(words[1]) : "";
+                switch (words[0])
+                {
+                    case "md" or "mk":
+                        _drive[path] = new Node(++_ids, words[0] == "md", 1);
+                        Report(new LocalChange(0, LocalChangeKind.Changed, path));
+                        break;
+                    case "mv":
+                        Move(path, At(words[2]));
+                        break;
+                    case "!mv":
+                        ReportMove(path, At(words[2]));
+                        break;
+                    case "rd":
+                        Delete(path);
+                        break;
+                    case "!rd":
+                        Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "refused", _drive[path].Id, _drive[path].IsFolder));
+                        break;
+                    case "sync":
+                        Run(failures: 0);
+                        break;
+                    case "restart":
+                        Restart();
+                        break;
+                    default:
+                        throw new ArgumentException(words[0]);
+                }
+            }
+
+            End();
+
+            static string At(string path) => Path.Combine(Root, path.Replace('/', '\\'));
+        }
+
+        private void End()
+        {
             for (var i = 0; i < 3; i++)
             {
                 Run(failures: 0);
@@ -1038,7 +1116,7 @@ public class LocalChangePlannerTests
                 .ToList();
             foreach (var report in reports)
             {
-                if (_watched)
+                if (_tellsIds)
                 {
                     ReportMoved(LocalChanges.MovedWithFolder(_changes, report.FileId, report.LocalPath, IsInNewFolder));
                     ReportMovedWithFolders(report.LocalPath);

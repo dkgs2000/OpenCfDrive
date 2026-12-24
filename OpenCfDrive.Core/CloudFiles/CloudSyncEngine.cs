@@ -1978,7 +1978,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             lock (_reporting)
             {
-                RecordMoved(_changes.MovedWithFolder(fileId, localPath, IsInNewFolder));
+                RecordMoved(LocalChanges.MovedWithFolder(_changes.Pending(), fileId, localPath, IsInNewFolder));
                 if (isDirectory)
                 {
                     RecordMovedWithFolders(localPath);
@@ -2036,7 +2036,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _conflicts.Renamed(oldLocalPath, newLocalPath);
         lock (_reporting)
         {
-            RecordMoved(_changes.MovedWithFolder(fileId, oldLocalPath, IsInNewFolder));
+            RecordMoved(LocalChanges.MovedWithFolder(_changes.Pending(), fileId, oldLocalPath, IsInNewFolder));
             _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
         }
     }
