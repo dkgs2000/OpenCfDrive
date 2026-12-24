@@ -288,6 +288,35 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         AssertHolds(drive, files);
     }
 
+    /// <summary>
+    /// A move, rename or delete that Windows refuses (a program has the file
+    /// open, the folder is not empty) is reported before that all the same: it
+    /// was not made, whatever is done to the item next.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(@"move 5.txt b & (move /y b\5.txt b\3.txt <b\3.txt) & ren b z & del z\5.txt", "a/1.txt=1 a/sub/2.txt=2 c/4.txt=4 z/3.txt=3")]
+    [InlineData(@"move 5.txt b & (move /y b\5.txt b\3.txt <b\3.txt) & ren b z & ren z\5.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 c/4.txt=4 z/3.txt=3 z/6.txt=5")]
+    [InlineData(@"move 5.txt b & (ren b d <b\3.txt) & ren b z & move z\5.txt a & rd /s /q z", "a/1.txt=1 a/5.txt=5 a/sub/2.txt=2 c/4.txt=4")]
+    [InlineData(@"md b\N & move 5.txt b\N & (ren b d <b\3.txt) & move b\N\5.txt a & rd /s /q b", "a/1.txt=1 a/5.txt=5 a/sub/2.txt=2 c/4.txt=4")]
+    [InlineData(@"md b\N & move 5.txt b\N & (move /y b\N\5.txt b\3.txt <b\3.txt) & move b\N a", "a/1.txt=1 a/N/5.txt=5 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4")]
+    [InlineData(@"md b\N & move 5.txt b\N & (move /y b\N\5.txt b\3.txt <b\3.txt) & ren b\3.txt 6.txt & move b\N\5.txt b\3.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=5 b/6.txt=3 c/4.txt=4")]
+    [InlineData(@"md b\N & move a\sub b\N & rd b\N\sub & move b\N c", "a/1.txt=1 b/3.txt=3 c/4.txt=4 c/N/sub/2.txt=2 5.txt=5")]
+    public async Task WhatWindowsRefused_WasNotMade(string commands, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.NotEqual("", In(drive, commands)); // what Windows says of the one it refuses
+
+        var online = drive.Next("The server answers again");
+        server.ComeBack();
+        await SyncAsync(drive);
+        await online.WaitAsync(Timeout);
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>The server and the drive have these files and no others, as WhatIsRenamed_ says them.</summary>
     private void AssertHolds(Drive drive, string files)
     {
