@@ -452,6 +452,19 @@ The invariants below spell out how.
   just before. For placeholders these notifications are the source of truth:
   the file watcher reports a move between folders as delete + create, and its
   own delete and rename events for placeholders are ignored.
+- **A new folder that is moved to another one takes along what was moved into
+  it.** The folder is no placeholder until it is sent, so there is no
+  notification, only the watcher's delete + create, and nothing says that the
+  synced files in it went along: deleting the folder on the server would delete
+  them. So before the delete of a folder is recorded, each synced item that was
+  in it, by the reports or by what was sent already, is looked up by its file id
+  (`LocalFileVersion.FindIn`), and one that is in a new folder elsewhere is
+  recorded as moved there first (`LocalChanges.MovedWithFolders`). The same goes
+  for an item that Windows reports there itself next. The file id is the file
+  system's own number of the item, which stays with it wherever it is moved on
+  the drive. If something is there again when the watcher's delete is handled,
+  no delete is recorded: the server never had the folder, only what was moved
+  into it.
 - **A delete is read from the drive when the run plans it.** It is reported
   before it happens, and it may not end in a delete:
   - A move out of the drive (Recycle Bin) is announced before Windows downloads

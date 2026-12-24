@@ -763,6 +763,56 @@ public class LocalChangePlannerTests
         }
     }
 
+    /// <summary>
+    /// A new folder that is moved on takes along what was moved into it, and
+    /// what Windows refused (with a "!"), which is reported before, was not done.
+    /// The watcher tells of a delete at once, or ("late") when all was done.
+    /// </summary>
+    [Theory]
+    [InlineData("mv x/f N/f; mv N c/N")]
+    [InlineData("mv x/f N/f; mv N c/N; mv c/N N")]
+    [InlineData("mv x/f N/f; mv N c/N; rd x")]
+    [InlineData("mv x/f N/f; mv N c/N; rd c/N/f")]
+    [InlineData("mv x/f N/f; mv N c/N; mv c/N/f f; rd c/N")]
+    [InlineData("mv x/f N/f; mv N c/N; restart; mv c/N b/N; rd c")]
+    [InlineData("mv x N/x; mv N c/N; mv c/N/x/f b/f; rd c")]
+    [InlineData("mv x/f N/f; sync; mv N c/N; mv c/N b/N; rd c")]
+    [InlineData("mv x N/x; !rd N/x; mv N c/N")]
+    [InlineData("mv x/f N/f; !rd N/f; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/z; mv N c/N")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv b/g b/h; mv N/f b/g")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; mv b/g b/h; rd N/f")]
+    [InlineData("mv x/f b/N/f; !mv b b2; mv b/N/f c/f; rd b")]
+    [InlineData("!mv b/k b/g; mv b b3; rd b3/k")]
+    [InlineData("!mv b/k b/g; mv b b3; mv b3/k b3/h")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; mv b3/f c/f; rd b3")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; rd b3/f")]
+    [InlineData("mv x/f b/f; !mv b b2; mv b b3; mv b3/f b3/h")]
+    [InlineData("mv b/g N/f; !mv b N/b; mv N b/N/N")]
+    [InlineData("!mv x/f N/k; mv x b/N/x; mv b/N x; mv b x/x/h")]
+    [InlineData("!mv x/f b/k; mv x b/x; mv b/x N/b")]
+    [InlineData("mv b b2; mv b2/k N/k; !mv N/k x/f; rd b2")]
+    [InlineData("mv x/f k; mv b/g k; mv k g")]
+    [InlineData("mv b/g N/f; mv x/f N/f; mv N c/N")]
+    [InlineData("late; mv x/f N/f; mv N c/N; mv c/N N")]
+    [InlineData("late; rd N; mv b/N N; mv b N/b")]
+    [InlineData("late; mv x/f N/f; rd x; mv N M")]
+    [InlineData("late; mv x/f N/f; rd x; mv N c/N")]
+    [InlineData("late; mv x/f N/f; mv b/k N/k; rd x; rd b; mv N c/N")]
+    [InlineData("late; mv b c/b; mv c/b/g N/g; rd c/b; mv N M")]
+    [InlineData("late; mv x b/x; mv b/x/f N/f; rd b/x; mv N M")]
+    [InlineData("late; mv b b2; mv b2/g N/g; rd b2; mv N c/N")]
+    [InlineData("mv b b2; md b; mv x/f b/f; mv b c/b")]
+    [InlineData("rd b; md b; mv x/f b/f; mv b c/b")]
+    public void WhatWentAlongWithANewFolder_IsMoved_AndWhatWindowsRefusedIsNot(string script)
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            new Model(2 + 12 * i).Play("md x; mk x/f; md b; mk b/g; mk b/k; md c; sync; md N; md b/N; " + script);
+        }
+    }
+
     private sealed class Model(int seed) : ILocalSide
     {
         private sealed record Node(long Id, bool IsFolder, int Version);
@@ -775,6 +825,11 @@ public class LocalChangePlannerTests
         // Windows can still refuse; the watcher tells none, of what was done.
         private readonly bool _tellsIds = seed % 2 == 0;
 
+        // Cloud Files tells only of what is synced; the rest is the watcher's,
+        // which reports a move to another folder as a delete and a new item.
+        private readonly bool _watched = seed % 4 == 2;
+        private readonly HashSet<long> _synced = [];
+
         // The service is stopped and started now and then: only what the
         // journal kept is known then, and what the look at the drive finds.
         private readonly Random? _restarts = seed % 3 == 0 ? new Random(-seed - 1) : null;
@@ -784,6 +839,7 @@ public class LocalChangePlannerTests
         private readonly SortedDictionary<string, Node> _server = new(seed % 4 < 2 ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private readonly List<LocalChange> _changes = [];
         private readonly List<string> _done = [];
+        private Queue<Action>? _late;
         private long _ids;
         private long _seq;
 
@@ -820,13 +876,64 @@ public class LocalChangePlannerTests
                 Run(failures: _random.Next(2) * 0.4);
             }
 
+            End();
+        }
+
+        /// <summary>Plays what is written down, one command after the other.</summary>
+        public void Play(string script)
+        {
+            foreach (var words in script.Split("; ").Select(command => command.Split(' ')))
+            {
+                var path = words.Length > 1 ? At(words[1]) : "";
+                switch (words[0])
+                {
+                    case "md" or "mk":
+                        _drive[path] = new Node(++_ids, words[0] == "md", 1);
+                        Report(new LocalChange(0, LocalChangeKind.Changed, path));
+                        break;
+                    case "mv":
+                        Move(path, At(words[2]));
+                        break;
+                    case "!mv":
+                        ReportMove(path, At(words[2]));
+                        break;
+                    case "rd":
+                        Delete(path);
+                        break;
+                    case "!rd":
+                        Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "refused", _drive[path].Id, _drive[path].IsFolder));
+                        break;
+                    case "sync":
+                        Run(failures: 0);
+                        break;
+                    case "restart":
+                        Restart();
+                        break;
+                    case "late":
+                        _late = new Queue<Action>();
+                        break;
+                    default:
+                        throw new ArgumentException(words[0]);
+                }
+            }
+
+            End();
+
+            static string At(string path) => Path.Combine(Root, path.Replace('/', '\\'));
+        }
+
+        private void End()
+        {
             for (var i = 0; i < 3; i++)
             {
                 Run(failures: 0);
             }
 
+            // A new file moved away and back, in another case, is only told as
+            // written: the server keeps the case it has.
+            (string, Node) Item(KeyValuePair<string, Node> e) => (_watched ? e.Key.ToUpperInvariant() : e.Key, e.Value);
             Assert.True(
-                _drive.ToHashSet().SetEquals(_server),
+                _drive.Select(Item).ToHashSet().SetEquals(_server.Select(Item)),
                 $"Seed {seed}\n{string.Join('\n', _done)}\nhere:   {Text(_drive)}\nserver: {Text(_server)}");
         }
 
@@ -859,6 +966,8 @@ public class LocalChangePlannerTests
             }
         }
 
+        private bool IsWatched(Node node) => _watched && !_synced.Contains(node.Id);
+
         private void Change()
         {
             if (_drive.Count == 0 || _random.Next(5) == 0)
@@ -869,6 +978,25 @@ public class LocalChangePlannerTests
 
             var path = _drive.Keys.ElementAt(_random.Next(_drive.Count));
             var node = _drive[path];
+            if (_watched && _random.Next(3) == 0 && AnyPath() is var made && !_drive.ContainsKey(made) && !LocalChanges.IsUnder(made, path))
+            {
+                // Tidied up: into a new folder, which then goes elsewhere, and what it was in goes.
+                _drive[made] = new Node(++_ids, true, 1);
+                Report(new LocalChange(0, LocalChangeKind.Changed, made));
+                Move(path, Path.Combine(made, Path.GetFileName(path)));
+                if (AnyPath() is var next && !_drive.ContainsKey(next) && !LocalChanges.IsAtOrUnder(next, made))
+                {
+                    Move(made, next);
+                }
+
+                if (_random.Next(3) == 0 && Path.GetDirectoryName(_random.Next(2) == 0 ? made : path)! is var above && _drive.ContainsKey(above))
+                {
+                    Delete(above);
+                }
+
+                return;
+            }
+
             switch (_random.Next(4))
             {
                 case 0 when !node.IsFolder:
@@ -906,7 +1034,7 @@ public class LocalChangePlannerTests
                         break;
                     }
 
-                    if (_tellsIds && _random.Next(8) == 0)
+                    if (_tellsIds && _random.Next(8) == 0 && !IsWatched(node))
                     {
                         ReportMove(path, to); // Windows refused it then
                     }
@@ -924,13 +1052,24 @@ public class LocalChangePlannerTests
         {
             if (!LocalChanges.Same(from, to) && _drive.TryGetValue(to, out var replaced))
             {
-                Report(new LocalChange(0, LocalChangeKind.Deleted, Path.Combine(Path.GetDirectoryName(to)!, NameOf(to)!), null, "replaced", _tellsIds ? replaced.Id : 0));
+                Report(new LocalChange(0, LocalChangeKind.Deleted, Path.Combine(Path.GetDirectoryName(to)!, NameOf(to)!), null, "replaced", _tellsIds && !IsWatched(replaced) ? replaced.Id : 0));
             }
 
             var node = _drive[from];
-            Report(new LocalChange(0, LocalChangeKind.Renamed, from, to, "moved" + (node.IsFolder ? "/" : ""), _tellsIds ? node.Id : 0, node.IsFolder));
+            if (IsWatched(node))
+            {
+                Watch(() => ReportRename(from, to, 0, isFolder: false));
+                return;
+            }
 
-            // As LocalChanges.Renamed does.
+            ReportMoved(LocalChanges.MovedWithFolder(_changes, _tellsIds ? node.Id : 0, from, IsInNewFolder));
+            ReportRename(from, to, _tellsIds ? node.Id : 0, node.IsFolder);
+        }
+
+        /// <summary>As LocalChanges.Renamed does.</summary>
+        private void ReportRename(string from, string to, long fileId, bool isFolder)
+        {
+            Report(new LocalChange(0, LocalChangeKind.Renamed, from, to, "moved" + (isFolder ? "/" : ""), fileId, isFolder));
             foreach (var written in _changes.Where(c => c.Kind == LocalChangeKind.Changed && LocalChanges.IsAtOrUnder(c.LocalPath, from)).ToList())
             {
                 Report(new LocalChange(0, LocalChangeKind.Changed, to + written.LocalPath[from.Length..]));
@@ -939,9 +1078,71 @@ public class LocalChangePlannerTests
 
         private void Move(string from, string to)
         {
+            if (IsWatched(_drive[from]) && !LocalChanges.Same(Path.GetDirectoryName(from)!, Path.GetDirectoryName(to)!) && !_drive.ContainsKey(to))
+            {
+                Take(_drive, to, Take(_drive, from));
+                ReportWatcherDelete(from);
+                Watch(() => Report(new LocalChange(0, LocalChangeKind.Changed, to)));
+                return;
+            }
+
+            var isReplaced = !LocalChanges.Same(from, to) && _drive.ContainsKey(to);
             ReportMove(from, to);
             Take(_drive, to, Take(_drive, from));
+
+            // The watcher tells too of what went from a name, also of what is synced.
+            if (_watched && isReplaced)
+            {
+                ReportWatcherDelete(to);
+            }
+
+            if (_watched && !LocalChanges.Same(Path.GetDirectoryName(from)!, Path.GetDirectoryName(to)!))
+            {
+                ReportWatcherDelete(from);
+            }
         }
+
+        /// <summary>As the engine records it (RecordWatcherDelete).</summary>
+        private void ReportWatcherDelete(string path) => Watch(() =>
+        {
+            ReportMovedWithFolders(path, isNameOfAnother: _changes.Any(c => c.FileId != 0 && LocalChanges.Same(c.LocalPath, path)));
+            if (!_server.ContainsKey(path) && !_drive.ContainsKey(path))
+            {
+                Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "deleted"));
+            }
+        });
+
+        /// <summary>The watcher tells after it was done, in order: at once, or late.</summary>
+        private void Watch(Action report)
+        {
+            if (_late is null)
+            {
+                report();
+            }
+            else
+            {
+                _late.Enqueue(report);
+            }
+        }
+
+        // As the engine does (RecordMoved, RecordMovedWithFolders).
+        private void ReportMoved(MovedItem? item)
+        {
+            if (item is not null)
+            {
+                ReportRename(item.From, item.To, item.FileId, item.RemotePath.EndsWith('/'));
+            }
+        }
+
+        private void ReportMovedWithFolders(string folder, bool isNameOfAnother = false) =>
+            LocalChanges.MovedWithFolders(
+                _changes,
+                folder,
+                isNameOfAnother ? null : at => _server.Where(e => LocalChanges.IsUnder(e.Key, at)).Select(e => new FileRecord { LocalPath = e.Key, RemotePath = "sent" + (e.Value.IsFolder ? "/" : ""), FileId = e.Value.Id }),
+                id => _drive.FirstOrDefault(e => e.Value.Id == id).Key,
+                IsInNewFolder).ForEach(ReportMoved);
+
+        private bool IsInNewFolder(string path) => _drive.TryGetValue(Path.GetDirectoryName(path)!, out var folder) && IsWatched(folder);
 
         /// <summary>Takes a tree off a side; given one, puts that in its place, under names of its own.</summary>
         private static List<(string Below, Node Node)> Take(SortedDictionary<string, Node> side, string path, List<(string Below, Node Node)>? put = null)
@@ -965,26 +1166,48 @@ public class LocalChangePlannerTests
         private void Delete(string path)
         {
             // Windows refuses some: a folder that is not empty, a file that is read only.
-            if (_tellsIds && _restarts?.Next(3) == 0)
+            if (_tellsIds && _restarts?.Next(3) == 0 && !IsWatched(_drive[path]))
             {
                 Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "refused", _drive[path].Id, _drive[path].IsFolder));
                 return;
             }
 
+            var synced = TreeOf(_drive, path).Where(p => !IsWatched(_drive[p])).ToList();
             var reports = TreeOf(_drive, path)
-                .Select(p => new LocalChange(0, LocalChangeKind.Deleted, p, null, "deleted", _tellsIds ? _drive[p].Id : 0, _drive[p].IsFolder))
+                .Select(p => IsWatched(_drive[p])
+                    ? new LocalChange(0, LocalChangeKind.Deleted, p, null, "deleted")
+                    : new LocalChange(0, LocalChangeKind.Deleted, p, null, "deleted", _tellsIds ? _drive[p].Id : 0, _drive[p].IsFolder))
                 .OrderBy(_ => _random.Next())
                 .ToList();
-            reports.ForEach(Report);
-            TreeOf(_drive, path).ForEach(p => _drive.Remove(p));
-            if (_random.Next(8) == 0)
+            foreach (var report in reports)
             {
-                Report(reports[^1]); // both of the drive's signals
+                if (_tellsIds)
+                {
+                    ReportMoved(LocalChanges.MovedWithFolder(_changes, report.FileId, report.LocalPath, IsInNewFolder));
+                    ReportMovedWithFolders(report.LocalPath);
+                }
+
+                Report(report);
+            }
+
+            TreeOf(_drive, path).ForEach(p => _drive.Remove(p));
+
+            // Both of the drive's signals.
+            if (_watched)
+            {
+                synced.ForEach(ReportWatcherDelete);
+            }
+            else if (_random.Next(8) == 0)
+            {
+                Report(reports[^1]);
             }
         }
 
         private void Run(double failures)
         {
+            var late = _late;
+            _late = null;
+            late?.ToList().ForEach(report => report());
             var plan = LocalChangePlanner.Plan(_changes.ToList(), this, Now);
             _done.Add($"run: {string.Join(", ", Steps(plan))}; uploads {string.Join(", ", plan.Uploads.Select(u => Path.GetRelativePath(Root, u.LocalPath)))}");
             plan.Dropped.ToList().ForEach(d => Complete(d.Changes));
@@ -1040,13 +1263,14 @@ public class LocalChangePlannerTests
 
             while (folders.TryDequeue(out var folder))
             {
-                if (held.Any(h => LocalChanges.IsAtOrUnder(folder, h)) || !_drive.TryGetValue(folder, out var node) || (OnServer(folder) is { } known && _server.GetValueOrDefault(known) == node))
+                if (held.Any(h => LocalChanges.IsAtOrUnder(folder, h)) || !_drive.TryGetValue(folder, out var node) || (OnServer(folder) is { } known && _server.GetValueOrDefault(known) == node && !IsWatched(node)))
                 {
                     continue;
                 }
 
                 Assert.False(OnServer(folder) is { } other && _server.GetValueOrDefault(other) is { IsFolder: false }, $"Seed {seed}: a folder over a file\n{string.Join('\n', _done)}");
                 Put(folder);
+                _synced.Add(node.Id);
                 foreach (var inside in _drive.Where(e => LocalChanges.Same(Path.GetDirectoryName(e.Key)!, folder)))
                 {
                     if (inside.Value.IsFolder)
@@ -1063,6 +1287,7 @@ public class LocalChangePlannerTests
             foreach (var upload in uploads.Where(u => !held.Any(h => LocalChanges.IsAtOrUnder(u, h)) && _drive.ContainsKey(u)))
             {
                 Put(upload);
+                _synced.Add(_drive[upload].Id);
             }
 
             var sent = plan.Folders.Concat(plan.Uploads).Where(i => !held.Any(h => LocalChanges.IsAtOrUnder(i.LocalPath, h)));

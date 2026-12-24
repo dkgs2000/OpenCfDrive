@@ -108,7 +108,7 @@ public static class UnreportedRenames
         step.To is { } to && LocalChanges.IsAtOrUnder(path, step.From) ? to + path[step.From.Length..] : path;
 
     /// <summary>Where what is at this path after the steps was before them; null where they left nothing.</summary>
-    private static string? Before(IEnumerable<(string From, string? To)> steps, string path)
+    internal static string? Before(IEnumerable<(string From, string? To)> steps, string path)
     {
         foreach (var (from, to) in steps.Reverse())
         {

@@ -34,6 +34,9 @@ public sealed record LocalChange(
     DateTimeOffset RecordedAt = default,
     bool BeforeStart = false);
 
+/// <summary>An item that was moved with the folder it is in (see <see cref="LocalChanges.MovedWithFolders"/>).</summary>
+public sealed record MovedItem(string From, string To, string RemotePath, long FileId);
+
 /// <summary>
 /// The local changes waiting for the next sync run, in the order they were
 /// reported, as Nextcloud's folder watcher marks paths for its next run.
@@ -230,6 +233,131 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             store.RemovePendingChange(id);
         }
     }
+
+    /// <summary>
+    /// What was moved with a new folder. Of a new folder that is moved to
+    /// another one Windows says that it was deleted and made, and of the synced
+    /// items that were moved into it before it says nothing: they are not where
+    /// the last report of them says, and their file ids tell where they are.
+    /// To be recorded before the delete of a folder they were in, with which
+    /// the server would delete them, and before what is reported of them next.
+    /// </summary>
+    /// <param name="folder">The folder deleted: what was in it by the reports is looked for.</param>
+    /// <param name="sentIn">
+    /// What the server has in a folder already, with file ids, by the path it
+    /// has here. Null when that is another folder's, which had the name before:
+    /// what left that one is reported, so only what was reported last in the
+    /// folder is looked for.
+    /// </param>
+    /// <param name="find">Where the item with an id is now.</param>
+    /// <param name="isInNewFolder">Whether the folder a path is in is not synced yet.</param>
+    public static List<MovedItem> MovedWithFolders(
+        IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>>? sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
+    {
+        var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var sent = sentIn is not null && UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
+
+        // Nothing was moved into it or out of it: so for nearly all that is deleted, and thousands of changes can be waiting.
+        bool Concerns(LocalChange step, string path) => IsUnder(path, folder) || (IsFolder(step) && IsAtOrUnder(folder, path));
+        if (sent.Count == 0 && !steps.Any(c => c.NewLocalPath is { } to && (Concerns(c, c.LocalPath) || Concerns(c, to))))
+        {
+            return [];
+        }
+
+        int In(List<string> places)
+        {
+            var at = places.FindLastIndex(place => IsUnder(place, folder));
+            return sentIn is null && at < places.Count - 1 ? -1 : at;
+        }
+
+        // Folders before what is in them, which goes with them.
+        var moved = new List<MovedItem>();
+        foreach (var (fileId, (remotePath, places)) in Follow(steps, sent)
+                     .Where(i => In(i.Value.Places) >= 0).OrderBy(i => i.Value.Places[In(i.Value.Places)], StringComparer.OrdinalIgnoreCase))
+        {
+            var last = In(places);
+            var from = moved.Aggregate(places[last], (path, other) => IsUnder(path, other.From) ? other.To + path[other.From.Length..] : path);
+
+            // Not if it was reported there since: what was reported after that, Windows refused.
+            if (find(fileId) is { } now && !places.Skip(last + 1).Any(place => Same(place, now)) && !Same(from, now) && isInNewFolder(now))
+            {
+                moved.Add(new MovedItem(from, now, remotePath, fileId));
+            }
+        }
+
+        return moved;
+    }
+
+    /// <summary>
+    /// The same for one item, which is reported at this place now. Not if it
+    /// was there before: Windows refused what was reported of it since then.
+    /// </summary>
+    public static MovedItem? MovedWithFolder(IReadOnlyList<LocalChange> changes, long fileId, string now, Func<string, bool> isInNewFolder) =>
+        fileId != 0 && Follow(changes, [], fileId).TryGetValue(fileId, out var item) && !item.Places.Any(place => Same(place, now)) && isInNewFolder(now)
+            ? new MovedItem(item.Places[^1], now, item.RemotePath, fileId)
+            : null;
+
+    /// <summary>
+    /// Each place the synced items may be at by the reports, the last reported
+    /// one last. The ones before it too: Windows may have refused any of it,
+    /// also a delete.
+    /// </summary>
+    /// <param name="only">Of this item; 0 for all.</param>
+    private static Dictionary<long, (string RemotePath, List<string> Places)> Follow(IReadOnlyList<LocalChange> steps, IEnumerable<FileRecord> sent, long only = 0)
+    {
+        var items = new Dictionary<long, (string RemotePath, List<string> Places)>();
+        foreach (var row in sent)
+        {
+            items[row.FileId] = (row.RemotePath, [row.LocalPath]);
+        }
+
+        foreach (var step in steps)
+        {
+            if (step.NewLocalPath is not { } to)
+            {
+                continue;
+            }
+
+            // What is in a folder goes with it.
+            if (IsFolder(step))
+            {
+                foreach (var (_, places) in items.Values)
+                {
+                    foreach (var place in places.Where(p => IsUnder(p, step.LocalPath)).ToList())
+                    {
+                        AddPlace(places, to + place[step.LocalPath.Length..], isLast: Same(place, places[^1]));
+                    }
+                }
+            }
+
+            if (step.FileId != 0 && (only == 0 || only == step.FileId))
+            {
+                var places = items.GetValueOrDefault(step.FileId).Places ?? [];
+                AddPlace(places, step.LocalPath, isLast: true);
+                AddPlace(places, to, isLast: true);
+                items[step.FileId] = (step.RemotePath!, places);
+            }
+        }
+
+        return items;
+
+        // Each once: a folder can be renamed back and forth many times.
+        static void AddPlace(List<string> places, string place, bool isLast)
+        {
+            if (isLast)
+            {
+                places.RemoveAll(p => Same(p, place));
+                places.Add(place);
+            }
+            else if (!places.Any(p => Same(p, place)))
+            {
+                places.Insert(0, place);
+            }
+        }
+    }
+
+    /// <summary>It is of a folder, or may be: one without an id can be of a new one.</summary>
+    private static bool IsFolder(LocalChange change) => change.IsDirectory || change.FileId == 0;
 
     /// <summary>
     /// A delete or rename of the item, or of a folder above it, is waiting for
@@ -552,8 +680,9 @@ public static class LocalChangePlanner
         // by its file id: it was refused if the item stayed where it was,
         // which something reported of it later says, or the drive now (it may
         // then only not be done yet: null; a move out of the drive downloads
-        // the item first). Or if a renamed one never was at its new name: it
-        // is not there, and nothing reported took it from there; but one from
+        // the item first). Or if a renamed one never was at its new name:
+        // something else is there, or nothing is and the item is nowhere in the
+        // drive, and nothing reported took it from there; but one from
         // before the service was started may have left it since, unreported.
         // (What was renamed meanwhile is found by the look at the start, unless
         // that failed.) For the same reason a folder deleted before that was
@@ -613,8 +742,9 @@ public static class LocalChangePlanner
                 return false;
             }
 
+            // With nothing at the new name, and the item still in the drive: it moved on since, which is reported later.
             return change.NewLocalPath is not { } arrived || change.BeforeStart ||
-                   (side.Find(arrived) is { } there && (there.FileId == 0 || there.FileId == change.FileId)) ||
+                   (side.Find(arrived) is { } there ? there.FileId == 0 || there.FileId == change.FileId : side.Has(change.FileId)) ||
                    left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath));
         }
 
