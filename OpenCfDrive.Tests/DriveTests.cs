@@ -46,16 +46,18 @@ public sealed class DriveTests : IDisposable
         var host = new Host();
         using var drive = new Drive(host, SynchronizationContext.Current!);
         await drive.RefreshAsync();
+        await host.UntilAsync(() => drive.Latest is { Status: not null });
 
         for (var crash = 1; crash <= ServiceRestarts.MaxRestarts; crash++)
         {
-            var crashed = await ServiceOfAsync(drive);
+            // The app starts it again right after it says so.
+            var crashed = drive.Latest!.Status!.ProcessId;
             Crash(crashed);
-            await host.UntilAsync(() => host.Warnings.Count(w => w == "OpenCfDrive: syncing started again") == crash && !drive.Busy);
-            Assert.NotEqual(crashed, await ServiceOfAsync(drive));
+            await host.UntilAsync(() => !drive.Busy && drive.Latest?.Status is { } status && status.ProcessId != crashed);
+            Assert.Equal(crash, host.Warnings.Count(w => w == "OpenCfDrive: syncing started again"));
         }
 
-        Crash(await ServiceOfAsync(drive));
+        Crash(drive.Latest!.Status!.ProcessId);
         await host.UntilAsync(() => host.Warnings.Contains("OpenCfDrive: the sync service keeps crashing") && drive.Latest is { Running: false });
         Assert.False(ServiceControl.IsRunning(Folder));
         Assert.Equal(ServiceRestarts.MaxRestarts + 1, host.Logged.Count(line => line.Contains("heap corruption")));
@@ -87,20 +89,6 @@ public sealed class DriveTests : IDisposable
         Assert.Equal(["Saving", null, "Starting", null], host.Busy);
     });
 
-    /// <summary>The process of the drive's service, once it answers.</summary>
-    private static async Task<int> ServiceOfAsync(Drive drive)
-    {
-        for (var asked = Stopwatch.StartNew(); asked.Elapsed < Patience; await drive.RefreshAsync())
-        {
-            if (drive.Latest?.Status is { } status && ServiceControl.IsRunning(status.SyncRoot))
-            {
-                return status.ProcessId;
-            }
-        }
-
-        throw new TimeoutException("The service does not answer.");
-    }
-
     /// <summary>Ends the process as a crash does, with an exception code.</summary>
     private static void Crash(int processId)
     {
@@ -127,7 +115,17 @@ public sealed class DriveTests : IDisposable
 
         public bool WindowOpen => false;
 
-        public void DriveChanged(Drive drive, bool pulse) => Look();
+        public void DriveChanged(Drive drive, bool pulse)
+        {
+            // One that runs and does not answer yet is asked again, as the
+            // app does every few seconds.
+            if (drive is { Busy: false, Latest: { Running: true, Status: null } })
+            {
+                _ = drive.RefreshAsync();
+            }
+
+            Look();
+        }
 
         public void DriveBusy(Drive drive, string? what) => Look(Busy, what);
 

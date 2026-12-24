@@ -478,10 +478,9 @@ internal sealed class Drive : IDisposable
     {
         if (log is null)
         {
-            return;
+            _host.ShowProblem("OpenCfDrive is still looking at the drive. Try again in a moment.");
         }
-
-        if (File.Exists(log))
+        else if (File.Exists(log))
         {
             _host.Open(log);
         }
