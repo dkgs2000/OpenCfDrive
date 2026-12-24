@@ -268,20 +268,4 @@ public static class DriveSettingsFile
     }
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-
-    /// <summary>
-    /// The drives right now; a broken file counts as empty. Only for
-    /// unregistering, which then does the default folder.
-    /// </summary>
-    public static IReadOnlyList<EffectiveSettings> CurrentDrives()
-    {
-        try
-        {
-            return ResolveDrives(Load());
-        }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
-        {
-            return ResolveDrives(new DriveSettings());
-        }
-    }
 }

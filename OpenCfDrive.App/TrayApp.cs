@@ -851,9 +851,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
         return await RunAsync("Applying the settings", async () =>
         {
-            // Not over a file someone else broke meanwhile: it may name drives
-            // these settings know nothing of.
-            DriveSettingsFile.Load();
+            // Not over a file someone else broke meanwhile, nor over drives
+            // someone added to it that these settings know nothing of.
+            settings = settings with { MoreDrives = DriveSettingsFile.Load().MoreDrives };
 
             // The new folder's too: after the settings were lost, its drive may
             // still run.

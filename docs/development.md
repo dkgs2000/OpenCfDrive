@@ -195,7 +195,8 @@ $sw.ElapsedMilliseconds   # must be milliseconds, never ~60000
 ```
 
 To remove a drive run from source, stop the service and run it once with
-`--unregister` (and `--drive`, or it does every drive in the settings). That
+`--unregister` (and `--drive`, or it does every drive in the settings; one that
+is still running is left alone). That
 removes its Explorer entry and any online-only placeholders and leaves a normal
 folder; the folder itself, which is user data, is never deleted. Sign out or
 restart Explorer afterwards, so the drive disappears from the navigation pane.

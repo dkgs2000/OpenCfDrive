@@ -15,6 +15,15 @@ if (stop || unregister)
     ConsoleOutput.Connect();
 }
 
+// "--unregister --drive=<folder>" means one drive: never every drive, as if
+// none were named.
+if (unregister && args.Where((_, i) => named < 0 || (i != named && i != named + 1))
+        .FirstOrDefault(arg => arg.ToLowerInvariant() is not ("--stop" or "--unregister")) is { } unknown)
+{
+    Console.WriteLine($"'{unknown}' is not known, so nothing is unregistered. The options are --stop, --unregister and --drive <folder>.");
+    return 1;
+}
+
 // --stop: ends the other running copies of this same exe (the installer runs
 // it before replacing or removing the files). Copies elsewhere are left alone.
 // Before the settings are read: it needs none, and works whatever they say.
@@ -47,7 +56,7 @@ try
 }
 catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
 {
-    ConsoleOutput.Connect();
+    ConsoleOutput.Connect(string.IsNullOrWhiteSpace(folder) ? null : folder);
     Console.WriteLine($"Nothing is synced. {ex.Message}");
     return 1;
 }
@@ -98,11 +107,29 @@ return 0;
 
 static int Unregister(string? folder)
 {
+    IReadOnlyList<EffectiveSettings> all;
+    var failed = 0;
+    try
+    {
+        all = DriveSettingsFile.ResolveDrives(DriveSettingsFile.Load());
+    }
+    catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+    {
+        Console.WriteLine(ex.Message);
+        if (folder is not null)
+        {
+            return 1;
+        }
+
+        all = DriveSettingsFile.ResolveDrives(new DriveSettings());
+        Console.WriteLine($"Which drives there are is not known: only '{all[0].SyncRoot.Value}' is unregistered.");
+        failed++;
+    }
+
     IReadOnlyList<EffectiveSettings> drives;
     try
     {
-        drives = DriveSettingsFile.CurrentDrives();
-        drives = folder is null ? drives : [DriveSettingsFile.FindDrive(drives, folder)];
+        drives = folder is null ? all : [DriveSettingsFile.FindDrive(all, folder)];
     }
     catch (InvalidDataException ex)
     {
@@ -111,18 +138,37 @@ static int Unregister(string? folder)
     }
 
     // One that can't be does not keep the others from it.
-    var failed = 0;
-    foreach (var drive in drives)
+    for (var i = 0; i < drives.Count; i++)
     {
+        var (drive, root) = (drives[i], drives[i].SyncRoot.Value);
+
+        // Its service would take the online-only files that go from the folder
+        // for files the user deleted, and delete them on the server.
+        if (ServiceControl.IsRunning(root))
+        {
+            Console.WriteLine($"'{root}' is still synced, so it is not unregistered. Stop it first.");
+            failed++;
+            continue;
+        }
+
+        // The service never ran one that shares files with a drive before it:
+        // its folder may be any folder, and what is in it none of ours.
+        var before = folder is null ? all.Take(i) : all.TakeWhile(d => d != drive);
+        if (DriveOverlap.Find(drive, before) is not null && !SyncRootRegistrar.IsRegistered(root))
+        {
+            Console.WriteLine($"'{root}' was not registered.");
+            continue;
+        }
+
         try
         {
-            var result = new SyncRootRegistrar().Unregister(drive.SyncRoot.Value);
+            var result = new SyncRootRegistrar().Unregister(root);
             Console.WriteLine(result.Message);
             failed += result.Success ? 0 : 1;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Console.WriteLine($"'{drive.SyncRoot.Value}' could not be unregistered: {ex.Message}");
+            Console.WriteLine($"'{root}' could not be unregistered: {ex.Message}");
             failed++;
         }
     }
