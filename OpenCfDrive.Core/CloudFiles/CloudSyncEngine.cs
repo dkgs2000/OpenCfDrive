@@ -119,6 +119,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private readonly LocalChanges _changes;
 
+    /// <summary>Held while a delete or rename is recorded: what goes before it (see <see cref="RecordMoved"/>) is recorded once, and right before.</summary>
+    private readonly object _reporting = new();
+
     /// <summary>Changes already logged as kept while offline, by sequence number.</summary>
     private readonly HashSet<long> _reportedOffline = [];
 
@@ -1973,9 +1976,48 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (!IsServerDelete(remotePath))
         {
-            _changes.Deleted(localPath, remotePath, fileId, isDirectory);
+            lock (_reporting)
+            {
+                RecordMoved(_changes.MovedWithFolder(fileId, localPath, IsInNewFolder));
+                if (isDirectory)
+                {
+                    RecordMovedWithFolders(localPath);
+                }
+
+                _changes.Deleted(localPath, remotePath, fileId, isDirectory);
+            }
+
             ClearState(localPath);
         }
+    }
+
+    /// <summary>Before the delete of a folder is recorded: what went elsewhere with a new folder in it was moved, not deleted.</summary>
+    private void RecordMovedWithFolders(string localFolder) =>
+        LocalChanges.MovedWithFolders(
+            _changes.Pending(), localFolder, folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
+            .ForEach(RecordMoved);
+
+    private void RecordMoved(MovedItem? item)
+    {
+        if (item is not null)
+        {
+            _log?.Invoke($"'{RelativeOf(item.From)}' is '{RelativeOf(item.To)}' by now: moved with its folder.");
+            _changes.Renamed(item.From, item.To, item.RemotePath, null, item.FileId);
+        }
+    }
+
+    /// <summary>Whether a folder above it was made here and is not synced yet.</summary>
+    private bool IsInNewFolder(string localPath)
+    {
+        for (var folder = Path.GetDirectoryName(localPath); folder is not null && LocalChanges.IsUnder(folder, _syncRootPath); folder = Path.GetDirectoryName(folder))
+        {
+            if (!_placeholders.QueryState(folder).IsPlaceholder)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1992,7 +2034,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _conflicts.Renamed(oldLocalPath, newLocalPath);
-        _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
+        lock (_reporting)
+        {
+            RecordMoved(_changes.MovedWithFolder(fileId, oldLocalPath, IsInNewFolder));
+            _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
+        }
     }
 
     /// <summary>
@@ -4085,7 +4131,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remotePath = record?.RemotePath ?? RelativeOf(localPath);
         if (!IsServerDelete(remotePath))
         {
-            _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true);
+            lock (_reporting)
+            {
+                RecordMovedWithFolders(localPath);
+                _changes.Deleted(localPath, remotePath, 0, record?.IsDirectory == true);
+            }
+
             ClearState(localPath);
         }
     }
@@ -4310,6 +4361,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                                    IsStillAt(oldRelative) && UndoMoveHere(move, oldRelative, isDirectory))
         {
             throw new GivenUpException(ex);
+        }
+
+        // Its folder may be a new one that is moved before it is sent too (see LocalChanges.MovedWithFolders).
+        if (move.From.FirstOrDefault(c => c is { Kind: LocalChangeKind.Renamed, FileId: not 0 }) is { } moved)
+        {
+            _store.SetFileId(newRelative + (isDirectory ? "/" : ""), moved.FileId);
         }
 
         return true;

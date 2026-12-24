@@ -204,6 +204,86 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         Assert.DoesNotContain(drive.Logged, m => m.StartsWith("Renamed remote", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// A folder made here and moved to another one before it was sent: Windows
+    /// says that it was deleted, and that there is a new one elsewhere, and
+    /// nothing of what was moved into it. That is only on the server, and goes
+    /// where it is here; also when the folder it was in is deleted then.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 b/3.txt=3 5.txt=5")]
+    [InlineData(@"md b\N & move a\sub b\N & move b\N c", "a/1.txt=1 c/N/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q b", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q b & rd c", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & move a\N c", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/N/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & move a\N\4.txt c", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & md b\N & echo new>b\N\4.txt", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 b/3.txt=3 b/N/4.txt=new 5.txt=5")]
+    [InlineData(@"md b\N & md b\N\S & move c\4.txt b\N\S & echo new>b\N\6.txt & move b\N a", "a/1.txt=1 a/sub/2.txt=2 a/N/S/4.txt=4 a/N/6.txt=new b/3.txt=3 5.txt=5")]
+    [InlineData(@"md b\N & move a\1.txt b\N & move b\N c & ren c z", "a/sub/2.txt=2 b/3.txt=3 z/N/1.txt=1 z/4.txt=4 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & rd /s /q b\N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
+    [InlineData(@"md b\N & move c\4.txt b\N & move b\N a & rd /s /q a\N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5")]
+    public async Task ANewFolderMoved_BeforeItWasSent_TakesWhatWasMovedIntoItAlong(string commands, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.Equal("", In(drive, commands));
+
+        server.ComeBack();
+        await SyncTwiceAsync(drive);
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>The same, and the service stops before anything was sent.</summary>
+    [SkippableTheory]
+    [InlineData("ver>nul", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 b/3.txt=3 5.txt=5")]
+    [InlineData("rd /s /q b", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 5.txt=5")]
+    public async Task ANewFolderMoved_AndThenTheServiceStops_TakesWhatWasMovedIntoItAlong(string then, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        var found = drive.Next("moved with its folder");
+        Assert.Equal("", In(drive, @"md b\N & move c\4.txt b\N & move b\N a"));
+        await found.WaitAsync(Timeout);
+        Assert.Equal("", In(drive, then));
+        await drive.StopAsync();
+
+        server.ComeBack();
+        await drive.StartAsync();
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+    }
+
+    /// <summary>The same while a run is sending what was moved into the folder: one file is on the server there, and the other just got there.</summary>
+    [SkippableTheory]
+    [InlineData("ver>nul", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 a/N/5.txt=5 b/3.txt=3")]
+    [InlineData("rd /s /q b", "a/1.txt=1 a/sub/2.txt=2 a/N/4.txt=4 a/N/5.txt=5")]
+    public async Task ANewFolderMoved_WhileWhatIsInItIsSent_TakesItAlong(string then, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.Equal("", In(drive, @"md b\N & move c\4.txt b\N & move 5.txt b\N"));
+        var said = "not moved";
+        drive.OnLogged = message =>
+        {
+            if (message.StartsWith("Renamed remote", StringComparison.Ordinal) && message.Contains("b/N/5.txt", StringComparison.Ordinal))
+            {
+                drive.OnLogged = null;
+                said = In(drive, @"move b\N a & " + then);
+            }
+        };
+
+        server.ComeBack();
+        await SyncTwiceAsync(drive);
+        await SyncTwiceAsync(drive);
+        Assert.Equal("", said);
+        AssertHolds(drive, files);
+    }
+
     /// <summary>The server and the drive have these files and no others, as WhatIsRenamed_ says them.</summary>
     private void AssertHolds(Drive drive, string files)
     {

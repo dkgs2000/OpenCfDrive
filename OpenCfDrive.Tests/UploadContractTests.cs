@@ -2156,6 +2156,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>Every message, problems too.</summary>
         public ConcurrentQueue<string> Logged { get; } = new();
 
+        /// <summary>Called with every message; the engine goes on when it returns.</summary>
+        public Action<string>? OnLogged { get; set; }
+
         /// <summary>The folders Explorer was told changed.</summary>
         public ConcurrentQueue<string> Told { get; } = new();
 
@@ -2223,6 +2226,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         private void Log(string message)
         {
             Logged.Enqueue(message);
+            OnLogged?.Invoke(message);
             foreach (var (source, text) in _awaited)
             {
                 if (message.Contains(text, StringComparison.Ordinal) && _awaited.TryRemove(source, out _))

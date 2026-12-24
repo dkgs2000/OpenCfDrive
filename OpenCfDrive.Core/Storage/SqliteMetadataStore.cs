@@ -498,6 +498,39 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
+    /// <summary>Records which item on this PC it is.</summary>
+    public void SetFileId(string remotePath, long fileId)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE Files SET FileId = @fileId WHERE RemotePath = @remotePath;";
+        command.Parameters.AddWithValue("@remotePath", remotePath);
+        command.Parameters.AddWithValue("@fileId", fileId);
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// The rows below a directory whose file ids are known. Found by the
+    /// index: asked for each new file or folder that is deleted.
+    /// </summary>
+    public IReadOnlyList<FileRecord> GetWithFileIdIn(string directoryRemotePath)
+    {
+        var directory = directoryRemotePath.TrimEnd('/');
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT * FROM Files WHERE RemotePath > @from AND RemotePath < @to AND FileId <> 0;";
+        command.Parameters.AddWithValue("@from", directory + "/");
+        command.Parameters.AddWithValue("@to", directory + "0"); // the character after '/'
+        using var reader = command.ExecuteReader();
+        var results = new List<FileRecord>();
+        while (reader.Read())
+        {
+            results.Add(FileRecord.FromReader(reader));
+        }
+
+        return results;
+    }
+
     /// <summary>Forgets every hash: the remote now keeps another kind (it was reconfigured).</summary>
     public void ClearHashes()
     {

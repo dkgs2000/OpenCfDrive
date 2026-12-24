@@ -91,6 +91,23 @@ public class SqliteMetadataStoreTests
         SqliteMetadataStore.Open(path, isDrive: true);
     }
 
+    /// <summary>What is in the folder, at any depth, but not in one whose name begins the same.</summary>
+    [Fact]
+    public void GetWithFileIdIn_IsWhatIsInTheFolder_WithAnId()
+    {
+        var store = SqliteMetadataStore.Open(TempDbPath(), isDrive: false);
+        foreach (var path in new[] { "a/new/", "a/new/1.txt", "a/new/sub/2.txt", "a/new/no id.txt", "a/new 2/3.txt", "a/new.txt", "a/new0" })
+        {
+            store.UpsertFile(path, @"C:\drive\" + path, path, fileId: 0, isPlaceholder: true, isDirectory: path.EndsWith('/'), size: 1, modifiedUtc: null);
+            if (path != "a/new/no id.txt")
+            {
+                store.SetFileId(path, 7);
+            }
+        }
+
+        Assert.Equal(["a/new/1.txt", "a/new/sub/2.txt"], store.GetWithFileIdIn("a/new").Select(row => row.RemotePath).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void Delete_RemovesADatabaseThatWasJustRead()
     {

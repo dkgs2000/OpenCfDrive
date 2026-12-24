@@ -34,6 +34,9 @@ public sealed record LocalChange(
     DateTimeOffset RecordedAt = default,
     bool BeforeStart = false);
 
+/// <summary>An item that was moved with the folder it is in (see <see cref="LocalChanges.MovedWithFolders"/>).</summary>
+public sealed record MovedItem(string From, string To, string RemotePath, long FileId);
+
 /// <summary>
 /// The local changes waiting for the next sync run, in the order they were
 /// reported, as Nextcloud's folder watcher marks paths for its next run.
@@ -230,6 +233,90 @@ public sealed class LocalChanges(SqliteMetadataStore store)
             store.RemovePendingChange(id);
         }
     }
+
+    /// <summary>
+    /// What was moved with a new folder. Of a new folder that is moved to
+    /// another one Windows says that it was deleted and made, and of the synced
+    /// items that were moved into it before it says nothing: they are not where
+    /// the last report of them says, and their file ids tell where they are.
+    /// To be recorded before the delete of a folder they were in, with which
+    /// the server would delete them, and before what is reported of them next.
+    /// </summary>
+    /// <param name="folder">The folder deleted: what was in it by the reports is looked for.</param>
+    /// <param name="sentIn">What the server has in a folder already, with file ids, by the path it has here.</param>
+    /// <param name="find">Where the item with an id is now.</param>
+    /// <param name="isInNewFolder">Whether a folder above a path is not synced yet.</param>
+    public static List<MovedItem> MovedWithFolders(
+        IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>> sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
+    {
+        var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var before = UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder);
+
+        // Folders before what is in them, which goes with them.
+        var moved = new List<MovedItem>();
+        foreach (var (fileId, (remotePath, places)) in Follow(steps, before is null ? [] : sentIn(before))
+                     .Where(i => IsUnder(i.Value.Places[^1], folder)).OrderBy(i => i.Value.Places[^1], StringComparer.OrdinalIgnoreCase))
+        {
+            var from = moved.Aggregate(places[^1], (path, other) => IsUnder(path, other.From) ? other.To + path[other.From.Length..] : path);
+            if (find(fileId) is { } now && WasMoved(from, places, now, isInNewFolder))
+            {
+                moved.Add(new MovedItem(from, now, remotePath, fileId));
+            }
+        }
+
+        return moved;
+    }
+
+    /// <summary>The same for one item, which is reported at this place now.</summary>
+    public MovedItem? MovedWithFolder(long fileId, string now, Func<string, bool> isInNewFolder)
+    {
+        lock (_gate)
+        {
+            return MovedWithFolder(_changes, fileId, now, isInNewFolder);
+        }
+    }
+
+    public static MovedItem? MovedWithFolder(IReadOnlyList<LocalChange> changes, long fileId, string now, Func<string, bool> isInNewFolder) =>
+        fileId != 0 && changes.Any(c => c.FileId == fileId) && Follow(changes, [], fileId).TryGetValue(fileId, out var item) && WasMoved(item.Places[^1], item.Places, now, isInNewFolder)
+            ? new MovedItem(item.Places[^1], now, item.RemotePath, fileId)
+            : null;
+
+    /// <summary>Each place the reports have the synced items at, the last one last; not of what was deleted.</summary>
+    /// <param name="only">Of this item; 0 for all.</param>
+    private static Dictionary<long, (string RemotePath, List<string> Places)> Follow(IReadOnlyList<LocalChange> steps, IEnumerable<FileRecord> sent, long only = 0)
+    {
+        var items = new Dictionary<long, (string RemotePath, List<string> Places)>();
+        foreach (var row in sent)
+        {
+            items[row.FileId] = (row.RemotePath, [row.LocalPath]);
+        }
+
+        foreach (var step in steps.Where(s => s.Kind != LocalChangeKind.Changed))
+        {
+            if (step.NewLocalPath is not { } to)
+            {
+                items.Remove(step.FileId);
+                continue;
+            }
+
+            // What is in a folder goes with it. (One without an id may be a new folder.)
+            foreach (var (_, places) in items.Values.Where(i => (step.IsDirectory || step.FileId == 0) && IsUnder(i.Places[^1], step.LocalPath)))
+            {
+                places.Add(to + places[^1][step.LocalPath.Length..]);
+            }
+
+            if (step.FileId != 0 && (only == 0 || only == step.FileId))
+            {
+                items[step.FileId] = (step.RemotePath!, [.. items.GetValueOrDefault(step.FileId).Places ?? [], step.LocalPath, to]);
+            }
+        }
+
+        return items;
+    }
+
+    /// <summary>Not when it is at a place it had before, unless a new folder brought it back there: Windows refused what was reported since.</summary>
+    private static bool WasMoved(string reported, List<string> places, string now, Func<string, bool> isInNewFolder) =>
+        !Same(reported, now) && (!places.Any(place => Same(place, now)) || isInNewFolder(now));
 
     /// <summary>
     /// A delete or rename of the item, or of a folder above it, is waiting for
@@ -613,7 +700,8 @@ public static class LocalChangePlanner
                 return false;
             }
 
-            return change.NewLocalPath is not { } arrived || change.BeforeStart ||
+            // At neither place, and still in the drive: moved on since, which is reported later.
+            return change.NewLocalPath is not { } arrived || change.BeforeStart || side.Has(change.FileId) ||
                    (side.Find(arrived) is { } there && (there.FileId == 0 || there.FileId == change.FileId)) ||
                    left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath));
         }
