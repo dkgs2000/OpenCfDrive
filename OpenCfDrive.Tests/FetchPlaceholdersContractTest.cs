@@ -38,19 +38,22 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         void Add(string directory, PlaceholderEntry entry) =>
             pending.AddOrUpdate(directory, _ => [entry], (_, list) => { lock (list) { list.Add(entry); } return list; });
 
-        Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
+        // Explorer may list the drive by itself as soon as it is there: it waits
+        // for what the server has, too.
+        var filled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
         {
+            await filled.Task.WaitAsync(cancellationToken);
             calls.Enqueue(directory);
             if (!pending.TryRemove(directory, out var list))
             {
-                return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing([]));
+                return new SyncRootConnection.DirectoryListing([]);
             }
 
             lock (list)
             {
-                return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing(list.ToList()));
+                return new SyncRootConnection.DirectoryListing(list.ToList());
             }
         }
 
@@ -75,6 +78,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             var now = DateTimeOffset.UtcNow;
             Add("", new PlaceholderEntry("first.txt", false, 5, now, "first.txt"));
             Add("", new PlaceholderEntry("docs", true, 0, now, "docs/"));
+            filled.SetResult();
 
             var first = Enumerate(syncRoot);
             Assert.Contains("first.txt", first);
