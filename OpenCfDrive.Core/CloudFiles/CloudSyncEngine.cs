@@ -4923,7 +4923,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var leftOut = _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
         if ((taken ?? leftOut.FirstOrDefault()?.To) is { } name)
         {
-            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', keeps its old name on the server: something there was renamed or deleted again before that was found.");
+            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', was not renamed on the server: something there was renamed or deleted again before that was found.");
         }
 
         return renames.Count - leftOut.Count;

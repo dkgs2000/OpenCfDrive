@@ -83,7 +83,10 @@ public static class UnreportedRenames
             places[moved[next]] = path;
             for (var i = 0; row.IsDirectory && i < places.Count; i++)
             {
-                places[i] = After(places[i], (from, path));
+                if (!LocalChanges.Same(places[i], from)) // one that got the name since
+                {
+                    places[i] = After(places[i], (from, path));
+                }
             }
         }
     }

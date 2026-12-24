@@ -180,6 +180,25 @@ public sealed class UnreportedRenamesTests
     }
 
     /// <summary>
+    /// A folder renamed while nobody was told, and then another one, which was
+    /// told, to its old name: the others are found as well.
+    /// </summary>
+    [Fact]
+    public void ANameThatAnotherOneGotSince_KeepsNothingElseFromBeingFound()
+    {
+        FileRecord Row(string path) => new() { RemotePath = path, LocalPath = $@"{Root}\{path}", IsDirectory = true };
+        var (docs, made, pics) = (Row("docs"), Row("new"), Row("pics"));
+        var (renames, taken) = UnreportedRenames.Find(
+            [new($@"{Root}\archive", docs), new($@"{Root}\docs", made), new($@"{Root}\photos", pics)],
+            [new LocalChange(1, LocalChangeKind.Renamed, made.LocalPath, docs.LocalPath)],
+            path => new[] { docs, made, pics }.FirstOrDefault(row => row.LocalPath == path),
+            (_, _) => false);
+
+        Assert.Null(taken);
+        Assert.Equal([new(docs.LocalPath, $@"{Root}\archive", docs), new(pics.LocalPath, $@"{Root}\photos", pics)], renames);
+    }
+
+    /// <summary>
     /// An item at two places, one of them the one the server has it at: it was
     /// not moved, and nothing in the other one was. At two others, one counts.
     /// </summary>
