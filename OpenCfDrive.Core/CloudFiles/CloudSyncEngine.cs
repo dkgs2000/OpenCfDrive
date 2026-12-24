@@ -4907,7 +4907,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             waiting.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
-        if (taken is not null && !_changes.WasReportedAt(taken))
+        if (taken is not null && !_changes.WasReportedAt(taken) && !ConflictCopies.IsConflictCopy(Path.GetFileName(taken))) // once each: this ends
         {
             var aside = ConflictCopies.PathFor(taken, Directory.GetLastWriteTime(taken));
             if (!_placeholders.QueryState(taken).IsPlaceholder)
@@ -4923,7 +4923,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var leftOut = _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
         if ((taken ?? leftOut.FirstOrDefault()?.To) is { } name)
         {
-            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', was not renamed on the server: something there was renamed or deleted again before that was found.");
+            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', was not renamed on the server: something there was renamed or deleted as well.");
         }
 
         return renames.Count - leftOut.Count;

@@ -199,6 +199,26 @@ public sealed class UnreportedRenamesTests
     }
 
     /// <summary>
+    /// A file that got the name of a folder renamed before: what is in the
+    /// folder is not taken for something in the file's place, which would
+    /// give the folder one conflict name after another.
+    /// </summary>
+    [Fact]
+    public void AFileThatGotAFoldersNameSince_TakesNothingInTheFolder()
+    {
+        FileRecord Row(string path, bool isDirectory) => new() { RemotePath = path, LocalPath = $@"{Root}\{path}", IsDirectory = isDirectory };
+        var (docs, sub, list) = (Row("docs", true), Row(@"docs\x", true), Row("list", false));
+        var (renames, taken) = UnreportedRenames.Find(
+            [new($@"{Root}\archive", docs), new($@"{Root}\archive\y", sub), new($@"{Root}\docs", list)],
+            [new LocalChange(1, LocalChangeKind.Renamed, list.LocalPath, docs.LocalPath)],
+            path => new[] { docs, sub, list }.FirstOrDefault(row => row.LocalPath == path),
+            (_, _) => false);
+
+        Assert.Null(taken);
+        Assert.Equal([new(docs.LocalPath, $@"{Root}\archive", docs), new($@"{Root}\archive\x", $@"{Root}\archive\y", sub)], renames);
+    }
+
+    /// <summary>
     /// An item at two places, one of them the one the server has it at: it was
     /// not moved, and nothing in the other one was. At two others, one counts.
     /// </summary>

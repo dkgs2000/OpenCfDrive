@@ -79,11 +79,15 @@ public static class UnreportedRenames
             }
 
             renames.Add(new Rename(from, path, row));
-            steps.Add((from, path));
             places[moved[next]] = path;
+            if (!places.Any(place => LocalChanges.Same(place, from))) // else another item got the name since: this came first
+            {
+                steps.Add((from, path));
+            }
+
             for (var i = 0; row.IsDirectory && i < places.Count; i++)
             {
-                if (!LocalChanges.Same(places[i], from)) // one that got the name since
+                if (!LocalChanges.Same(places[i], from)) // but for that one
                 {
                     places[i] = After(places[i], (from, path));
                 }
