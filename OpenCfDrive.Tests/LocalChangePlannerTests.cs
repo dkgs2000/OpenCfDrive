@@ -800,6 +800,9 @@ public class LocalChangePlannerTests
     [InlineData("late; mv x/f N/f; rd x; mv N M")]
     [InlineData("late; mv x/f N/f; rd x; mv N c/N")]
     [InlineData("late; mv x/f N/f; mv b/k N/k; rd x; rd b; mv N c/N")]
+    [InlineData("late; mv b c/b; mv c/b/g N/g; rd c/b; mv N M")]
+    [InlineData("late; mv x b/x; mv b/x/f N/f; rd b/x; mv N M")]
+    [InlineData("late; mv b b2; mv b2/g N/g; rd b2; mv N c/N")]
     [InlineData("mv b b2; md b; mv x/f b/f; mv b c/b")]
     [InlineData("rd b; md b; mv x/f b/f; mv b c/b")]
     public void WhatWentAlongWithANewFolder_IsMoved_AndWhatWindowsRefusedIsNot(string script)
@@ -1102,7 +1105,7 @@ public class LocalChangePlannerTests
         /// <summary>As the engine records it (RecordWatcherDelete).</summary>
         private void ReportWatcherDelete(string path) => Watch(() =>
         {
-            ReportMovedWithFolders(path, isNameOfAnother: _server.ContainsKey(path));
+            ReportMovedWithFolders(path, isNameOfAnother: _changes.Any(c => c.FileId != 0 && LocalChanges.Same(c.LocalPath, path)));
             if (!_server.ContainsKey(path) && !_drive.ContainsKey(path))
             {
                 Report(new LocalChange(0, LocalChangeKind.Deleted, path, null, "deleted"));

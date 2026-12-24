@@ -4120,10 +4120,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // and reports a move to another folder as a rename. The watcher sees
             // that same move as delete-old + create-new. It only matters for
             // what is no placeholder yet. That can be a new folder with the name
-            // of one that was deleted or moved.
-            var isPlaceholder = record is { IsPlaceholder: true };
-            RecordMovedWithFolders(localPath, isNameOfAnother: isPlaceholder);
-            if (isPlaceholder)
+            // of one that Cloud Files reported.
+            RecordMovedWithFolders(localPath, isNameOfAnother: _changes.Pending().Any(c => c.FileId != 0 && LocalChanges.Same(c.LocalPath, localPath)));
+            if (record is { IsPlaceholder: true })
             {
                 return;
             }
