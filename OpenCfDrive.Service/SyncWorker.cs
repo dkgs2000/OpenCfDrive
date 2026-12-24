@@ -137,8 +137,7 @@ public sealed class SyncWorker(
         }
     }
 
-    /// <summary>rclone's own log, next to the service's: %LOCALAPPDATA%\OpenCfDrive\logs\rclone.log.</summary>
-    private static string RcloneLogPath => Path.Combine(Path.GetDirectoryName(ConsoleOutput.LogPath)!, "rclone.log");
+    private string RcloneLogPath => SyncStatePaths.RcloneLogPath(settings.SyncRoot.Value);
 
     /// <summary>
     /// The rclone remote control to sync through: one the service starts and

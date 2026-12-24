@@ -53,7 +53,30 @@ public sealed record DriveSettings
 
     /// <summary>The app's colours: as Windows' app mode (the default), or always light or dark.</summary>
     public AppTheme? Theme { get; init; }
+
+    /// <summary>The drives after the first, which is the one above; null when there are none (see <see cref="Drives"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SavedDrive>? MoreDrives { get; init; }
+
+    /// <summary>
+    /// Every drive; all other settings count for all of them. The first is kept
+    /// where the only one was before there could be more, so a file from then
+    /// is read as it is.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<SavedDrive> Drives
+    {
+        get => [new SavedDrive(SyncRoot, DriveName, Remote), .. (MoreDrives ?? []).Where(drive => drive is not null)];
+        init
+        {
+            (SyncRoot, DriveName, Remote) = value.Count > 0 ? value[0] : new SavedDrive(null, null, null);
+            MoreDrives = value.Count > 1 ? value.Skip(1).ToList() : null;
+        }
+    }
 }
+
+/// <summary>What the settings hold of one drive; null values as in <see cref="DriveSettings"/>.</summary>
+public sealed record SavedDrive(string? SyncRoot, string? DriveName, string? Remote);
 
 /// <summary>How the app's windows are drawn; kept in the settings file by name.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<AppTheme>))]
@@ -177,7 +200,33 @@ public static class DriveSettingsFile
         File.Move(temp, path, overwrite: true);
     }
 
-    /// <summary>Each setting from the environment, else the settings file, else its default.</summary>
+    /// <summary>
+    /// Every drive, with the settings it runs with. A folder or remote in the
+    /// environment (scripts, tests) means one drive: the first, with those.
+    /// </summary>
+    public static IReadOnlyList<EffectiveSettings> ResolveDrives(DriveSettings saved, Func<string, string?>? environment = null)
+    {
+        environment ??= Environment.GetEnvironmentVariable;
+        var one = Blank(environment(SyncRootVariable)) is not null || Blank(environment(RemoteVariable)) is not null;
+        return saved.Drives
+            .Take(one ? 1 : int.MaxValue)
+            .Select(drive => Resolve(saved with { Drives = [drive] }, environment))
+            .ToList();
+    }
+
+    /// <summary>The drive on this folder, or, when none is named, the only one there is.</summary>
+    /// <exception cref="InvalidDataException">There is no such drive, or there are several and none was named. The message is for the user.</exception>
+    public static EffectiveSettings FindDrive(IReadOnlyList<EffectiveSettings> drives, string? folder)
+    {
+        var found = folder is null
+            ? drives.Count == 1 ? drives[0] : null
+            : drives.FirstOrDefault(drive => !string.IsNullOrWhiteSpace(folder) && SyncStatePaths.NameOf(drive.SyncRoot.Value) == SyncStatePaths.NameOf(folder));
+        return found ?? throw new InvalidDataException(
+            (folder is null ? $"There are {drives.Count} drives. Say which one with --drive <folder>: " : $"'{folder}' is not the folder of a drive in the settings. They have: ") +
+            string.Join(", ", drives.Select(drive => $"'{drive.SyncRoot.Value}'")) + ".");
+    }
+
+    /// <summary>Each setting from the environment, else the settings file, else its default; of the drives, the first.</summary>
     public static EffectiveSettings Resolve(DriveSettings saved, Func<string, string?>? environment = null)
     {
         environment ??= Environment.GetEnvironmentVariable;
@@ -221,18 +270,18 @@ public static class DriveSettingsFile
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     /// <summary>
-    /// The settings in effect right now; a broken file counts as empty. Only
-    /// for unregistering, which then does the default folder.
+    /// The drives right now; a broken file counts as empty. Only for
+    /// unregistering, which then does the default folder.
     /// </summary>
-    public static EffectiveSettings Current()
+    public static IReadOnlyList<EffectiveSettings> CurrentDrives()
     {
         try
         {
-            return Resolve(Load());
+            return ResolveDrives(Load());
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return Resolve(new DriveSettings());
+            return ResolveDrives(new DriveSettings());
         }
     }
 }

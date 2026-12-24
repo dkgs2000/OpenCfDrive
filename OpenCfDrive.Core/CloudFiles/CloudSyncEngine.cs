@@ -513,7 +513,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return ex is IOException && (ex.HResult & 0xFFFF) is SharingViolation or LockViolation;
     }
 
-    private static string UploadGroup(long transfer) => $"opencfdrive/{transfer}";
+    /// <summary>What rclone names an upload in its progress. Drives can share an rclone that the user runs.</summary>
+    private string UploadGroup(long transfer) => $"{SyncStatePaths.NameOf(_syncRootPath)}/{transfer}";
 
     private void KeepTransfer(Transfer ended)
     {

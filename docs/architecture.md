@@ -49,6 +49,16 @@ SQLite state in %LOCALAPPDATA%\OpenCfDrive\state
 - **`OpenCfDrive.Core`** holds everything shared: the interop, the sync
   engine, the rclone clients, the store and the settings.
 
+A drive is its folder. Each one in the settings has a service of its own
+(`--drive <folder>`), with its own rclone, so one that fails or waits for its
+server does not hold up another. What belongs to a drive goes by a hash of its
+folder (`SyncStatePaths.NameOf`): the database, the logs, the pipe, the mutex
+that keeps a second service away, and the name rclone gives its uploads, since
+drives can share an rclone that the user runs. Two drives never have the same
+folder or remote, nor one inside the other's (`DriveOverlap`): a file moved from
+one to the other would be deleted by the first where the second has just put it.
+The service refuses such a drive too, as the settings can be edited by hand.
+
 The provider behaviour is modelled on Microsoft's
 [CloudMirror sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/CloudMirror),
 the reference cfapi provider. Syncing behaves like Nextcloud's and OneDrive's

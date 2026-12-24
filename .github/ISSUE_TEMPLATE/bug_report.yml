@@ -54,5 +54,5 @@ body:
     attributes:
       label: Log
       description: |
-        The lines of the sync service log around the problem, from `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log`. Remove any names you don't want public.
+        The lines of the sync service log around the problem (the app's Troubleshooting page opens it). Remove any names you don't want public.
       render: text

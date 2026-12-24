@@ -953,9 +953,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     /// <summary>The log of the rclone the service runs: where it writes, or where it would.</summary>
     public static string RcloneLogPath(DriveSnapshot? snapshot) =>
-        snapshot?.Status?.Rclone?.LogPath is { Length: > 0 } log
-            ? log
-            : Path.Combine(Path.GetDirectoryName(SyncStatePaths.StateRoot)!, "logs", "rclone.log");
+        snapshot?.Status?.Rclone?.LogPath is { Length: > 0 } log ? log : SyncStatePaths.RcloneLogPath(FolderOf(snapshot));
+
+    private static string FolderOf(DriveSnapshot? snapshot) => snapshot?.Settings.SyncRoot.Value ?? SyncStatePaths.DefaultSyncRoot;
 
     public void OpenRcloneLog()
     {
@@ -1049,9 +1049,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
 
     /// <summary>The service's log file: where the running service writes, or where it would.</summary>
     public static string LogPath(DriveSnapshot? snapshot) =>
-        string.IsNullOrEmpty(snapshot?.Status?.LogPath)
-            ? Path.Combine(Path.GetDirectoryName(SyncStatePaths.StateRoot)!, "logs", "OpenCfDrive.log")
-            : snapshot.Status.LogPath;
+        snapshot?.Status?.LogPath is { Length: > 0 } log ? log : SyncStatePaths.LogPath(FolderOf(snapshot));
 
     public void OpenLog()
     {

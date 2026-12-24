@@ -31,7 +31,16 @@ public static class SyncStatePaths
     }
 
     public static string DatabasePath(string syncRoot) =>
-        Path.Combine(StateRoot, FileNameFor(syncRoot));
+        Path.Combine(StateRoot, NameOf(syncRoot) + ".db");
+
+    /// <summary>Where the logs are: %LOCALAPPDATA%\OpenCfDrive\logs.</summary>
+    public static string LogFolder => Path.Combine(Path.GetDirectoryName(StateRoot)!, "logs");
+
+    /// <summary>The log of the drive's sync service.</summary>
+    public static string LogPath(string syncRoot) => Path.Combine(LogFolder, NameOf(syncRoot) + ".log");
+
+    /// <summary>The log of the rclone that service runs.</summary>
+    public static string RcloneLogPath(string syncRoot) => Path.Combine(LogFolder, NameOf(syncRoot) + "-rclone.log");
 
     /// <summary>Accepts "e2e" or "e2e:" and always returns a valid rclone spec.</summary>
     public static string NormalizeRemote(string? remote)
@@ -47,7 +56,11 @@ public static class SyncStatePaths
         return value[..(colon + 1)] + value[(colon + 1)..].Trim('/');
     }
 
-    private static string FileNameFor(string syncRoot)
+    /// <summary>
+    /// "opencfdrive-&lt;hash of the folder&gt;": a drive is its folder, and what
+    /// belongs to it goes by this name (database, logs, pipe, mutex, uploads).
+    /// </summary>
+    public static string NameOf(string syncRoot)
     {
         var full = Path.GetFullPath(syncRoot);
         full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -56,6 +69,6 @@ public static class SyncStatePaths
         // so "C:\Foo" and "c:\foo" map to the same state database.
         var bytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
         var hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
-        return $"opencfdrive-{hash}.db";
+        return $"opencfdrive-{hash}";
     }
 }

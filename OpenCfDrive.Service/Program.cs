@@ -5,43 +5,63 @@ using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Service;
 
-ConsoleOutput.Connect();
+// --drive <folder>: which drive this is about. Without it, the only one there is.
+var named = Array.FindIndex(args, arg => string.Equals(arg, "--drive", StringComparison.OrdinalIgnoreCase));
+var folder = named < 0 ? null : args.ElementAtOrDefault(named + 1) ?? "";
+var stop = args.Contains("--stop", StringComparer.OrdinalIgnoreCase);
+var unregister = args.Contains("--unregister", StringComparer.OrdinalIgnoreCase);
+if (stop || unregister)
+{
+    ConsoleOutput.Connect();
+}
 
 // --stop: ends the other running copies of this same exe (the installer runs
 // it before replacing or removing the files). Copies elsewhere are left alone.
 // Before the settings are read: it needs none, and works whatever they say.
-if (args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
+if (stop)
 {
     var stopped = StopOtherInstances();
     Console.WriteLine($"Stopped {stopped} running instance(s).");
-    if (!args.Contains("--unregister", StringComparer.OrdinalIgnoreCase))
+    if (!unregister)
     {
         return 0;
     }
 }
 
-if (args.Contains("--unregister", StringComparer.OrdinalIgnoreCase))
+// --unregister: every drive, or the one named. The uninstaller runs it, and
+// leaves none behind.
+if (unregister)
 {
-    var registrar = new SyncRootRegistrar();
-    var result = registrar.Unregister(DriveSettingsFile.Current().SyncRoot.Value);
-    Console.WriteLine(result.Message);
-    return result.Success ? 0 : 1;
+    return Unregister(folder);
 }
 
 // Never on with the defaults when the settings can't be read: that would be
 // another folder's drive, or this one with another remote.
 EffectiveSettings settings;
+string? overlap;
 try
 {
-    settings = DriveSettingsFile.Resolve(DriveSettingsFile.Load());
+    var drives = DriveSettingsFile.ResolveDrives(DriveSettingsFile.Load());
+    settings = DriveSettingsFile.FindDrive(drives, folder);
+    overlap = DriveOverlap.Find(settings, drives.TakeWhile(drive => drive != settings));
 }
 catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
 {
-    Console.WriteLine($"Nothing is synced: the settings can't be read. {ex.Message}");
+    ConsoleOutput.Connect();
+    Console.WriteLine($"Nothing is synced. {ex.Message}");
     return 1;
 }
 
 var syncRoot = settings.SyncRoot.Value;
+ConsoleOutput.Connect(syncRoot);
+
+// The app offers no such drive; the settings were edited by hand. The one
+// before it in the file runs.
+if (overlap is not null)
+{
+    Console.WriteLine($"'{syncRoot}' is not synced. {overlap}");
+    return 1;
+}
 
 // One provider per drive: a second start (the Start Menu shortcut clicked
 // twice) would connect to the same sync root and upload everything twice.
@@ -75,6 +95,40 @@ builder.Services.AddHostedService<SyncWorker>();
 var host = builder.Build();
 host.Run();
 return 0;
+
+static int Unregister(string? folder)
+{
+    IReadOnlyList<EffectiveSettings> drives;
+    try
+    {
+        drives = DriveSettingsFile.CurrentDrives();
+        drives = folder is null ? drives : [DriveSettingsFile.FindDrive(drives, folder)];
+    }
+    catch (InvalidDataException ex)
+    {
+        Console.WriteLine(ex.Message);
+        return 1;
+    }
+
+    // One that can't be does not keep the others from it.
+    var failed = 0;
+    foreach (var drive in drives)
+    {
+        try
+        {
+            var result = new SyncRootRegistrar().Unregister(drive.SyncRoot.Value);
+            Console.WriteLine(result.Message);
+            failed += result.Success ? 0 : 1;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"'{drive.SyncRoot.Value}' could not be unregistered: {ex.Message}");
+            failed++;
+        }
+    }
+
+    return failed == 0 ? 0 : 1;
+}
 
 static int StopOtherInstances()
 {

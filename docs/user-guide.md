@@ -430,8 +430,8 @@ Upgrading keeps the drive's registration and your settings.
 | The app | `%LOCALAPPDATA%\Programs\OpenCfDrive` |
 | Settings | `%LOCALAPPDATA%\OpenCfDrive\settings.json` |
 | Sync state (one database per drive) | `%LOCALAPPDATA%\OpenCfDrive\state\opencfdrive-<hash>.db` |
-| Sync service log | `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log` |
-| rclone's log | `%LOCALAPPDATA%\OpenCfDrive\logs\rclone.log` |
+| Sync service log | `%LOCALAPPDATA%\OpenCfDrive\logs\opencfdrive-<hash>.log` (**Troubleshooting** opens it) |
+| rclone's log | `%LOCALAPPDATA%\OpenCfDrive\logs\opencfdrive-<hash>-rclone.log` |
 | App error log | `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.App.log` |
 | Downloaded rclone | `%LOCALAPPDATA%\OpenCfDrive\rclone` |
 | Downloaded updates | `%LOCALAPPDATA%\OpenCfDrive\updates` |

@@ -12,13 +12,17 @@ namespace OpenCfDrive.Tests;
 /// drive with. It stops before it registers the folder or runs rclone, so
 /// none of these makes a drive.
 /// </summary>
+[Collection(SettingsCollection.Name)]
 public sealed class ServiceStartTests : IDisposable
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
 
+    private readonly string? _settings = Environment.GetEnvironmentVariable(DriveSettingsFile.PathVariable);
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "opencfdrive-start", Guid.NewGuid().ToString("N"));
 
     private string Drive => Path.Combine(_folder, "drive");
+
+    private string Second => Path.Combine(_folder, "second");
 
     private string SettingsPath => Path.Combine(_folder, "settings.json");
 
@@ -35,7 +39,7 @@ public sealed class ServiceStartTests : IDisposable
         SqliteMetadataStore.Open(database, isDrive: false, "box:");
         DriveSettingsFile.Save(new DriveSettings { SyncRoot = Drive, Remote = "nas:" }, SettingsPath);
 
-        using var service = Start();
+        using var service = Start([]);
         try
         {
             using var enough = new CancellationTokenSource(Patience);
@@ -71,6 +75,62 @@ public sealed class ServiceStartTests : IDisposable
     }
 
     /// <summary>
+    /// Of several drives, the app starts the one it means. (The second one's
+    /// folder is another remote's, so that no drive is made of it.)
+    /// </summary>
+    [Fact]
+    public async Task OfSeveralDrives_TheAppStartsTheOneItMeans()
+    {
+        SqliteMetadataStore.Open(SyncStatePaths.DatabasePath(Second), isDrive: false, "box:");
+        SaveTwoDrives("work:");
+        Environment.SetEnvironmentVariable(DriveSettingsFile.PathVariable, SettingsPath);
+
+        Assert.Null(await SyncService.StartAsync(Second));
+        try
+        {
+            Assert.False(ServiceControl.IsRunning(Drive));
+            var status = await ServiceControl.GetStatusAsync(Second, Patience);
+            Assert.Equal((Second, "work:"), (status!.SyncRoot, status.Remote));
+        }
+        finally
+        {
+            Assert.Null(await SyncService.StopAsync(Second));
+        }
+    }
+
+    /// <summary>
+    /// With several drives, one has to be named; and one that shares files with
+    /// one before it, which only settings edited by hand have, does not run.
+    /// </summary>
+    [Theory]
+    [InlineData("work:", null, "There are 2 drives")]
+    [InlineData("work:", "nowhere", "is not the folder of a drive")]
+    [InlineData("nas:photos", "second", "nas:photos is inside nas:")]
+    public async Task ADriveThatCantBeTold_OrSharesFiles_DoesNotStart(string remote, string? named, string says)
+    {
+        SaveTwoDrives(remote);
+
+        using var service = Start(named is null ? [] : ["--drive", Path.Combine(_folder, named)]);
+        try
+        {
+            var said = await service.StandardOutput.ReadToEndAsync().WaitAsync(Patience);
+            await service.WaitForExitAsync().WaitAsync(Patience);
+
+            Assert.Equal(1, service.ExitCode);
+            Assert.Contains(says, said);
+        }
+        finally
+        {
+            End(service);
+        }
+    }
+
+    private void SaveTwoDrives(string secondRemote) =>
+        DriveSettingsFile.Save(
+            new DriveSettings { Drives = [new SavedDrive(Drive, null, "nas:"), new SavedDrive(Second, null, secondRemote)] },
+            SettingsPath);
+
+    /// <summary>
     /// Settings that can't be read are an error, never the default folder with
     /// the default remote.
     /// </summary>
@@ -81,7 +141,7 @@ public sealed class ServiceStartTests : IDisposable
 
         // Should it start all the same, then on this folder, not on the
         // default one, which may be a real drive.
-        using var service = Start((DriveSettingsFile.SyncRootVariable, Drive));
+        using var service = Start([], (DriveSettingsFile.SyncRootVariable, Drive));
         try
         {
             var said = await service.StandardOutput.ReadToEndAsync().WaitAsync(Patience);
@@ -97,9 +157,9 @@ public sealed class ServiceStartTests : IDisposable
         }
     }
 
-    private Process Start(params (string Name, string Value)[] variables)
+    private Process Start(string[] arguments, params (string Name, string Value)[] variables)
     {
-        var info = new ProcessStartInfo(SyncService.ExePath!)
+        var info = new ProcessStartInfo(SyncService.ExePath!, arguments)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -130,7 +190,13 @@ public sealed class ServiceStartTests : IDisposable
 
     public void Dispose()
     {
-        SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(Drive));
+        Environment.SetEnvironmentVariable(DriveSettingsFile.PathVariable, _settings);
+        foreach (var drive in new[] { Drive, Second })
+        {
+            SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(drive));
+            File.Delete(SyncStatePaths.LogPath(drive));
+        }
+
         Directory.Delete(_folder, recursive: true);
     }
 }
