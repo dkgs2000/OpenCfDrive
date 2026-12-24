@@ -178,10 +178,11 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
 
         try
         {
+            // Before it is connected: Explorer may list a new drive at once.
+            server.Failed("the test took it offline");
             Assert.True(connection.Connect(syncRoot), "CfConnectSyncRoot failed.");
             Assert.True(placeholders.EnableOnDemandPopulation(syncRoot));
 
-            server.Failed("the test took it offline");
             Assert.False(Opens(syncRoot), "A folder that cannot be listed was shown as empty.");
             Assert.Empty(calls);
             Assert.True(placeholders.QueryState(syncRoot).Partial, "An offline answer must leave the folder unlisted.");
