@@ -58,6 +58,9 @@ drives can share an rclone that the user runs. Two drives never have the same
 folder or remote, nor one inside the other's (`DriveOverlap`): a file moved from
 one to the other would be deleted by the first where the second has just put it.
 The service refuses such a drive too, as the settings can be edited by hand.
+In the app, `Drive` has what belongs to one: what is known of it, its start and
+stop, its start again after a crash, and the user told of its failures.
+`TrayApp` shows it.
 
 The provider behaviour is modelled on Microsoft's
 [CloudMirror sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/CloudMirror),

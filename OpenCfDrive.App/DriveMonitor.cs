@@ -1,5 +1,6 @@
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.App;
 
@@ -58,6 +59,12 @@ internal sealed record DriveSnapshot(
             };
         }
     }
+
+    /// <summary>The service's log file: where the running service writes, or where it would.</summary>
+    public string LogPath => Status?.LogPath is { Length: > 0 } log ? log : SyncStatePaths.LogPath(Settings.SyncRoot.Value);
+
+    /// <summary>The log of the rclone the service runs, in the same way.</summary>
+    public string RcloneLogPath => Status?.Rclone?.LogPath is { Length: > 0 } log ? log : SyncStatePaths.RcloneLogPath(Settings.SyncRoot.Value);
 
     /// <summary>The remote the service syncs with, or would once started.</summary>
     public string Remote => Status?.Remote ?? Settings.Remote.Value;

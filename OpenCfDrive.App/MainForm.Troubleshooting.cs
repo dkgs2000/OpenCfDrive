@@ -78,8 +78,8 @@ internal sealed partial class MainForm
     {
         ShowService(snapshot);
         ShowRclone(snapshot);
-        _logFile.Text = TrayApp.LogPath(snapshot);
-        _rcloneLogFile.Text = TrayApp.RcloneLogPath(snapshot);
+        _logFile.Text = snapshot.LogPath;
+        _rcloneLogFile.Text = snapshot.RcloneLogPath;
         _settingsFile.Text = DriveSettingsFile.Path;
     }
 
