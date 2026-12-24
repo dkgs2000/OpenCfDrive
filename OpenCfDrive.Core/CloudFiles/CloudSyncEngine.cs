@@ -1228,7 +1228,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
-                DiscoverLocalChanges();
+                DiscoverLocalChanges(atStart: true);
             }
             catch (Exception ex)
             {
@@ -4808,7 +4808,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             using (_reads?.LetGo())
             {
-                DiscoverLocalChanges();
+                DiscoverLocalChanges(atStart: false);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -4827,7 +4827,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the server instead; the deletes made before the service stopped are in
     /// the journal.
     /// </summary>
-    private void DiscoverLocalChanges()
+    /// <param name="atStart">Renames are looked for only then: Windows reports every later one.</param>
+    private void DiscoverLocalChanges(bool atStart)
     {
         _wholeDriveLookedAt = DateTimeOffset.UtcNow;
         int files = 0, folders = 0;
@@ -4839,17 +4840,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var unsynced = Directory.EnumerateFiles(_syncRootPath, "*", options)
             .Where(file => !IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             .ToList();
-        if (DiscoverRenames(allFolders.Concat(unsynced)) is not { } renames)
+        if ((atStart ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
         {
-            DiscoverLocalChanges();
+            DiscoverLocalChanges(atStart);
             return;
         }
 
         foreach (var folder in allFolders)
         {
             // A new one can have the name of one that was renamed.
-            if (!_retries.Has(folder) && !_placeholders.QueryState(folder).IsPlaceholder &&
-                (_store.GetByRemotePath(RelativeOf(folder) + "/") is null || _changes.IsPending(folder)))
+            if (!_retries.Has(folder) && (_store.GetByRemotePath(RelativeOf(folder) + "/") is null || _changes.IsPending(folder)) &&
+                !_placeholders.QueryState(folder).IsPlaceholder)
             {
                 _changes.Changed(folder);
                 _itemStates.WaitingToUpload(folder);
@@ -4900,6 +4901,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
         if (taken is not null)
         {
+            if (_changes.WasReportedAt(taken))
+            {
+                return 0; // that explains it
+            }
+
             var aside = ConflictCopies.PathFor(taken, Directory.GetLastWriteTime(taken));
             if (!_placeholders.QueryState(taken).IsPlaceholder)
             {

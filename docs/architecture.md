@@ -352,8 +352,8 @@ The invariants below spell out how.
   folder above an item is in its place first, and its new name is free. Where
   no order does that, what has the name here gets a conflict name: one of two
   items that took each other's names, a folder that has the name of one deleted
-  meanwhile (which is still on the server), a new folder that something with
-  its name was moved into. A rename that changes only upper and lower case is
+  meanwhile (which is still on the server), a folder that something with its
+  name was moved into. A rename that changes only upper and lower case is
   not found, and one is left out if something was deleted or renamed at its
   names since the start, before it was found.
 - **New folders, empty ones too, are created on the server**

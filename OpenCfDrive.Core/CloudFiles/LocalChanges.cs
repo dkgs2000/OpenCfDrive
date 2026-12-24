@@ -145,8 +145,7 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         var leftOut = new List<string>();
         foreach (var (from, to, row) in renames)
         {
-            var since = Pending().Where(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false }).SelectMany(c => new[] { c.LocalPath, c.NewLocalPath ?? c.LocalPath });
-            if (leftOut.Concat(since).Any(name => new[] { from, to }.Any(own => IsAtOrUnder(own, name) || IsAtOrUnder(name, own))))
+            if (new[] { from, to }.Any(name => WasReportedAt(name) || leftOut.Any(other => Touch(name, other))))
             {
                 leftOut.AddRange([from, to]);
                 continue;
@@ -157,6 +156,16 @@ public sealed class LocalChanges(SqliteMetadataStore store)
         }
 
         return recorded;
+    }
+
+    /// <summary>A delete or rename reported since the start has to do with this name, or with what is above or below it.</summary>
+    public bool WasReportedAt(string localPath)
+    {
+        lock (_gate)
+        {
+            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } &&
+                                     (Touch(c.LocalPath, localPath) || (c.NewLocalPath is { } to && Touch(to, localPath))));
+        }
     }
 
     /// <summary>
@@ -339,6 +348,8 @@ public sealed class LocalChanges(SqliteMetadataStore store)
     }
 
     internal static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Touch(string a, string b) => IsAtOrUnder(a, b) || IsAtOrUnder(b, a);
 
     internal static bool IsAtOrUnder(string path, string root) =>
         Same(path, root) || IsUnder(path, root);
@@ -584,9 +595,9 @@ public static class LocalChangePlanner
                     {
                         stayed = to + stayed[next.LocalPath.Length..];
                     }
-                    else if (LocalChanges.IsUnder(stayed, to) || (next.FileId == change.FileId && LocalChanges.Same(to, stayed)))
+                    else if (LocalChanges.IsAtOrUnder(stayed, to))
                     {
-                        return true; // brought back since
+                        return true; // it was brought back since, or another one took its place
                     }
                 }
             }

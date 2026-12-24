@@ -277,7 +277,8 @@ already downloaded.
 - **Changes made while OpenCfDrive wasn't running** are found and sent when it
   starts. What you renamed or moved is renamed on the server, edited and new
   files are uploaded, and new folders are created. If two folders took each
-  other's names, one of them gets a [conflict name](#conflicts).
+  other's names, or a folder took the name of one you deleted meanwhile, one of
+  them gets a [conflict name](#conflicts).
   Deletes made while it was off are not sent: the missing files come back from
   the server instead. Neither is a rename that only changes upper and lower
   case.

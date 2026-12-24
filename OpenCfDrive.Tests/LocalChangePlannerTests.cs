@@ -379,7 +379,7 @@ public class LocalChangePlannerTests
     /// <summary>
     /// Renamed again while the service was stopped, which is found at the start
     /// from where the journal says the folder is: the server gets one rename,
-    /// from the name it knows; also where Windows had refused the first one.
+    /// from the name it knows.
     /// </summary>
     [Fact]
     public void RenamedAgain_WhileTheServiceIsStopped_IsOneRename()
@@ -419,6 +419,22 @@ public class LocalChangePlannerTests
             changes.Pending().Where(c => c.Kind == LocalChangeKind.Renamed)
                 .Select(c => (Path.GetRelativePath(Root, c.LocalPath).Replace('\\', '/'), Path.GetRelativePath(Root, c.NewLocalPath!).Replace('\\', '/'), c.BeforeStart)));
         Assert.Equal(7, changes.Pending().Last(c => c.Kind == LocalChangeKind.Renamed).FileId);
+        Assert.Equal([true, true, true, false, false], new[] { "new", "docs/sub", "", "b", "journal" }.Select(name => changes.WasReportedAt(Local(name).TrimEnd('\\'))));
+    }
+
+    /// <summary>
+    /// An item renamed, another one renamed to its name, and then, while the
+    /// service was stopped, that one renamed and the first one back: its first
+    /// rename was made, or the other could not have had the name.
+    /// </summary>
+    [Fact]
+    public void ARenameUndone_AfterAnotherTookTheName_WasMade()
+    {
+        var before = InOrder(Renamed("c", "b") with { FileId = 1, BeforeStart = true }, Renamed("a", "c") with { FileId = 2, BeforeStart = true });
+        var atStart = LocalChangePlanner.Plan(before, new Drive().File("c", 1), Now + LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(atStart.Dropped);
+        Assert.Empty(atStart.Later);
+        Assert.Equal(["c -> b", "a -> c"], Steps(atStart));
     }
 
     /// <summary>The service was stopped and started: only what the journal kept is known.</summary>
