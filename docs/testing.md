@@ -157,7 +157,27 @@ While it runs, a drive of yours on that remote shows the folder too.
 .\scripts\tests\E2E-Run.ps1 -Backend remote -Remote "myremote:"
 ```
 
+### Two drives at once
+
+```powershell
+.\scripts\tests\E2E-TwoDrives.ps1
+```
+
+A run of its own, with two drives in one settings file: a service for each, as
+the app starts them, each with its own rclone, and each on a server of its own
+(`rclone serve webdav`). It checks what only two drives can show:
+
+- each shows its own server's files and sends to its own server;
+- a file moved from one drive to the other changes servers;
+- while one drive's server is down, or its service was killed, the other goes on
+  as before, and the first catches up afterwards;
+- the uninstaller's command stops and unregisters both, and nothing is lost.
+
+`Test-Installer.ps1` does the last with the real installer.
+
 ## What every run does
+
+`E2E-Run.ps1`, on any server:
 
 1. Builds the solution, then starts a disposable server process and a private
    `rclone rcd --rc-serve` (the client's rclone).

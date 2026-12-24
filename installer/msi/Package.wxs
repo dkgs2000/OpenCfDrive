@@ -66,7 +66,7 @@
     <!--
       Before the files go: close the app and stop the running service (which
       ends the rclone it runs). On a real uninstall (not the old version's
-      removal during an upgrade) the drive is unregistered, which removes its
+      removal during an upgrade) every drive is unregistered, which removes its
       Explorer entry and leaves an ordinary folder; then the app stops starting
       at sign-in and removes the rclone it downloaded, which no longer runs.
     -->

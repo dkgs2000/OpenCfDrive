@@ -267,7 +267,7 @@ function Wait-ServicePulse([scriptblock]$Condition, [string]$What, [int]$Timeout
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
     $last = "nothing"
     try {
-        $pipe.Connect(10000)
+        $pipe.Connect($TimeoutSeconds * 1000)
         $writer = New-Object System.IO.StreamWriter($pipe)
         $writer.AutoFlush = $true
         $writer.WriteLine("watch")
@@ -284,6 +284,17 @@ function Wait-ServicePulse([scriptblock]$Condition, [string]$What, [int]$Timeout
         }
     } finally {
         $pipe.Dispose()
+    }
+}
+
+# Those of the folders that are registered with Explorer as a drive.
+function Get-RegisteredDrives([string[]]$Folders) {
+    $manager = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
+    foreach ($key in @(Get-ChildItem $manager -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "OpenCfDrive*" })) {
+        $roots = Get-Item (Join-Path $key.PSPath "UserSyncRoots") -ErrorAction SilentlyContinue
+        if ($roots) {
+            $roots.GetValueNames() | ForEach-Object { $roots.GetValue($_) } | Where-Object { $Folders -contains $_ }
+        }
     }
 }
 
