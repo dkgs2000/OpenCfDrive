@@ -103,7 +103,9 @@ public class WithdrawnRequestContractTest(ITestOutputHelper output)
             }
         }
 
-        Assert.DoesNotContain(log, line => line.Contains("failed", StringComparison.OrdinalIgnoreCase));
+        var answer = Assert.Single(log, line => line.StartsWith("CF_OPERATION_TYPE_ACK_", StringComparison.Ordinal));
+        Assert.Contains(@"\a.txt' not needed", answer);
+        Assert.Contains("0x8007018E", answer);
         Assert.Empty(problems);
     }
 

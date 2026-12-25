@@ -1709,7 +1709,9 @@ public sealed class SyncRootConnection : IDisposable
         {
             if (!Acknowledge(info, type))
             {
-                _log?.Invoke($"{type} not needed: Windows had taken the request back.");
+                _log?.Invoke(
+                    $"{type} for '{Marshal.PtrToStringUni(info.NormalizedPath)}' not needed: " +
+                    $"Windows had taken the request back ({HResult.Describe(RequestCanceled)}).");
             }
         }
         catch (Exception ex)
