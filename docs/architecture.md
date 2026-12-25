@@ -517,6 +517,11 @@ The invariants below spell out how.
   while the service was stopped; but not where the file it was to replace is
   still in the drive, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
+  The drive can be ahead of the reports: a new folder is moved away with what
+  was moved into it, another file gets the name there, and the watcher tells of
+  the folder a moment later. So a renamed item that is at neither name, and that
+  nothing told of since, waits for that report, for 30 s at most, and whatever
+  has to do with its names waits with it.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at
   that moment. A program that saves by putting the old file aside, the new one
