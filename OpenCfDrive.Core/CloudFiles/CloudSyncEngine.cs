@@ -3094,7 +3094,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (!IsOwnChangeInFlight(localPath, remotePath, listedAt))
+                if (IsOwnChangeInFlight(localPath, remotePath, listedAt))
+                {
+                    // Such as the step of an edit that found this version, and
+                    // is not over yet: the next run puts it in place.
+                    LookAgainAtFolderOf(remotePath);
+                }
+                else
                 {
                     await ApplyServerVersionAsync(localPath, remotePath, version.Size, version.ModifiedUtc, version.Hash).ConfigureAwait(false);
                 }
