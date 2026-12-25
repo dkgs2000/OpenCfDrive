@@ -850,15 +850,21 @@ The invariants below spell out how.
   - The shell's `Unregister` now and then returns, or throws "Element not
     found", while the entry stays: about one in fifty times with several roots
     registered and removed side by side. So the registrar checks the entry is
-    gone and asks again, up to three times, and says so in its message if it
-    stays.
+    gone and asks again, up to three times, and fails if it stays.
+  - Only our own folders are unregistered (`IsRegistered`): those whose sync
+    root Windows says is OpenCfDrive's (`CF_SYNC_ROOT_INFO_PROVIDER`; it says so
+    whatever the drive's name is), or that are none and have our Explorer entry
+    left. The settings can be edited by hand and name OneDrive's folder, and
+    what goes from there, OneDrive deletes on its server.
   - Unregistering must leave an ordinary folder. Neither `CfUnregisterSyncRoot`
     nor the shell's `Unregister` reliably removes placeholders that only exist
     on the server, and orphaned ones can no longer be opened or even deleted
     ("The cloud file provider exited unexpectedly"). So the registrar
     re-registers the folder for a moment, connects a throwaway provider that
     only acknowledges deletes (not the sync engine, so nothing reaches a
-    server), deletes those online-only placeholders, and unregisters again.
+    server), deletes those online-only placeholders, and unregisters again. It
+    does not go beyond a link: that may lead to another drive, whose service
+    would delete those files on its server.
     Running `--unregister` on a folder left behind by an earlier version cleans
     it the same way.
   - Never unregister to "reset" policies: unregistering permanently deletes

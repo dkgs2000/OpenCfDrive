@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -215,14 +216,30 @@ public sealed class SyncRootRegistrar
     }
 
     /// <summary>
-    /// Whether there is anything to unregister: the folder is a drive, or was
-    /// one until it was deleted, which leaves its Explorer entry behind. A
-    /// folder inside another client's (OneDrive's) is none of its own, though
-    /// Windows gives it that one's sync root.
+    /// Whether there is anything to unregister: the folder is a drive of ours,
+    /// or was one until it was deleted, which leaves its Explorer entry
+    /// behind. Another client's (OneDrive's) is not, also where such an entry
+    /// is left of a drive that was in the folder before; nor a folder inside
+    /// one or inside a drive, though Windows gives it that one's sync root.
     /// </summary>
-    public static bool IsRegistered(string folder) =>
-        IsShellRegistered(ShellSyncRootId(folder)) ||
-        (IsSyncRoot(folder) && !(Path.GetDirectoryName(folder) is { } above && IsSyncRoot(above)));
+    public static bool IsRegistered(string folder)
+    {
+        var provider = ProviderOf(folder);
+        var above = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)));
+        return provider is null or ProviderName &&
+               (IsShellRegistered(ShellSyncRootId(folder)) || (provider is not null && !(above is not null && IsSyncRoot(above))));
+    }
+
+    /// <summary>The program whose sync root the folder is, or is in; null when it is in none.</summary>
+    private static string? ProviderOf(string folder)
+    {
+        const uint ProviderInfo = 2;
+        return IsSyncRoot(folder) &&
+               CfApi.Succeeded(CfApi.CfGetSyncRootProviderInfoByPath(
+                   folder, ProviderInfo, out var info, (uint)Marshal.SizeOf<CF_SYNC_ROOT_PROVIDER_INFO>(), out _))
+            ? info.ProviderName
+            : null;
+    }
 
     /// <summary>
     /// The drive's name in Explorer: <paramref name="name"/>, the one the user
@@ -254,10 +271,12 @@ public sealed class SyncRootRegistrar
     public static string? NameProblem(string name) =>
         name.TrimStart().StartsWith('@') ? "The drive's name can't start with @: Windows refuses such a name." : null;
 
+    /// <param name="providerName">Another program's, in the tests.</param>
     internal RegistrationResult RegisterWithDriverOnly(
         string syncRootPath,
         Guid syncRootId,
-        Guid providerId)
+        Guid providerId,
+        string providerName = ProviderName)
     {
         var identity = BuildIdentity(syncRootId, providerId);
         var identityPtr = Marshal.AllocHGlobal(identity.Length);
@@ -272,7 +291,7 @@ public sealed class SyncRootRegistrar
             var registration = new CF_SYNC_REGISTRATION
             {
                 StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
-                ProviderName = ProviderName,
+                ProviderName = providerName,
                 ProviderVersion = ProviderVersion,
                 SyncRootIdentity = identityPtr,
                 SyncRootIdentityLength = (uint)identity.Length,
@@ -371,6 +390,14 @@ public sealed class SyncRootRegistrar
             return new RegistrationResult(false, CloudFilesCapability.Current.Reason);
         }
 
+        // The settings, edited by hand, may name any folder. Another program
+        // would take the files that go from its folder below for files the user
+        // deleted, and delete them on its server.
+        if (IsSyncRoot(syncRootPath) && !IsRegistered(syncRootPath))
+        {
+            return new RegistrationResult(false, $"'{syncRootPath}' is not a drive of OpenCfDrive but another program's synced folder, or in a synced folder. It is left as it is.");
+        }
+
         // Unregistering must leave a folder the user can use and delete.
         //  1. CfUnregisterSyncRoot removes the driver registration and turns
         //     downloaded placeholders into normal files.
@@ -401,7 +428,12 @@ public sealed class SyncRootRegistrar
             CfApi.CfUnregisterSyncRoot(syncRootPath);
         }
 
-        var success = wasRegistered && (CfApi.Succeeded(hr) || shellRemoved);
+        // It would lead to a drive that is none any more.
+        if (shellRegistered && !shellRemoved)
+        {
+            return new RegistrationResult(false, $"The entry of '{syncRootPath}' in Explorer could not be removed ('{shellId}').");
+        }
+
         var message = wasRegistered
             ? $"Unregistered sync root '{syncRootPath}'" + (shellRemoved ? $" ('{shellId}')" : string.Empty) + "."
             : $"'{syncRootPath}' was not registered.";
@@ -410,12 +442,7 @@ public sealed class SyncRootRegistrar
             message += $" Removed {cleaned} online-only placeholder(s) left in the folder.";
         }
 
-        if (shellRegistered && !shellRemoved)
-        {
-            message += $" Its Explorer entry ('{shellId}') could not be removed.";
-        }
-
-        return new RegistrationResult(success, message, ShellIntegrated: shellRemoved);
+        return new RegistrationResult(wasRegistered, message, ShellIntegrated: shellRemoved);
     }
 
     /// <summary>
@@ -493,7 +520,8 @@ public sealed class SyncRootRegistrar
     /// With a throwaway provider connected, deletes the files that have no
     /// local data. The provider acknowledges the deletes, and answers every
     /// folder listing with nothing new, so folders that were never fully
-    /// listed can be walked too.
+    /// listed can be walked too. Not beyond a link: what it leads to may be
+    /// another drive, whose service would delete the files on its server.
     /// </summary>
     private static int DeletePlaceholdersWithoutLocalData(string syncRootPath)
     {
@@ -566,7 +594,7 @@ public sealed class SyncRootRegistrar
             syncRootPath, table, IntPtr.Zero, CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE, out var key));
         try
         {
-            foreach (var file in Directory.EnumerateFiles(syncRootPath, "*", SearchOption.AllDirectories))
+            foreach (var file in CloudPlaceholderService.ItemsIn(syncRootPath, (ref FileSystemEntry entry) => !entry.IsDirectory))
             {
                 try
                 {

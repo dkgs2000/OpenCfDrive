@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Win32;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Interop;
@@ -206,6 +207,116 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The settings, edited by hand, may name OneDrive's folder, or another
+    /// program may have the folder of a drive that was deleted, whose Explorer
+    /// entry stayed. Unregistering leaves it as it is, with what is only
+    /// online in it: what goes from there, OneDrive deletes on its server.
+    /// </summary>
+    [SkippableFact]
+    public void AnotherProgramsFolder_IsLeftAsItIs()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-shell", Guid.NewGuid().ToString("N"));
+        var syncRoot = Directory.CreateDirectory(Path.Combine(root, "theirs")).FullName;
+        var registrar = new SyncRootRegistrar();
+        try
+        {
+            // Ours, whatever its name is.
+            var ours = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid(), "Photos");
+            Assert.True(ours.Success, ours.Message);
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+
+            // Only the entry is left of it, and that is still ours to remove.
+            Assert.True(CfApi.Succeeded(CfApi.CfUnregisterSyncRoot(syncRoot)));
+            Assert.True(SyncRootRegistrar.IsShellRegistered(SyncRootRegistrar.ShellSyncRootId(syncRoot)));
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+
+            var registered = registrar.RegisterWithDriverOnly(syncRoot, Guid.NewGuid(), Guid.NewGuid(), "Another program");
+            Assert.True(registered.Success, registered.Message);
+            Placeholders.Create(syncRoot, new RcloneItemMetadata("f.txt", "f.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false));
+
+            Assert.True(SyncRootRegistrar.IsSyncRoot(syncRoot));
+            Assert.False(SyncRootRegistrar.IsRegistered(syncRoot));
+            var refused = registrar.Unregister(syncRoot);
+            output.WriteLine(refused.Message);
+            Assert.False(refused.Success);
+            Assert.True(IsSyncRoot(syncRoot));
+            Assert.True(File.Exists(Path.Combine(syncRoot, "f.txt")));
+
+            // The other program gone, it can be removed. Without an entry, ours is what we registered.
+            Assert.True(CfApi.Succeeded(CfApi.CfUnregisterSyncRoot(syncRoot)));
+            var removed = registrar.Unregister(syncRoot);
+            Assert.True(removed.Success, removed.Message);
+            Assert.False(SyncRootRegistrar.IsRegistered(syncRoot));
+            Assert.True(registrar.RegisterWithDriverOnly(syncRoot, Guid.NewGuid(), Guid.NewGuid()).Success);
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot));
+            Assert.True(SyncRootRegistrar.IsRegistered(syncRoot + "\\"));
+        }
+        finally
+        {
+            CfApi.CfUnregisterSyncRoot(syncRoot);
+            registrar.Unregister(syncRoot);
+            TryDelete(root);
+        }
+    }
+
+    /// <summary>
+    /// A link in the drive may lead to another drive, whose service would take
+    /// the files that go from there for files the user deleted.
+    /// </summary>
+    [SkippableFact]
+    public void Unregister_LeavesAlone_WhatALinkLeadsTo()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-shell", Guid.NewGuid().ToString("N"));
+        var syncRoot = Path.Combine(root, "drive");
+        var link = Path.Combine(syncRoot, "link");
+        var registrar = new SyncRootRegistrar();
+
+        // Both look like files that are only online.
+        var elsewhere = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName, "theirs.txt");
+        var inside = Path.Combine(Directory.CreateDirectory(Path.Combine(syncRoot, "folder")).FullName, "ours.txt");
+        foreach (var file in new[] { elsewhere, inside })
+        {
+            File.WriteAllText(file, "content");
+            File.SetAttributes(file, FileAttributes.Offline);
+        }
+
+        try
+        {
+            using (var made = Process.Start(new ProcessStartInfo("cmd.exe", ["/d", "/c", "mklink", "/j", link, Path.GetDirectoryName(elsewhere)!]) { CreateNoWindow = true })!)
+            {
+                made.WaitForExit();
+                Assert.Equal(0, made.ExitCode);
+            }
+
+            var registered = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid());
+            Assert.True(registered.Success, registered.Message);
+            var removed = registrar.Unregister(syncRoot);
+            output.WriteLine(removed.Message);
+            Assert.True(removed.Success, removed.Message);
+            Assert.False(File.Exists(inside)); // it does look into the drive's own folders
+            Assert.True(File.Exists(elsewhere));
+        }
+        finally
+        {
+            if (Directory.Exists(link))
+            {
+                Directory.Delete(link); // the link, not what it leads to
+            }
+
+            registrar.Unregister(syncRoot);
+            TryDelete(root);
+        }
+    }
+
+    /// <summary>
     /// Asks the Cloud Files driver directly. Placeholder attributes are not
     /// usable here: Windows masks them for processes outside the system
     /// directories (see docs/architecture.md, placeholder compatibility mode).
@@ -229,34 +340,12 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
             output.WriteLine(registered.Message);
             Assert.True(registered.ShellIntegrated, registered.Message);
 
-            // Placeholders are created by the drive's provider, the process
-            // that connected it, as the engine does. Unconnected, Windows
-            // refuses a file inside the folder placeholder (0x801F0005), unless
-            // another test in this process happens to have a drive connected.
             // Unregistering then runs with no provider, as on uninstall.
-            Assert.True(CfApi.Succeeded(CfApi.CfConnectSyncRoot(
+            Placeholders.Create(
                 syncRoot,
-                [new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NONE }],
-                IntPtr.Zero,
-                CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
-                out var key)));
-            PlaceholderCreationResult created;
-            try
-            {
-                created = new CloudPlaceholderService().CreatePlaceholders(syncRoot,
-                [
-                    new RcloneItemMetadata("d/", "d", 0, DateTimeOffset.UtcNow, IsDirectory: true),
-                    new RcloneItemMetadata("d/g.txt", "d/g.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false),
-                    new RcloneItemMetadata("f.txt", "f.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false),
-                ]);
-            }
-            finally
-            {
-                CfApi.CfDisconnectSyncRoot(key);
-            }
-
-            created.Errors.ToList().ForEach(output.WriteLine);
-            Assert.Equal(3, created.Created);
+                new RcloneItemMetadata("d/", "d", 0, DateTimeOffset.UtcNow, IsDirectory: true),
+                new RcloneItemMetadata("d/g.txt", "d/g.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false),
+                new RcloneItemMetadata("f.txt", "f.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false));
 
             if (orphanedFirst)
             {
