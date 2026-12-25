@@ -1192,6 +1192,10 @@ public sealed partial class MainFormLayoutTests
 
         Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added).Problem);
         Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added with { Remote = "elsewhere:" }).Problem);
+
+        // One that failed is no drive: its service runs only to say why.
+        app.Latest = app.Latest with { Status = latest.Status with { State = ServiceState.Failed } };
+        Assert.Null(DriveList.Check(app.Drives, added).Problem);
         app.Latest = app.Latest with { Status = null, Running = false };
         Assert.Null(DriveList.Check(app.Drives, added).Problem);
     }

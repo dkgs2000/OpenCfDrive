@@ -846,6 +846,7 @@ public class LocalChangePlannerTests
     [InlineData("!rd x/f; mv x N/x; late; mv N c/N; md N; mk N/x; early")]
     [InlineData("rd b; md b; mv x/f b/f; late; mv b c/b; md b; mk b/f; early")]
     [InlineData("mv x/f N/f; !mv N/f b/g; early")]
+    [InlineData("mv x M; mv b x; md M/N; mv M/f M/N/f; late; mv M/N c/N; rd x")]
     [InlineData("mv x/f N/f; late; mv N c/N; mv c/N N; early")]
     [InlineData("mv b b2; md b; mv x/f b/f; mv b c/b")]
     [InlineData("rd b; md b; mv x/f b/f; mv b c/b")]

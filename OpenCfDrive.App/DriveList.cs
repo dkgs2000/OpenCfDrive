@@ -189,7 +189,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
     /// </summary>
     private static List<EffectiveSettings> Taken(IEnumerable<IDrive> drives) =>
         drives.SelectMany(drive =>
-            drive.Latest?.Status is { Remote: { Length: > 0 } remote } && remote != drive.Settings.Remote.Value
+            drive.Latest?.Status is { State: not (ServiceState.Failed or ServiceState.Unavailable), Remote: { Length: > 0 } remote } && remote != drive.Settings.Remote.Value
                 ? new[] { drive.Settings, drive.Settings with { Remote = new EffectiveSetting(remote, SettingSource.SettingsFile, "") } }
                 : [drive.Settings]).ToList();
 

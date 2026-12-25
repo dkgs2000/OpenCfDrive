@@ -288,10 +288,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>>? sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
     {
         var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
-
-        // By the name the folder had before what waits, and, sent since it was moved, by this one.
-        string?[] names = sentIn is null ? [] : [folder, UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder)];
-        var sent = names.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(name => sentIn!(name)).ToList();
+        var sent = sentIn is not null && UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
 
         // Nothing was moved into it or out of it: so for nearly all that is deleted, and thousands of changes can be waiting.
         bool Concerns(LocalChange step, string path) => IsUnder(path, folder) || (IsFolder(step) && IsAtOrUnder(folder, path));
