@@ -835,8 +835,8 @@ public sealed partial class MainFormLayoutTests
         form.ShowSettingsPage();
         Application.DoEvents();
 
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
-        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
+        var folder = Field<TextBox>(form, "Drive folder");
+        var remote = Field<ComboBox>(form, "rclone remote");
         var save = ShownButton(form, "Save");
         folder.Text = @"D:\Elsewhere";
         remote.Text = "other:backup";
@@ -892,8 +892,8 @@ public sealed partial class MainFormLayoutTests
                 fresh.Show();
                 fresh.ShowSettingsPage();
                 fresh.Bounds = form.Bounds;
-                Descendants(fresh).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder").Text = folder.Text;
-                Descendants(fresh).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text = remote.Text;
+                Field<TextBox>(fresh, "Drive folder").Text = folder.Text;
+                Field<ComboBox>(fresh, "rclone remote").Text = remote.Text;
                 Application.DoEvents();
 
                 // Each page, the Settings page last, where the window was.
@@ -1089,7 +1089,7 @@ public sealed partial class MainFormLayoutTests
         form.ShowDrive(app.Drives[0]);
         form.Show();
         form.ShowSettingsPage();
-        Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text = "box:";
+        Field<ComboBox>(form, "rclone remote").Text = "box:";
         Application.DoEvents();
 
         var save = ShownButton(form, "Save");
@@ -1105,14 +1105,14 @@ public sealed partial class MainFormLayoutTests
         Read(null, new DriveSettings { Remote = "nas:", DriveName = "Nas", RcloneConfig = @"C:\my.conf" });
         form.ShowDrive(app.Drives[0]);
         Application.DoEvents();
-        Assert.Equal("nas:", Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text);
+        Assert.Equal("nas:", Field<ComboBox>(form, "rclone remote").Text);
         Assert.Contains(Descendants(form).OfType<TextBox>(), t => t.Text == @"C:\my.conf");
         Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == problem);
         Assert.False(ShownButton(form, "Discard changes").Enabled);
 
         // Broken while the page was edited: what was typed stays, not what
         // Save said meanwhile.
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        var name = Field<TextBox>(form, "Drive name");
         name.Text = "Photos";
         Read(problem);
         form.ShowDrive(app.Drives[0]);
@@ -1204,8 +1204,8 @@ public sealed partial class MainFormLayoutTests
         form.ShowSettingsPage();
         Application.DoEvents();
 
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var name = Field<TextBox>(form, "Drive name");
+        var folder = Field<TextBox>(form, "Drive folder");
         var save = ShownButton(form, "Save");
         Assert.True(Shown(name));
         Assert.Equal("Work", name.Text);
@@ -1530,28 +1530,32 @@ public sealed partial class MainFormLayoutTests
         public static FakeApp Several(params (string State, string Name)[] drives)
         {
             var root = Path.GetDirectoryName(Root)!;
-            var fakes = drives.Select(drive =>
-            {
-                var latest = One(drive.State).Latest!;
-                var folder = Path.Combine(root, drive.Name.Split(' ')[0]);
-                var remote = drive.State == "not set up" ? null : $"box:{drive.Name}";
-                return new FakeDrive(latest with
-                {
-                    Entry = latest.Entry with
-                    {
-                        Saved = new SavedDrive(folder, drive.Name, remote),
-                        Settings = latest.Settings with
-                        {
-                            SyncRoot = latest.Settings.SyncRoot with { Value = folder },
-                            Remote = remote is null ? latest.Settings.Remote : latest.Settings.Remote with { Value = remote },
-                            DriveName = drive.Name,
-                        },
-                    },
-                    Status = latest.Status is { } status ? status with { SyncRoot = folder, Remote = remote! } : null,
-                    RemoteInfo = latest.RemoteInfo is { } info ? info with { Remote = SyncStatePaths.NormalizeRemote(remote!) } : null,
-                });
-            });
+            var fakes = drives.Select(drive => Drive(
+                drive.State,
+                new SavedDrive(Path.Combine(root, drive.Name.Split(' ')[0]), drive.Name, drive.State == "not set up" ? null : $"box:{drive.Name}")));
             return new FakeApp([.. fakes]);
+        }
+
+        /// <summary>One with these settings, in this state.</summary>
+        public static FakeDrive Drive(string state, SavedDrive saved)
+        {
+            var latest = One(state).Latest!;
+            var (folder, remote) = (saved.SyncRoot!, saved.Remote);
+            return new FakeDrive(latest with
+            {
+                Entry = latest.Entry with
+                {
+                    Saved = saved,
+                    Settings = latest.Settings with
+                    {
+                        SyncRoot = latest.Settings.SyncRoot with { Value = folder },
+                        Remote = remote is null ? latest.Settings.Remote : latest.Settings.Remote with { Value = remote },
+                        DriveName = saved.DriveName,
+                    },
+                },
+                Status = latest.Status is { } status ? status with { SyncRoot = folder, Remote = remote! } : null,
+                RemoteInfo = latest.RemoteInfo is { } info ? info with { Remote = SyncStatePaths.NormalizeRemote(remote!) } : null,
+            });
         }
 
         private static FakeApp One(string state)
@@ -1806,6 +1810,49 @@ public sealed partial class MainFormLayoutTests
             return Refuses;
         }
 
+        /// <summary>The drives to add, in order.</summary>
+        public List<SavedDrive> Added { get; } = [];
+
+        /// <summary>Adds it, up to date, unless that is refused; and tells the window, if there is one, as the app does.</summary>
+        public async Task<(IDrive? Added, string? Problem)> AddDriveAsync(SavedDrive saved)
+        {
+            Added.Add(saved);
+            await (SavingDrive?.Task ?? Task.CompletedTask);
+            if (Refuses is not null)
+            {
+                return (null, Refuses);
+            }
+
+            Fakes.Add(Samples.Drive("up to date", saved));
+            Window?.ShowDrives();
+            return (Fakes[^1], null);
+        }
+
+        /// <summary>The drives to remove, in order.</summary>
+        public List<IDrive> Removed { get; } = [];
+
+        /// <summary>Takes it away unless that is refused; the last one leaves a drive to set up.</summary>
+        public async Task<string?> RemoveDriveAsync(IDrive drive)
+        {
+            Removed.Add(drive);
+            await (SavingDrive?.Task ?? Task.CompletedTask);
+            if (Refuses is null)
+            {
+                Fakes.Remove((FakeDrive)drive);
+                if (Fakes.Count == 0)
+                {
+                    Fakes.Add(Samples.App("not set up").Fakes[0]);
+                }
+
+                Window?.ShowDrives();
+            }
+
+            return Refuses;
+        }
+
+        /// <summary>The window to tell when there are other drives.</summary>
+        public MainForm? Window { get; set; }
+
         /// <summary>How often rclone was to be asked again.</summary>
         public int RcloneChecks { get; private set; }
 
@@ -1837,7 +1884,11 @@ public sealed partial class MainFormLayoutTests
 
         public bool Ask(string title, string question) => Answer(question);
 
-        public void Tell(string problem, string title = "OpenCfDrive") => throw new InvalidOperationException($"Not expected to tell: {problem}");
+        /// <summary>What was told in a message; null where none is expected.</summary>
+        public List<string>? Told { get; set; }
+
+        public void Tell(string problem, string title = "OpenCfDrive") =>
+            (Told ?? throw new InvalidOperationException($"Not expected to tell: {problem}")).Add($"{title}: {problem}");
 
         /// <summary>The windows asked for, in order.</summary>
         public List<(IDrive? Drive, WindowPage? Page)> Windows { get; } = [];
@@ -1870,6 +1921,12 @@ public sealed partial class MainFormLayoutTests
                     // What a window's code throws fails the test, instead of
                     // a dialog on the screen that waits for someone.
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
+
+                    // What a window waits for goes on on its thread, as in the
+                    // app, also between two calls of DoEvents, which else leave
+                    // the thread without a context.
+                    SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                    WindowsFormsSynchronizationContext.AutoInstall = false;
                     action();
                 }
                 catch (Exception ex)

@@ -1,6 +1,7 @@
 using System.Reflection;
 using OpenCfDrive.App;
 using OpenCfDrive.Core.Configuration;
+using OpenCfDrive.Tests.TestSupport;
 using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Tests;
@@ -44,12 +45,12 @@ public sealed partial class MainFormLayoutTests
         Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == "Syncing");
 
         form.ShowSettingsPage();
-        Assert.Equal("Photos", Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name").Text);
+        Assert.Equal("Photos", Field<TextBox>(form, "Drive name").Text);
         form.ActiveControl = rows[1];
         Press(form, Keys.Up);
         Assert.Same(work, form.Drive);
-        Assert.Equal("Work", Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name").Text);
-        Assert.Equal("box:Work", Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text);
+        Assert.Equal("Work", Field<TextBox>(form, "Drive name").Text);
+        Assert.Equal("box:Work", Field<ComboBox>(form, "rclone remote").Text);
 
         form.ShowGeneralPage();
         rows[1].PerformClick();
@@ -93,7 +94,7 @@ public sealed partial class MainFormLayoutTests
             return answer;
         };
         form.ShowSettingsPage();
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        var name = Field<TextBox>(form, "Drive name");
         name.Text = "Office";
 
         Rows(form)[1].PerformClick();
@@ -132,7 +133,7 @@ public sealed partial class MainFormLayoutTests
         var work = app.Fakes[0];
         using var form = Opened(app);
         form.ShowSettingsPage();
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        var name = Field<TextBox>(form, "Drive name");
         void Save(string to, string? refuses, bool written, Action? meanwhile = null)
         {
             name.Text = to;
@@ -172,6 +173,47 @@ public sealed partial class MainFormLayoutTests
 
         Save("Barn", refuses: null, written: true, meanwhile: () => name.Text = "Attic");
         Assert.Equal(("Attic", true), (name.Text, form.Edited));
+
+        // Both: what is being saved is in the fields again, and only what was typed since is an edit.
+        var folder = Field<TextBox>(form, "Drive folder");
+        void LeaveAndComeBack(string saving)
+        {
+            Rows(form)[1].PerformClick();
+            Application.DoEvents();
+            Rows(form)[0].PerformClick();
+            Application.DoEvents();
+            Assert.Equal((work, saving), (form.Drive, name.Text));
+        }
+
+        Save("Loft", refuses: null, written: true, meanwhile: () =>
+        {
+            LeaveAndComeBack("Loft");
+            folder.Text = @"C:\elsewhere";
+        });
+        Assert.Equal(("Loft", @"C:\elsewhere", true), (name.Text, folder.Text, form.Edited));
+        folder.Text = work.Settings.SyncRoot.Value;
+        Assert.False(form.Edited);
+
+        // Not saved: it is the user's edit still.
+        Save("Shed", refuses: "The disk is full.", written: false, meanwhile: () => LeaveAndComeBack("Shed"));
+        Assert.Equal(("Shed", true), (name.Text, form.Edited));
+
+        // Nor does a try to save another drive meanwhile, which is refused, change that.
+        Save("Hut", refuses: null, written: true, meanwhile: () =>
+        {
+            var saves = app.SavedDrives.Count;
+            Rows(form)[1].PerformClick();
+            Application.DoEvents();
+            name.Text = "Pictures";
+            ShownButton(form, "Save").PerformClick();
+            Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == App.Drive.BusyWithSomethingElse);
+            Assert.Equal(saves, app.SavedDrives.Count);
+            ShownButton(form, "Discard changes").PerformClick();
+            Rows(form)[0].PerformClick();
+            Application.DoEvents();
+            Assert.Equal("Hut", name.Text);
+        });
+        Assert.Equal(("Hut", false), (name.Text, form.Edited));
     });
 
     /// <summary>The remotes follow rclone's config, also while one is typed: that stays, and so does the place in it.</summary>
@@ -181,7 +223,7 @@ public sealed partial class MainFormLayoutTests
         var app = Samples.App("up to date");
         using var form = Opened(app);
         form.ShowSettingsPage();
-        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
+        var remote = Field<ComboBox>(form, "rclone remote");
         remote.Focus();
         remote.Text = "nas:pictures";
         remote.Select(4, 3);
@@ -222,8 +264,8 @@ public sealed partial class MainFormLayoutTests
         using var form = Opened(app);
         form.Go(app.Drives[1], WindowPage.Settings);
         Application.DoEvents();
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
-        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
+        var name = Field<TextBox>(form, "Drive name");
+        var remote = Field<ComboBox>(form, "rclone remote");
         var save = ShownButton(form, "Save");
         bool Says(string text) => Descendants(form).OfType<Label>().Any(l => Shown(l) && l.Text.Contains(text, StringComparison.Ordinal));
 
@@ -245,7 +287,258 @@ public sealed partial class MainFormLayoutTests
         Assert.Equal((app.Drives[1], app.Fakes[1].Latest!.Entry.Saved with { DriveName = "Pictures" }), (drive, saved));
     });
 
-    /// <summary>One drive is shown, not chosen: no highlight, no stop for the Tab key, no line below it.</summary>
+    /// <summary>
+    /// "Add a drive" asks for a remote, and suggests a folder and a name that
+    /// no other drive has, as long as the user typed none. The drive is only
+    /// added with the button; then the window shows it.
+    /// </summary>
+    [Fact]
+    public void AddADrive_SuggestsAFolderAndAName_AndShowsTheNewOne() => Sta.Run(() =>
+    {
+        var app = Samples.App("two drives");
+        using var form = Opened(app);
+        app.Window = form;
+        Page(form, "Add a drive").Checked = true;
+        var remote = Field<ComboBox>(form, "rclone remote");
+        var folder = Field<TextBox>(form, "Drive folder");
+        var name = Field<TextBox>(form, "Drive name");
+        var add = ShownButton(form, "Add drive");
+        Assert.Equal(("", "", "", false), (remote.Text, folder.Text, name.Text, add.Enabled));
+        Assert.Equal(["box:", "a-remote-with-a-long-name:"], remote.Items.Cast<string>());
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        remote.Text = "nas:holiday pictures of 2026";
+        Assert.Equal((Path.Combine(home, "holiday pictures of 2026"), "holiday pictures of 2026", true), (folder.Text, name.Text, add.Enabled));
+        name.Text = "Holidays";
+        remote.Text = "nas:holiday pictures of 2027";
+        Assert.Equal((Path.Combine(home, "holiday pictures of 2027"), "Holidays"), (folder.Text, name.Text));
+
+        // What is filled in stays while the user looks at a drive.
+        Rows(form)[1].PerformClick();
+        Application.DoEvents();
+        Assert.True(Shown(ShownButton(form, "Sync now")));
+        Page(form, "Add a drive").Checked = true;
+        Assert.Equal("Holidays", name.Text);
+        Assert.Empty(app.Added);
+
+        // Refused: the page says why, and what is filled in stays.
+        app.Refuses = "'photos' is not empty.";
+        add.PerformClick();
+        Application.DoEvents();
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Refuses);
+        Assert.Equal((true, "Holidays", 2), (add.Enabled, name.Text, app.Drives.Count));
+
+        // So does a message, when the user has gone on to something else.
+        (app.Told, app.SavingDrive) = ([], new TaskCompletionSource());
+        add.PerformClick();
+        ClickWithMouse(Rows(form)[1]);
+        app.SavingDrive.SetResult();
+        Application.DoEvents();
+        Assert.Equal([$"The drive was not added: {app.Refuses}"], app.Told);
+        Page(form, "Add a drive").Checked = true;
+
+        app.Refuses = null;
+        app.SavingDrive = new TaskCompletionSource();
+        add.PerformClick();
+        Assert.False(add.Enabled); // once is enough
+        app.SavingDrive.SetResult();
+        Application.DoEvents();
+        Assert.Equal(new SavedDrive(Path.Combine(home, "holiday pictures of 2027"), "Holidays", "nas:holiday pictures of 2027"), app.Added[^1]);
+        Assert.Equal(["Work", "Photos", "Holidays"], Rows(form).Select(r => r.Text));
+        Assert.Same(app.Drives[2], form.Drive);
+        Assert.True(Shown(ShownButton(form, "Sync now")));
+        Page(form, "Add a drive").Checked = true;
+        Assert.Equal(("", "", ""), (remote.Text, folder.Text, name.Text)); // for the next one
+
+        // The next one, typed while one is added, is not lost.
+        remote.Text = "nas:songs of 2026";
+        (var sent, app.SavingDrive) = (folder.Text, new TaskCompletionSource());
+        add.PerformClick();
+        name.Text = "Concerts";
+        remote.Text = "nas:concerts of 2026";
+        app.SavingDrive.SetResult();
+        Application.DoEvents();
+        Assert.Equal((sent, 4), (app.Added[^1].SyncRoot, app.Drives.Count));
+        Assert.Equal(("nas:concerts of 2026", Path.Combine(home, "concerts of 2026"), "Concerts", true), (remote.Text, folder.Text, name.Text, add.Enabled));
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == "'songs of 2026' was added.");
+
+        ShownButton(form, "Cancel").PerformClick();
+        Assert.Equal(("", "", 4), (remote.Text, folder.Text, app.Drives.Count));
+        Assert.True(Shown(ShownButton(form, "Sync now")));
+    });
+
+    /// <summary>
+    /// Only another remote brings another suggestion: by the time the name is
+    /// typed, the folder suggested may be there, made by the user.
+    /// </summary>
+    [Fact]
+    public void AddADrive_KeepsTheFolder_WhileTheRemoteIsTheSame() => Sta.Run(() =>
+    {
+        var app = Samples.App("up to date");
+        using var form = Opened(app);
+        Page(form, "Add a drive").Checked = true;
+        Field<ComboBox>(form, "rclone remote").Text = "nas:plans";
+        var folder = Field<TextBox>(form, "Drive folder");
+        var suggested = folder.Text;
+
+        // Taken since, as a folder that is there is.
+        app.Fakes.Add(Samples.Drive("up to date", new SavedDrive(suggested, "plans", "box:plans")));
+        Field<TextBox>(form, "Drive name").Text = "Plans of the house";
+        Assert.Equal(suggested, folder.Text);
+        Field<ComboBox>(form, "rclone remote").Text = "nas:plans/";
+        Assert.Equal(suggested + " 2", folder.Text);
+    });
+
+    /// <summary>What can't be a drive is not asked for: the page says what is missing.</summary>
+    [Fact]
+    public void AddADrive_SaysWhatIsMissing() => Sta.Run(() =>
+    {
+        var app = Samples.App("up to date");
+        using var form = Opened(app);
+        Page(form, "Add a drive").Checked = true;
+        void Refused(string remote, string folder, string name, string why)
+        {
+            Field<ComboBox>(form, "rclone remote").Text = remote;
+            Field<TextBox>(form, "Drive folder").Text = folder;
+            Field<TextBox>(form, "Drive name").Text = name;
+            ShownButton(form, "Add drive").PerformClick();
+            Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text.Contains(why, StringComparison.Ordinal));
+        }
+
+        Refused("", @"C:\new", "New", "Choose an rclone remote");
+        Refused(":memory:", @"C:\new", "New", "Choose an rclone remote");
+        Refused("nas:", "new", "New", "must be a full path");
+        Refused("nas:", @"C:\new", "@New", "can't start with @");
+        app.SettingsProblem = "The file is not valid.";
+        Refused("nas:", @"C:\new", "New", "The file is not valid.");
+        Assert.Empty(app.Added);
+    });
+
+    /// <summary>
+    /// Removing a drive asks first, and says what becomes of its folder and
+    /// of what is not sent yet. Then the window shows the status of another
+    /// one: not its settings, which look the same.
+    /// </summary>
+    [Fact]
+    public void RemovingADrive_IsAskedAboutFirst() => Sta.Run(() =>
+    {
+        var app = Samples.App("two drives");
+        var (work, photos) = (app.Fakes[0], app.Fakes[1]);
+        using var there = new FolderOf(photos);
+        using var form = Opened(app);
+        app.Window = form;
+        var (asked, answer) = (new List<string>(), false);
+        app.Answer = question =>
+        {
+            asked.Add(question);
+            return answer;
+        };
+        form.Go(photos, WindowPage.Settings);
+        ShownButton(form, "Remove drive...").PerformClick();
+        var question = Assert.Single(asked);
+        Assert.StartsWith("Photos is removed from OpenCfDrive. Nothing is deleted on the server.", question, StringComparison.Ordinal);
+        Assert.Contains($"{photos.Settings.SyncRoot.Value} stops being a drive", question, StringComparison.Ordinal);
+        Assert.Contains("3 changes there are not synced yet.", question, StringComparison.Ordinal);
+        Assert.Empty(app.Removed);
+
+        // It could not be: it stays, and the page says why.
+        (answer, app.Refuses) = (true, "The service did not stop.");
+        ShownButton(form, "Remove drive...").PerformClick();
+        Application.DoEvents();
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Refuses);
+        Assert.Same(photos, form.Drive);
+
+        // In a message too, when the user has closed the window meanwhile.
+        (app.Told, app.SavingDrive) = ([], new TaskCompletionSource());
+        ShownButton(form, "Remove drive...").PerformClick();
+        form.Visible = false;
+        app.SavingDrive.SetResult();
+        Application.DoEvents();
+        Assert.Equal([$"Photos: {app.Refuses}"], app.Told);
+        form.Visible = true;
+
+        app.Refuses = null;
+        ShownButton(form, "Remove drive...").PerformClick();
+        Application.DoEvents();
+        Assert.Equal([photos, photos, photos], app.Removed);
+        Assert.Same(work, form.Drive);
+        Assert.True(Shown(ShownButton(form, "Sync now")));
+
+        // The last one too: then there is one to set up, nothing to remove, and none to add beside it.
+        Assert.True(Page(form, "Add a drive").Visible);
+        form.ShowSettingsPage();
+        ShownButton(form, "Remove drive...").PerformClick();
+        Application.DoEvents();
+        Assert.EndsWith($"The folder {work.Settings.SyncRoot.Value} is not there, so nothing stays in it.", asked[^1], StringComparison.Ordinal);
+        Assert.Equal("Not set up", Assert.Single(Rows(form)).Line);
+        Assert.False(Page(form, "Add a drive").Visible);
+        form.ShowSettingsPage();
+        Assert.DoesNotContain(Descendants(form).OfType<Button>(), b => Shown(b) && b.Text == "Remove drive...");
+    });
+
+    /// <summary>
+    /// Whoever gives up a disk that is not there is told what may be on it
+    /// only: changes that are not sent, or that the app can't tell.
+    /// </summary>
+    [Fact]
+    public void RemovingADriveOnAMissingDisk_SaysWhatIsNotSent() => Sta.Run(() =>
+    {
+        var app = Samples.App("two drives");
+        var photos = app.Fakes[1];
+        photos.Latest = In(photos.Latest!, Path.Combine(Disks.Missing, "Photos"));
+        using var form = Opened(app);
+        var asked = "";
+        app.Answer = question =>
+        {
+            asked = question;
+            return false;
+        };
+        form.Go(photos, WindowPage.Settings);
+        ShownButton(form, "Remove drive...").PerformClick();
+        Assert.Contains("is not there now. If it is on a disk you can plug in, do that first", asked, StringComparison.Ordinal);
+        Assert.Contains("3 changes there are not synced yet.", asked, StringComparison.Ordinal);
+
+        photos.Latest = photos.Latest with { Running = false, Status = null };
+        ShownButton(form, "Remove drive...").PerformClick();
+        Assert.Contains("can't tell whether changes made there are still to be sent", asked, StringComparison.Ordinal);
+    });
+
+    /// <summary>
+    /// The folder and name suggested are the remote's own name, or that of the
+    /// folder in it, as Windows takes them, and neither is another drive's or
+    /// there already.
+    /// </summary>
+    [Theory]
+    [InlineData("photos:", "photos")]
+    [InlineData("photos", "photos")]
+    [InlineData("nas:work/plans/", "plans")]
+    [InlineData("nas,vfs_cache=off:", "nas")]
+    [InlineData("nas:a?b. ", "a b")]
+    [InlineData("nas:@home", "home")]
+    [InlineData("Work:", "Work 3")] // named like the one drive, and in the other's folder
+    [InlineData("nas:there", "there 2")]
+    [InlineData("", null)]
+    [InlineData(":memory:", null)]
+    public void AFolderAndANameAreSuggested(string remote, string? name)
+    {
+        var below = Directory.CreateTempSubdirectory("opencfdrive-suggest").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(below, "there"));
+            IDrive[] drives =
+            [
+                Samples.Drive("up to date", new SavedDrive(@"C:\elsewhere", "work", "box:")),
+                Samples.Drive("up to date", new SavedDrive(Path.Combine(below, "Work 2"), "Plans of the house", "box:")),
+            ];
+            Assert.Equal(name is null ? null : (Path.Combine(below, name), name), DriveSuggestion.For(remote, drives, below));
+        }
+        finally
+        {
+            Directory.Delete(below, recursive: true);
+        }
+    }
+
+    /// <summary>One drive is shown, not chosen: no highlight and no stop for the Tab key.</summary>
     [Fact]
     public void ALoneDrive_IsNoChoice() => Sta.Run(() =>
     {
@@ -254,12 +547,6 @@ public sealed partial class MainFormLayoutTests
         var row = Assert.Single(Rows(form));
         Assert.Equal(("OpenCfDrive", "box:", false), (row.Text, row.Line, row.TabStop));
         Assert.Equal(form.BackColor, row.Back);
-        Assert.Single(Lines(form));
-
-        using var two = Opened(Samples.App("two drives"));
-        Assert.Equal(2, Lines(two).Count());
-
-        static IEnumerable<Control> Lines(Form form) => Descendants(form).Where(c => c.GetType().Name == "NavLine" && Shown(c));
     });
 
     /// <summary>The arrow keys go down and up the list as it is shown.</summary>
@@ -338,14 +625,16 @@ public sealed partial class MainFormLayoutTests
         };
         using var form = Opened(app);
         form.ShowSettingsPage();
-        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var remote = Field<ComboBox>(form, "rclone remote");
+        var folder = Field<TextBox>(form, "Drive folder");
         Assert.Equal((false, "box:"), (remote.Enabled, remote.Text));
         Assert.Equal((false, entry.Folder), (folder.Enabled, folder.Text));
         Assert.Contains(Descendants(form).OfType<Label>(), l =>
             Shown(l) && l.Text.Contains("OPENCFDRIVE_ROOT, OPENCFDRIVE_REMOTE", StringComparison.Ordinal));
+        Assert.False(Page(form, "Add a drive").Visible);
+        Assert.DoesNotContain(Descendants(form).OfType<Button>(), b => Shown(b) && b.Text == "Remove drive...");
 
-        Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name").Text = "Named";
+        Field<TextBox>(form, "Drive name").Text = "Named";
         ShownButton(form, "Save").PerformClick();
         Application.DoEvents();
         Assert.Equal(new SavedDrive(entry.Folder.ToUpperInvariant(), "Named", "box:/"), Assert.Single(app.SavedDrives).Saved);
@@ -356,6 +645,7 @@ public sealed partial class MainFormLayoutTests
     public void AMove_IsAskedAboutFirst() => Sta.Run(() =>
     {
         var app = Samples.App("two drives");
+        using var there = new FolderOf(app.Fakes[1]);
         using var form = Opened(app);
         form.Go(app.Drives[1], WindowPage.Settings);
         var (asked, answer) = (new List<string>(), false);
@@ -364,12 +654,12 @@ public sealed partial class MainFormLayoutTests
             asked.Add(question);
             return answer;
         };
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var folder = Field<TextBox>(form, "Drive folder");
         var (from, to) = (folder.Text, folder.Text + " moved");
         folder.Text = to;
         ShownButton(form, "Save").PerformClick();
         Application.DoEvents();
-        Assert.StartsWith($"The drive moves to {to}.\n\n{from} stops being a drive.", Assert.Single(asked), StringComparison.Ordinal);
+        Assert.StartsWith($"The drive moves to {to}.\n\n{from} stops being a drive:", Assert.Single(asked), StringComparison.Ordinal);
         Assert.Empty(app.SavedDrives);
         Assert.Equal(to, folder.Text);
 
@@ -504,6 +794,25 @@ public sealed partial class MainFormLayoutTests
         Assert.Equal(("Work: Offline", "No such host."), DriveTexts.Offline(app.Drives[0], "Work", "No such host.", app.Drives));
     }
 
+    /// <summary>A folder of this PC for the drive, which the app looks for before it says what becomes of it.</summary>
+    private sealed class FolderOf : IDisposable
+    {
+        private readonly string _folder = Directory.CreateTempSubdirectory("opencfdrive-window").FullName;
+
+        public FolderOf(FakeDrive drive) => drive.Latest = In(drive.Latest!, _folder);
+
+        public void Dispose() => Directory.Delete(_folder);
+    }
+
+    private static DriveSnapshot In(DriveSnapshot latest, string folder) => latest with
+    {
+        Entry = latest.Entry with
+        {
+            Saved = latest.Entry.Saved with { SyncRoot = folder },
+            Settings = latest.Settings with { SyncRoot = latest.Settings.SyncRoot with { Value = folder } },
+        },
+    };
+
     private static MainForm Opened(FakeApp app)
     {
         var form = new MainForm(app) { Opacity = 0 };
@@ -512,6 +821,12 @@ public sealed partial class MainFormLayoutTests
         Application.DoEvents();
         return form;
     }
+
+    private static NavItem Page(Form form, string name) => Descendants(form).OfType<NavItem>().Single(item => item.Text == name);
+
+    /// <summary>A field of the page that is shown: two have the fields of a drive.</summary>
+    private static T Field<T>(Form form, string name)
+        where T : Control => Descendants(form).OfType<T>().Single(c => c.AccessibleName == name && Shown(c));
 
     private static void ClickWithMouse(DriveRow row)
     {

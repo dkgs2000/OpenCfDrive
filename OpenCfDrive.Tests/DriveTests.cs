@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using OpenCfDrive.App;
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Storage;
@@ -106,7 +107,7 @@ public sealed class DriveTests : IDisposable
         Assert.False(((IDrive)drive).Idle);
         Assert.True(((IDrive)other).Idle);
         Assert.Contains("busy", await drive.RunAsync("Starting", () => Task.FromResult<string?>(null)));
-        Assert.Contains("busy", await drives.WithAllStoppedAsync("Updating", () => throw new InvalidOperationException("Not while one is busy.")));
+        Assert.Contains("busy", await drives.WithAllStoppedAsync("Updating", () => throw new UnreachableException()));
         Assert.Null(await other.RunAsync("Stopping", () => Task.FromResult<string?>(null)));
 
         saved.SetResult("It can't be saved.");
@@ -272,6 +273,30 @@ public sealed class DriveTests : IDisposable
     });
 
     /// <summary>
+    /// One that is taken out of the file by hand is stopped: the app shows it
+    /// no more, so nobody could, and its remote may get another drive.
+    /// </summary>
+    [Fact]
+    public void ADriveTakenOutOfTheFile_IsStopped() => OneThread.Run(async () =>
+    {
+        Save(Photos, Work);
+        var host = new DriveHost();
+        using var drives = await DrivesAsync(host);
+        await drives.StartAllAsync();
+        await host.UntilAsync(Answers([.. drives.All]));
+        using var service = Process.GetProcessById(drives.All[0].Latest!.Status!.ProcessId);
+        var other = drives.All[1].Latest!.Status!.ProcessId;
+
+        Save(Work);
+        drives.Read();
+        await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(["Work"], drives.All.Select(drive => drive.Name));
+        Assert.Equal(other, await ServiceOfAsync(Work));
+        Assert.DoesNotContain(host.Warnings, title => title.Contains("still runs", StringComparison.Ordinal));
+        Assert.Empty(host.Problems);
+    });
+
+    /// <summary>
     /// A drive that shares files with one before it is not run, and says why;
     /// in the same folder, what runs there is the other drive's, not its own.
     /// </summary>
@@ -295,7 +320,7 @@ public sealed class DriveTests : IDisposable
         // The one before it is in order, and can be renamed; the other has to
         // be moved first. Not at the same time: two at once could take the same.
         var renaming = drives.SaveDriveAsync(drives.All[0], Photos with { DriveName = "Pictures" });
-        Assert.Contains("being saved", await drives.SaveDriveAsync(drives.All[2], new SavedDrive(Path.Combine(_folder, "new"), "New", null)));
+        Assert.Contains("busy", await drives.SaveDriveAsync(drives.All[2], new SavedDrive(Path.Combine(_folder, "new"), "New", null)));
         Assert.Null(await renaming);
         Assert.NotNull(await drives.SaveDriveAsync(drives.All[2], Work with { DriveName = "Office", Remote = "nas:photos/2026" }));
         Assert.Equal(["Pictures", "Work", "Work"], drives.All.Select(drive => drive.Name));
@@ -351,6 +376,189 @@ public sealed class DriveTests : IDisposable
         Assert.Contains("no longer", await drives.SaveDriveAsync(drive, moved with { DriveName = "Again" }));
         Assert.Equal([Photos, Work], DriveSettingsFile.Load().Drives);
     });
+
+    /// <summary>
+    /// An added drive goes to the end of the settings, whatever else is in
+    /// them, and starts, while the others go on. What can't be a drive of its
+    /// own is refused, and changes nothing.
+    /// </summary>
+    [Fact]
+    public void AnAddedDrive_Starts_AndTheOthersGoOn() => OneThread.Run(async () =>
+    {
+        Save(Photos);
+        DriveSettingsFile.Save(DriveSettingsFile.Load() with { Theme = AppTheme.Dark });
+        var host = new DriveHost();
+        using var drives = await DrivesAsync(host);
+        var photos = drives.All[0];
+        await photos.StartAsync();
+        await host.UntilAsync(Answers(photos));
+        var before = photos.Latest!.Status!.ProcessId;
+
+        var full = Directory.CreateDirectory(Path.Combine(_folder, "full")).FullName;
+        File.WriteAllText(Path.Combine(full, "mine.txt"), "mine");
+        async Task RefusedAsync(SavedDrive drive, string why)
+        {
+            var (none, problem) = await drives.AddDriveAsync(drive);
+            Assert.Null(none);
+            Assert.Contains(why, problem);
+        }
+
+        await RefusedAsync(Work with { DriveName = "photos" }, "a drive named 'photos' already");
+        await RefusedAsync(Work with { SyncRoot = Path.Combine(Photos.SyncRoot!, "inside") }, "Photos");
+        await RefusedAsync(Work with { Remote = "nas:" }, "Photos");
+        await RefusedAsync(Work with { SyncRoot = full }, "empty");
+        Assert.Equal([Photos], DriveSettingsFile.Load().Drives);
+        Assert.Single(drives.All);
+
+        // One at a time; the second is there by then, so it is refused all the same.
+        // What was known of the folder, as another remote's drive, is forgotten:
+        // its service comes as far as missing rclone.
+        var music = new SavedDrive(Path.Combine(_folder, "new"), "Music", "nas:music");
+        SqliteMetadataStore.Open(SyncStatePaths.DatabasePath(music.SyncRoot!), isDrive: false, "box:");
+        var adding = drives.AddDriveAsync(music);
+        var (again, busy) = await drives.AddDriveAsync(music);
+        var (added, none) = await adding;
+        Assert.Null(none);
+        Assert.Null(again);
+        Assert.NotNull(busy);
+        Assert.NotNull(added?.Latest);
+        Assert.Same(drives.All[1], added);
+        Assert.Equal([Photos, music], DriveSettingsFile.Load().Drives);
+        Assert.Equal(AppTheme.Dark, DriveSettingsFile.Load().Theme);
+        await host.UntilAsync(() => Answers(photos, added)() && added.Latest!.Status!.Rclone?.State == "NotFound");
+        Assert.Equal(before, photos.Latest!.Status!.ProcessId);
+        Assert.Empty(host.Problems);
+    });
+
+    /// <summary>
+    /// A removed drive is stopped and out of the settings, with what was
+    /// known of its files; those stay, and so does every other drive. The
+    /// next one takes the first one's place. If it can't be removed, it goes on.
+    /// </summary>
+    [Fact]
+    public void ARemovedDrive_LeavesItsFolder_AndTheOthersGoOn() => OneThread.Run(async () =>
+    {
+        var inner = new SavedDrive(Path.Combine(Photos.SyncRoot!, "inner"), "Inner", "nas:inner");
+        Save(Photos, Work, inner, new SavedDrive(Photos.SyncRoot, "Twin", "nas:twin"));
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Photos.SyncRoot!).FullName, "mine.txt"), "mine");
+        var host = new DriveHost();
+        using var drives = await DrivesAsync(host);
+        var (photos, work, twin) = (drives.All[0], drives.All[1], drives.All[3]);
+        await drives.StartAllAsync();
+        await host.UntilAsync(Answers(photos, work));
+        var (before, still) = (photos.Latest!.Status!.ProcessId, work.Latest!.Status!.ProcessId);
+
+        // Others are in its folder, and would run there next, on what is left in it.
+        var elsewhere = Photos with { SyncRoot = Path.Combine(_folder, "new") };
+        Assert.Contains("the drive 'Inner' shares this one's folder", await drives.RemoveDriveAsync(photos));
+        Assert.Contains("the drive 'Inner' shares this one's folder", await drives.SaveDriveAsync(photos, elsewhere));
+        Assert.Null(await drives.RemoveDriveAsync(drives.All[2])); // it keeps no other from running
+        Assert.Contains("the drive 'Twin' shares this one's folder", await drives.RemoveDriveAsync(photos));
+        Assert.Equal(before, await ServiceOfAsync(Photos));
+
+        // That one can be removed: what is there is not its own.
+        Assert.Null(await drives.RemoveDriveAsync(twin));
+        Assert.Equal([Photos, Work], DriveSettingsFile.Load().Drives);
+        Assert.Equal(before, await ServiceOfAsync(Photos));
+        Assert.True(File.Exists(SyncStatePaths.DatabasePath(Photos.SyncRoot!)));
+
+        // The settings can't be written: it goes on.
+        using (File.Open(DriveSettingsFile.Path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Contains("could not be saved", await drives.RemoveDriveAsync(photos));
+            await host.UntilAsync(Answers(photos));
+            Assert.NotNull(await drives.SaveDriveAsync(photos, elsewhere));
+        }
+
+        await host.UntilAsync(Answers(photos));
+        Assert.Equal([photos, work], drives.All);
+        Assert.NotNull(await ServiceOfAsync(Photos));
+
+        Assert.Null(await drives.RemoveDriveAsync(photos));
+        Assert.Equal([Work], DriveSettingsFile.Load().Drives);
+        Assert.Same(work, Assert.Single(drives.All));
+        Assert.False(ServiceControl.IsRunning(Photos.SyncRoot!));
+        Assert.False(File.Exists(SyncStatePaths.DatabasePath(Photos.SyncRoot!)));
+        Assert.Equal("mine", File.ReadAllText(Path.Combine(Photos.SyncRoot!, "mine.txt")));
+        Assert.Equal(still, await ServiceOfAsync(Work));
+
+        // The last one too: then there is one to set up.
+        Assert.Contains("no longer", await drives.RemoveDriveAsync(photos));
+        Assert.Null(await drives.RemoveDriveAsync(work));
+        Assert.False(Assert.Single(drives.All).Settings.HasRemote);
+        Assert.False(ServiceControl.IsRunning(Work.SyncRoot!));
+        Assert.Empty(host.Problems);
+    });
+
+    /// <summary>
+    /// The folder of a removed drive is an ordinary one: what was only online
+    /// is gone from it, as nothing could open or delete it any more, and what
+    /// was downloaded stays.
+    /// </summary>
+    [SkippableFact]
+    public void ARemovedDrivesFolder_IsAnOrdinaryOne()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+        OneThread.Run(RemoveARegisteredDriveAsync);
+    }
+
+    private async Task RemoveARegisteredDriveAsync()
+    {
+        var folder = Photos.SyncRoot!;
+        try
+        {
+            var registered = new SyncRootRegistrar().Register(folder, Guid.NewGuid(), Guid.NewGuid());
+            Assert.True(registered.Success, registered.Message);
+            Placeholders.Create(folder, new RcloneItemMetadata("online.txt", "online.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false));
+            File.WriteAllText(Path.Combine(folder, "mine.txt"), "mine");
+            Save(Photos, Work);
+            var host = new DriveHost();
+            using var drives = await DrivesAsync(host);
+
+            Assert.Null(await drives.RemoveDriveAsync(drives.All[0]));
+            Assert.Equal([Work], DriveSettingsFile.Load().Drives);
+            Assert.False(SyncRootRegistrar.IsRegistered(folder));
+            Assert.Equal(["mine.txt"], Directory.GetFileSystemEntries(folder).Select(Path.GetFileName));
+            Assert.Equal("mine", File.ReadAllText(Path.Combine(folder, "mine.txt")));
+        }
+        finally
+        {
+            new SyncRootRegistrar().Unregister(folder);
+        }
+    }
+
+    /// <summary>
+    /// One on a disk that is not there can be removed: the disk may never come
+    /// back. If it does, its folder is this drive's still, so what is known of
+    /// it is kept.
+    /// </summary>
+    [Fact]
+    public void ADriveOnADiskThatIsNotThere_CanBeRemoved() => OneThread.Run(async () =>
+    {
+        var away = new SavedDrive(Path.Combine(Disks.Missing, Guid.NewGuid().ToString("N")), "Away", "nas:away");
+        var database = SyncStatePaths.DatabasePath(away.SyncRoot!);
+        try
+        {
+            SqliteMetadataStore.Open(database, isDrive: false, away.Remote!);
+            Save(away, Work);
+            var host = new DriveHost();
+            using var drives = await DrivesAsync(host);
+
+            Assert.Null(await drives.RemoveDriveAsync(drives.All[0]));
+            Assert.Equal([Work], DriveSettingsFile.Load().Drives);
+            Assert.Equal(["Work"], drives.All.Select(drive => drive.Name));
+            Assert.True(File.Exists(database));
+        }
+        finally
+        {
+            DriveTraces.Delete(away.SyncRoot!);
+        }
+    });
+
+    /// <summary>The process that syncs the folder now, or null.</summary>
+    private static async Task<int?> ServiceOfAsync(SavedDrive drive) => (await ServiceControl.GetStatusAsync(drive.SyncRoot!, TimeSpan.FromSeconds(10)))?.ProcessId;
 
     /// <summary>Ends the process as a crash does, with an exception code.</summary>
     private static void Crash(int processId)

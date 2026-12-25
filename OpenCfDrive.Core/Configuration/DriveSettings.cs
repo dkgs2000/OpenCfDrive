@@ -119,6 +119,10 @@ public sealed record EffectiveSettings(
     /// <summary>A remote was chosen; without one the service has nothing to sync.</summary>
     public bool HasRemote => Remote.Source != SettingSource.Default;
 
+    /// <summary>The variables that set the folder or the remote: then this is the only drive (<see cref="DriveSettingsFile.ResolveDrives"/>). Empty when none does.</summary>
+    public IReadOnlyList<string> FromEnvironment =>
+        [.. new[] { SyncRoot, Remote }.Where(setting => setting.Source == SettingSource.Environment).Select(setting => setting.EnvironmentVariable)];
+
     /// <summary>The remote control at <see cref="RcUrl"/>, with its login.</summary>
     public Services.RcloneEndpoint RcEndpoint => new(RcUrl.Value, RcUser, RcUser is null ? null : RcPassword ?? "");
 
@@ -185,8 +189,8 @@ public static class DriveSettingsFile
         catch (JsonException ex)
         {
             throw new InvalidDataException(
-                $"'{path}' is not a valid settings file. Correct it and choose Start syncing, or delete it and choose the same remote " +
-                $"and drive folder again in Settings: the drive then goes on where it was. ({ex.Message})", ex);
+                $"'{path}' is not a valid settings file. Correct it and choose Start syncing, or delete it and set up each drive again, " +
+                $"with the same remote and folder: it then goes on where it was. ({ex.Message})", ex);
         }
     }
 

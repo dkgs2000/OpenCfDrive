@@ -56,7 +56,8 @@ have no empty rows, and the activity list keeps some lines. It also checks that
 the spacing follows the screen's scale, that text reads on its background in
 both modes, that an open window switches when Windows does, keeping what
 is typed, that a theme chosen is saved and stays when Windows
-changes, and that with several drives each button is about the drive chosen. A
+changes, that with several drives each button is about the drive chosen, and
+that a drive is added and removed only as the user asked. A
 question to the user is answered by the test; one it does not expect fails it,
 so no dialog opens on your screen. To look at the pages yourself, set
 `OPENCFDRIVE_UI_PICTURES` to a folder before `dotnet test`. The tests then save

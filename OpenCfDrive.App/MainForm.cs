@@ -8,7 +8,8 @@ namespace OpenCfDrive.App;
 /// <summary>
 /// The window the notification area icon opens, laid out as Windows 11's
 /// Settings and OneDrive's settings window are: a navigation pane with the
-/// drives, each with its state and remote, and the pages. Three are about the
+/// drives, each with its state and remote, and the pages. The first adds a
+/// drive. Three are about the
 /// drive chosen: Status says how it is doing and what it did lately; Settings
 /// chooses what it syncs with; Troubleshooting has what its sync service and
 /// rclone report, and the logs. Two are about the app: General has its own
@@ -40,6 +41,7 @@ internal sealed partial class MainForm : Form
         BackColor = Theme.Page,
     };
 
+    private readonly NavItem _addNav = new("Add a drive", Theme.AddGlyph);
     private readonly NavItem _statusNav = new("Status", Theme.SyncGlyph);
     private readonly NavItem _settingsNav = new("Settings", Theme.SettingsGlyph);
     private readonly NavItem _troubleshootingNav = new("Troubleshooting", Theme.RepairGlyph);
@@ -49,6 +51,7 @@ internal sealed partial class MainForm : Form
     private readonly NavLine _belowDrives = new();
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, BackColor = Theme.Page };
 
+    private Panel _addPage = null!;
     private Panel _statusPage = null!;
     private Panel _settingsPage = null!;
     private Panel _troubleshootingPage = null!;
@@ -76,6 +79,7 @@ internal sealed partial class MainForm : Form
 
         _pages.Controls.Add(BuildStatusPage());
         _pages.Controls.Add(BuildSettingsPage());
+        _pages.Controls.Add(BuildAddPage());
         _pages.Controls.Add(BuildTroubleshootingPage());
         _pages.Controls.Add(BuildGeneralPage());
         _pages.Controls.Add(BuildAboutPage());
@@ -110,14 +114,14 @@ internal sealed partial class MainForm : Form
     {
         _nav.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        // The drives at the top, as Settings shows the account; the pages of
-        // the chosen one; and the app's own.
-        Control[] rows = [_drives, _belowDrives, _statusNav, _settingsNav, _troubleshootingNav, new NavLine(), _generalNav, _aboutNav];
+        // The drives at the top, as Settings shows the account, and one more;
+        // the pages of the chosen one; and the app's own.
+        Control[] rows = [_drives, _addNav, _belowDrives, _statusNav, _settingsNav, _troubleshootingNav, new NavLine(), _generalNav, _aboutNav];
         _drives.Picked += drive => BeginInvoke(() =>
         {
             // Not while the focus still moves to it: a question may come
             // first. Also the chosen one, clicked again to go back to it.
-            if (_app.Drives.Contains(drive) && Choose(drive) && (_generalNav.Checked || _aboutNav.Checked))
+            if (_app.Drives.Contains(drive) && Choose(drive) && (_addNav.Checked || _generalNav.Checked || _aboutNav.Checked))
             {
                 ShowStatusPage(); // these say nothing of a drive
             }
@@ -138,9 +142,9 @@ internal sealed partial class MainForm : Form
     }
 
     /// <summary>The pages in the navigation pane, in its order.</summary>
-    private NavItem[] NavItems => [_statusNav, _settingsNav, _troubleshootingNav, _generalNav, _aboutNav];
+    private NavItem[] NavItems => [_addNav, _statusNav, _settingsNav, _troubleshootingNav, _generalNav, _aboutNav];
 
-    private Panel[] Pages => [_statusPage, _settingsPage, _troubleshootingPage, _generalPage, _aboutPage];
+    private Panel[] Pages => [_addPage, _statusPage, _settingsPage, _troubleshootingPage, _generalPage, _aboutPage];
 
     /// <summary>A line between the parts of the navigation pane.</summary>
     private sealed class NavLine : Control
@@ -363,10 +367,8 @@ internal sealed partial class MainForm : Form
         _drives.Chosen = drive;
 
         // Nothing of the one before stays.
-        _loaded = null;
+        _fields.Forget();
         _driveSave.Clear();
-        _describeSoon.Stop();
-        _remoteDetails.Text = "";
         _shownActivity = (-1, default);
         ShowTransfers(null);
         ShowChosen();
@@ -379,8 +381,17 @@ internal sealed partial class MainForm : Form
         using var batch = Theme.OneLayout(this);
         _drives.Show(_app.Drives);
         FitNavigation();
-        _belowDrives.Visible = _app.Drives.Count > 1;
-        _drives.Margin = new Padding(0, 0, 0, _app.Drives.Count > 1 ? 0 : LogicalToDeviceUnits(8));
+
+        // The first is set up on its Settings page. What the environment sets
+        // is the only drive there is.
+        var add = !OnlyOneToSetUp && _app.Drives[0].Settings.FromEnvironment.Count == 0;
+        _addNav.Visible = _belowDrives.Visible = add;
+        _drives.Margin = new Padding(0, 0, 0, add ? LogicalToDeviceUnits(2) : LogicalToDeviceUnits(8));
+        if (!add && _addNav.Checked)
+        {
+            ShowStatusPage();
+        }
+
         if (_app.Drives.Contains(Drive))
         {
             _drives.Chosen = Drive;
@@ -388,7 +399,12 @@ internal sealed partial class MainForm : Form
         }
         else
         {
+            // Not to the settings of another one: they look the same.
             Turn(_app.Drives[0]);
+            if (_settingsNav.Checked)
+            {
+                ShowStatusPage();
+            }
         }
     }
 
@@ -543,7 +559,7 @@ internal sealed partial class MainForm : Form
     };
 
     /// <summary>"3.1 GB used, 6.9 GB free of 10 GB", or why there is no number.</summary>
-    private static string SpaceText(RemoteInfo info)
+    internal static string SpaceText(RemoteInfo info)
     {
         if (info.Space is not { } space || (space.Total, space.Used, space.Free) == (null, null, null))
         {

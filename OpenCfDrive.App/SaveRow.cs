@@ -1,13 +1,14 @@
 namespace OpenCfDrive.App;
 
-/// <summary>What stays in view below a page's fields: Save, Discard changes, and how the last save went.</summary>
+/// <summary>What stays in view below a page's fields: a button that saves them, one that gives them up, and how the last save went.</summary>
 internal sealed class SaveRow : TableLayoutPanel
 {
     private readonly Label _result = new() { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 6, 16, 6), UseMnemonic = false };
     private bool _unreadable;
 
-    public SaveRow()
+    public SaveRow(string save = "Save", string discard = "Discard changes")
     {
+        (Save, Discard) = (Theme.Button(save), Theme.Button(discard));
         Dock = DockStyle.Bottom;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -23,9 +24,9 @@ internal sealed class SaveRow : TableLayoutPanel
         Save.Anchor = Discard.Anchor = AnchorStyles.Top | AnchorStyles.Right;
     }
 
-    public Button Save { get; } = Theme.Button("Save");
+    public Button Save { get; }
 
-    public Button Discard { get; } = Theme.Button("Discard changes");
+    public Button Discard { get; }
 
     /// <summary>How it went; what is wrong stays until something else is said.</summary>
     public void Tell(string text, Color color)

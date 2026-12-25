@@ -495,6 +495,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
 
     public Task<string?> SaveDriveAsync(IDrive drive, SavedDrive saved) => _drives.SaveDriveAsync((Drive)drive, saved);
 
+    public async Task<(IDrive? Added, string? Problem)> AddDriveAsync(SavedDrive saved) => await _drives.AddDriveAsync(saved);
+
+    public Task<string?> RemoveDriveAsync(IDrive drive) => _drives.RemoveDriveAsync((Drive)drive);
+
     public Task<string?> SaveRcloneAsync(Func<DriveSettings, DriveSettings> change) => _drives.SaveRcloneAsync(change);
 
     public string? SaveGeneral(Func<DriveSettings, DriveSettings> change)

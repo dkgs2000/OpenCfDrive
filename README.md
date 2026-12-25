@@ -38,6 +38,8 @@
 - **Any backend.** OpenCfDrive reaches your storage only through
   [rclone](https://rclone.org). Your drive works with any storage rclone works
   with.
+- **As many drives as you like.** Each remote, or folder of one, can be a drive of
+  its own. They sync side by side, and one app manages them all.
 - **Easy on your server.** OpenCfDrive never crawls the whole drive: a folder you
   have never opened is not read. The ones you have opened are checked in the
   background, less and less often while nothing changes in them. Your server
@@ -70,6 +72,7 @@ You need **64-bit Windows 10 (version 2004 or later) or Windows 11**.
    for example `myremote:` or `myremote:backup`, and press **Save**.
 
 Your drive is now in Explorer as **OpenCfDrive**, at `%USERPROFILE%\OpenCfDrive`.
+For another remote, choose **Add a drive** in the app.
 
 ## Using it
 

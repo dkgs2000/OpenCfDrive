@@ -70,6 +70,12 @@ internal interface IDriveApp
     /// <summary>Saves and carries out one drive's settings; returns why it could not, or null.</summary>
     Task<string?> SaveDriveAsync(IDrive drive, SavedDrive saved);
 
+    /// <summary>Adds a drive and starts it, whatever that comes to; returns it, or why it could not be added.</summary>
+    Task<(IDrive? Added, string? Problem)> AddDriveAsync(SavedDrive saved);
+
+    /// <summary>Stops a drive and takes it out of the settings; its folder stays. Returns what went wrong, or null.</summary>
+    Task<string?> RemoveDriveAsync(IDrive drive);
+
     /// <summary>Saves how rclone runs, for every drive; returns why it could not, or null.</summary>
     Task<string?> SaveRcloneAsync(Func<DriveSettings, DriveSettings> change);
 

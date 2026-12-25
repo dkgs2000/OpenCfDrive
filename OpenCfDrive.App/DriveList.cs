@@ -29,7 +29,9 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
 {
     private readonly RcloneChecks _rclone = new();
     private List<Drive> _drives = [];
-    private bool _saving;
+    private bool _changing;
+
+    private const string NoLongerThere = "This drive is no longer in the settings.";
 
     /// <summary>In the order of the file. Never empty once read: without settings, one that is not set up.</summary>
     public IReadOnlyList<Drive> All => _drives;
@@ -112,11 +114,25 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
             {
                 _ = drive.StopAsync();
             }
+
+            // Nor one that is not in it any more: nobody would see it, or that its remote has a drive.
+            foreach (var gone in known)
+            {
+                _ = StopGoneAsync(gone);
+            }
         }
 
         if (Problem is not null && before is null)
         {
             host.Warn(null, "OpenCfDrive: Settings problem", Problem);
+        }
+    }
+
+    private async Task StopGoneAsync(Drive gone)
+    {
+        if (await gone.StopServiceAsync() is { } problem)
+        {
+            host.Warn(null, $"{gone.Name} is not in the settings, but still runs", problem);
         }
     }
 
@@ -153,6 +169,43 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
 
     // --- changing the settings -----------------------------------------------------
 
+    /// <summary>What adding a drive with these settings involves, or why it is refused.</summary>
+    public static DriveChange Check(IEnumerable<IDrive> drives, SavedDrive added)
+    {
+        var after = DriveSettingsFile.Resolve(new DriveSettings { Drives = [added] });
+        var others = drives.Select(drive => drive.Settings).ToList();
+        var refused = after.FromEnvironment.Count > 0
+            ? FixedByEnvironment(after)
+            : DriveOverlap.Find(after, others) ?? NameTaken(after, others);
+        return refused is null
+            ? DriveChange.Check(null, "", after.SyncRoot.Value, after.Remote.Value)
+            : Refused(after, refused);
+    }
+
+    private static DriveChange Refused(EffectiveSettings after, string why) => new(false, why, after.SyncRoot.Value, after.Remote.Value, null, false);
+
+    private static string? NameTaken(EffectiveSettings drive, List<EffectiveSettings> others) =>
+        others.Exists(other => string.Equals(other.DisplayName, drive.DisplayName, StringComparison.CurrentCultureIgnoreCase))
+            ? $"There is a drive named '{drive.DisplayName}' already. Choose another name."
+            : null;
+
+    /// <summary>
+    /// Why a drive can't leave its folder: a later one, edited by hand, has it
+    /// too, or one inside or around it, and is not run because of this one. It
+    /// would run there then, and upload the files left to its own remote.
+    /// </summary>
+    private static string? NextInItsFolder(IDrive drive, IEnumerable<IDrive> drives) =>
+        drive.Latest?.DriveFolder is not null &&
+        drives.SkipWhile(d => d != drive).Skip(1).FirstOrDefault(d =>
+            DriveOverlap.InFolders(d.Settings, drive.Settings) &&
+            DriveOverlap.Find(d.Settings, drives.TakeWhile(o => o != d).Where(o => o != drive).Select(o => o.Settings)) is null) is { } next
+            ? $"In the settings, the drive '{next.Name}' shares this one's folder: it has '{next.Settings.SyncRoot.Value}'. " +
+              "Remove that drive first, or give it another folder."
+            : null;
+
+    private static string FixedByEnvironment(EffectiveSettings drive) =>
+        $"{string.Join(", ", drive.FromEnvironment)} in your environment sets the only drive there is.";
+
     /// <summary>What saving the drive with these settings involves, or why it is refused.</summary>
     public static DriveChange Check(IDrive drive, IEnumerable<IDrive> drives, SavedDrive saved)
     {
@@ -165,18 +218,17 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
                     (!SameFolder(before.SyncRoot.Value, after.SyncRoot.Value) || !before.HasRemote || before.Remote.Value != after.Remote.Value);
         var apartFrom = moves ? others : drives.TakeWhile(other => other != drive).Select(other => other.Settings);
         var refused =
-            drive.Latest is null ? "OpenCfDrive is still looking at the drive. Try again in a moment."
-            : DriveOverlap.Find(after, apartFrom) is { } overlap ? overlap
-            : others.Exists(other => string.Equals(other.DisplayName, after.DisplayName, StringComparison.CurrentCultureIgnoreCase))
-                ? $"There is a drive named '{after.DisplayName}' already. Choose another name."
-            : null;
+            drive.Latest is null
+                ? "OpenCfDrive is still looking at the drive. Try again in a moment."
+                : DriveOverlap.Find(after, apartFrom) ?? NameTaken(after, others) ??
+                  (SameFolder(before.SyncRoot.Value, after.SyncRoot.Value) ? null : NextInItsFolder(drive, drives));
         return refused is null
             ? DriveChange.Check(
                 drive.Latest!.DriveFolder,
                 drive.Settings.HasRemote ? drive.Settings.Remote.Value : drive.Latest.Remote,
                 after.SyncRoot.Value,
                 after.Remote.Value)
-            : new DriveChange(false, refused, after.SyncRoot.Value, after.Remote.Value, null, false);
+            : Refused(after, refused);
     }
 
     /// <summary>
@@ -190,35 +242,48 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
         Read();
         if (Problem is not null || !_drives.Contains(drive))
         {
-            return Problem ?? "This drive is no longer in the settings.";
+            return Problem ?? NoLongerThere;
         }
 
-        // One at a time: they are compared as they are now, not as they become.
-        if (_saving)
+        return await AloneAsync(async () =>
         {
-            return "Another drive is being saved; try again in a moment.";
-        }
+            var change = Check(drive, _drives, saved);
+            return change.Allowed
+                ? await drive.RunAsync("Applying the settings", () => CarryOutAsync(drive, saved, change))
+                : change.Problem;
+        });
+    }
 
-        var change = Check(drive, _drives, saved);
-        if (!change.Allowed)
+    /// <summary>
+    /// One change of the drives at a time: each is checked against the others
+    /// as they are now, not as another change leaves them, and none starts
+    /// while all are stopped for something. Returns why it could not, or null.
+    /// </summary>
+    private async Task<string?> AloneAsync(Func<Task<string?>> change)
+    {
+        if (_changing)
         {
-            return change.Problem;
+            return Drive.BusyWithSomethingElse;
         }
 
-        _saving = true;
+        _changing = true;
         try
         {
-            return await drive.RunAsync("Applying the settings", () => CarryOutAsync(drive, saved, change));
+            return await change();
+        }
+        catch (Exception ex) when (Drive.IsForTheUser(ex))
+        {
+            return ex.Message;
         }
         finally
         {
-            _saving = false;
+            _changing = false;
         }
     }
 
     private async Task<string?> CarryOutAsync(Drive drive, SavedDrive saved, DriveChange change)
     {
-        var before = drive.Entry;
+        var (before, ran) = (drive.Entry, drive.IsRunning);
         var after = before with { Saved = saved, Settings = DriveSettingsFile.Resolve(Saved with { Drives = [saved] }), Overlap = null, FolderTaken = false };
         var restart = !SameFolder(before.Folder, after.Folder) ||
                       before.Settings.Remote.Value != after.Settings.Remote.Value ||
@@ -227,68 +292,220 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
 
         // The new folder's too: after the settings were lost, its drive may
         // still run. Not what runs in another drive's folder.
-        foreach (var folder in restart ? new[] { before.FolderTaken ? null : before.Folder, after.Folder } : [])
+        string?[] stop = restart ? [before.FolderTaken ? null : before.Folder, after.Folder] : [];
+        var gone = change.OldSyncRootToUnregister;
+        string? problem = null, left = null;
+        try
         {
-            if (folder is not null && await SyncService.StopAsync(folder) is { } notStopped)
+            foreach (var folder in stop)
             {
-                return notStopped;
+                problem ??= folder is null ? null : await SyncService.StopAsync(folder);
+            }
+
+            if (problem is null)
+            {
+                // First, while nothing else has changed yet.
+                StartAnew(change);
+                (problem, left) = await UnregisterAsync(gone, Moved);
+            }
+
+            if (problem is null)
+            {
+                // As the file is now, and nothing else runs until it is written.
+                Read();
+                problem = Problem ?? (_drives.Contains(drive) ? null : NoLongerThere);
+            }
+
+            if (problem is null)
+            {
+                var drives = Saved.Drives.ToList();
+                drives[_drives.IndexOf(drive)] = saved;
+                DriveSettingsFile.Save(Saved with { Drives = drives });
             }
         }
+        catch (Exception ex) when (Drive.IsForTheUser(ex))
+        {
+            problem = ex.Message;
+        }
 
-        // First, while nothing else has changed yet: the state of a folder
-        // that held another remote's drive no longer applies. It starts
-        // with a new one, as the service takes a missing one for lost.
+        if (problem is not null)
+        {
+            // It goes on as it was.
+            return Both(problem, ran && _drives.Contains(drive) ? await drive.StartServiceAsync() : null);
+        }
+
+        drive.Entry = after;
+        Read();
+        left ??= DeleteState(gone, Moved);
+        return (restart && drive.Entry.MayRun ? await drive.StartServiceAsync() : null) ?? left;
+    }
+
+    private const string Moved = "The drive moved";
+    private const string Removed = "The drive was removed";
+
+    /// <summary>
+    /// The state of a folder that held another remote's drive no longer
+    /// applies. It starts with a new one, as the service takes a missing one
+    /// for lost.
+    /// </summary>
+    private static void StartAnew(DriveChange change)
+    {
         if (change.DiscardOldState)
         {
-            var database = SyncStatePaths.DatabasePath(after.Folder);
+            var database = SyncStatePaths.DatabasePath(change.NewSyncRoot);
             SqliteMetadataStore.Delete(database);
             new SqliteMetadataStore(database).Initialize();
         }
+    }
 
-        // One on a disk that is not there stays a drive: the files in it
-        // that are only online can't be removed now. A folder that was
-        // deleted leaves nothing behind: made again, it would be this
-        // drive still, and send the deletes from back then.
-        var gone = change.OldSyncRootToUnregister is { } moved && DriveChange.IsDiskThere(moved) ? moved : null;
-        if (gone is not null && SyncRootRegistrar.IsRegistered(gone))
+    /// <summary>
+    /// The folder, if there is one, stops being a drive; the files already
+    /// downloaded stay in it. Of one on a disk that is not there, only the
+    /// entry in Explorer goes: Windows keeps the rest on that disk. Returns
+    /// why it still is one, or, as a disk that never comes back must not keep
+    /// the drive, only what is left of it.
+    /// </summary>
+    private static async Task<(string? Problem, string? Left)> UnregisterAsync(string? folder, string done)
+    {
+        if (folder is null || !SyncRootRegistrar.IsRegistered(folder))
         {
-            var result = await Task.Run(() => new SyncRootRegistrar().Unregister(gone));
-            if (!result.Success)
-            {
-                return $"The old drive folder could not be unregistered: {result.Message}";
-            }
+            return (null, null);
         }
 
-        // As the file is now, and nothing else runs until it is written.
+        string why;
+        try
+        {
+            var result = await Task.Run(() => new SyncRootRegistrar().Unregister(folder));
+            if (result.Success)
+            {
+                return (null, null);
+            }
+
+            why = result.Message;
+        }
+        catch (Exception ex) when (Drive.IsForTheUser(ex))
+        {
+            why = ex.Message;
+        }
+
+        return DriveChange.IsDiskThere(folder)
+            ? ($"'{folder}' could not be unregistered: {why}", null)
+            : (null, $"{done}, but '{folder}' could not be unregistered: {why}");
+    }
+
+    /// <summary>
+    /// Deletes what was known of a folder, if there is one, that is no drive
+    /// any more (see <see cref="UnregisterAsync"/>): made again, it would be
+    /// this drive still, and send the deletes from back then. Last, when
+    /// nothing needs it. Left there it does no harm: a new drive in the folder
+    /// starts with a new one. On a disk that is not there the folder is this
+    /// drive still, to go on with. Returns why it is left, or null.
+    /// </summary>
+    private static string? DeleteState(string? folder, string done)
+    {
+        try
+        {
+            if (folder is not null && DriveChange.IsDiskThere(folder))
+            {
+                SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(folder));
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"{done}, but the old folder's database could not be deleted; it is not used any more. {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// Adds a drive to the settings and starts it. The others go on as they
+    /// are. Returns it once it is in the settings, or why it could not be
+    /// added; the user is told if it does not start then.
+    /// </summary>
+    public async Task<(Drive? Added, string? Problem)> AddDriveAsync(SavedDrive saved)
+    {
+        Read();
+        Drive? added = null;
+        var problem = Problem ?? await AloneAsync(async () =>
+        {
+            var change = Check(_drives, saved);
+            if (!change.Allowed)
+            {
+                return change.Problem;
+            }
+
+            // After the settings were lost, its drive may still run.
+            if (await SyncService.StopAsync(change.NewSyncRoot) is { } notStopped)
+            {
+                return notStopped;
+            }
+
+            StartAnew(change);
+            if (Save(settings => settings with { Drives = [.. settings.Drives, saved] }) is { } notSaved)
+            {
+                return notSaved;
+            }
+
+            added = _drives.Find(drive => SameFolder(drive.Entry.Folder, change.NewSyncRoot));
+            return added is null ? NoLongerThere : null;
+        });
+        if (added is not null)
+        {
+            // Looked at once, there is something to show of it while it starts.
+            await added.RefreshAsync();
+            _ = added.StartAsync();
+        }
+
+        return (added, problem);
+    }
+
+    /// <summary>
+    /// Stops a drive and takes it out of the settings; the next one is the
+    /// first, if it was. Its folder stays, as an ordinary one with the files
+    /// already downloaded, and what was known about them is deleted. If it
+    /// could not be, it goes on. Returns what went wrong, or null.
+    /// </summary>
+    public async Task<string?> RemoveDriveAsync(Drive drive)
+    {
         Read();
         if (Problem is not null || !_drives.Contains(drive))
         {
-            return Problem ?? "This drive is no longer in the settings.";
+            return Problem ?? NoLongerThere;
         }
 
-        var drives = Saved.Drives.ToList();
-        drives[_drives.IndexOf(drive)] = saved;
-        DriveSettingsFile.Save(Saved with { Drives = drives });
-        drive.Entry = after;
-        Read();
-
-        // Last, when nothing needs it any more. Left there it does no harm:
-        // a folder that is no drive any more starts with a new one.
-        string? leftOver = null;
-        if (gone is not null)
+        if (drive.Settings.FromEnvironment.Count > 0)
         {
-            try
-            {
-                SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(gone));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                leftOver = $"The drive moved, but the old folder's database could not be deleted; it is not used any more. {ex.Message}";
-            }
+            return FixedByEnvironment(drive.Settings);
         }
 
-        return (restart && drive.Entry.MayRun ? await drive.StartServiceAsync() : null) ?? leftOver;
+        if (NextInItsFolder(drive, _drives) is { } shared)
+        {
+            return shared;
+        }
+
+        return await AloneAsync(() => drive.RunAsync("Removing", async () =>
+        {
+            // Null when the folder is none of its own: no remote was ever
+            // chosen, or it is another drive's.
+            var (folder, ran) = (drive.Latest?.DriveFolder, drive.IsRunning);
+            var problem = await drive.StopServiceAsync();
+            string? left = null;
+            if (problem is null)
+            {
+                (problem, left) = await UnregisterAsync(folder, Removed);
+            }
+
+            problem ??= Save(settings => settings with { Drives = [.. settings.Drives.Where((_, i) => i != _drives.IndexOf(drive))] });
+            return problem is null
+                ? left ?? DeleteState(folder, Removed)
+                : Both(problem, ran ? await drive.StartServiceAsync() : null);
+        }));
     }
+
+    /// <summary>Why something failed, and why what was stopped for it did not start again; once, if that is the same (settings that can't be read).</summary>
+    private static string Both(string problem, string? notStarted) =>
+        notStarted is null || notStarted == problem ? problem : $"{problem}\n{notStarted}";
 
     /// <summary>Saves settings that no running service uses. Returns why it could not, or null.</summary>
     public string? Save(Func<DriveSettings, DriveSettings> change)
@@ -343,17 +560,17 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
     public Task<string?> WithAllStoppedAsync(string what, Func<string?> then, bool startAgain = false)
     {
         var drives = All;
-        return Drive.RunAsync(drives, _rclone, what, async () =>
+        return AloneAsync(() => Drive.RunAsync(drives, _rclone, what, async () =>
         {
             var ran = drives.Where(drive => drive.IsRunning).ToList();
             var problem = await TogetherAsync(ran, drive => drive.StopServiceAsync()) ?? Attempt();
             if (problem is not null)
             {
-                return await StartTogetherAsync(ran) is { } notStarted ? $"{problem}\n{notStarted}" : problem;
+                return Both(problem, await StartTogetherAsync(ran));
             }
 
             return startAgain ? await StartTogetherAsync(_drives.Where(drive => drive.Entry.MayRun)) : null;
-        });
+        }));
 
         string? Attempt()
         {
@@ -361,7 +578,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
             {
                 return then();
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (Drive.IsForTheUser(ex))
             {
                 return ex.Message;
             }

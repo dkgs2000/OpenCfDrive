@@ -22,15 +22,15 @@ internal sealed partial class MainForm
     private readonly Label _generalProblem = Theme.Text(color: Theme.Problem);
     private readonly RadioButton _manageRclone = new() { Text = "OpenCfDrive runs rclone", AutoSize = true, Checked = true, Margin = new Padding(0, 2, 24, 6) };
     private readonly RadioButton _ownRclone = new() { Text = "I run rclone rcd myself", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
-    private readonly TextBox _programBox = Input("rclone program", "On PATH, else the copy downloaded from rclone.org");
-    private readonly TextBox _configBox = Input("rclone config file", "rclone's own default");
+    private readonly TextBox _programBox = Theme.Input("rclone program", "On PATH, else the copy downloaded from rclone.org");
+    private readonly TextBox _configBox = Theme.Input("rclone config file", "rclone's own default");
     private readonly Label _programNote = Theme.Hint();
     private readonly Label _configNote = Theme.Hint();
     private readonly Button _download = Theme.Button("Download rclone from rclone.org");
     private readonly Label _downloadProgress = Theme.Hint();
-    private readonly TextBox _rcUrlBox = Input("rclone remote control");
-    private readonly TextBox _rcUserBox = Input("rclone remote control user");
-    private readonly TextBox _rcPasswordBox = Input("rclone remote control password");
+    private readonly TextBox _rcUrlBox = Theme.Input("rclone remote control");
+    private readonly TextBox _rcUserBox = Theme.Input("rclone remote control user");
+    private readonly TextBox _rcPasswordBox = Theme.Input("rclone remote control password");
     private readonly Button _test = Theme.Button("Test");
     private readonly Label _rcTest = Theme.Hint();
     private readonly Label _rcdHint = Theme.Hint(
@@ -83,7 +83,7 @@ internal sealed partial class MainForm
         app.AddRow(theme);
         app.AddRow(_themeHint);
         app.AddRow(_generalProblem);
-        ShowOnlyWithText(_generalProblem);
+        Theme.ShowOnlyWithText(_generalProblem);
 
         // rclone: the program OpenCfDrive runs, or the rclone rcd the user runs.
         var rclone = new Card(3);
@@ -103,7 +103,7 @@ internal sealed partial class MainForm
         Own(rclone, null, _rcdHint);
         Own(rclone, null, _rcdCommand, _copyCommand);
         rclone.SameWidthButtons();
-        ShowOnlyWithText(_rcloneOverrides);
+        Theme.ShowOnlyWithText(_rcloneOverrides);
 
         (_generalPage, _generalColumn) = PageWithSave(_rcloneSave);
         Add(_generalColumn, Heading("OpenCfDrive"), app, Heading("rclone"), rclone, _rcloneOverrides);
@@ -322,12 +322,6 @@ internal sealed partial class MainForm
     /// <summary>A note with nothing to say takes no room.</summary>
     private static bool Says(Control control) => control is not Label label || label.Text.Length > 0;
 
-    private static void ShowOnlyWithText(Label label)
-    {
-        label.Visible = label.Text.Length > 0;
-        label.TextChanged += (_, _) => label.Visible = label.Text.Length > 0;
-    }
-
     /// <summary>The rclone the fields describe, before they are saved.</summary>
     private RcloneAccess FormAccess() => new(
         _manageRclone.Checked,
@@ -469,7 +463,7 @@ internal sealed partial class MainForm
         }
         else
         {
-            _rcloneSave.Tell(problem, Theme.Problem);
+            TellFailure(_rcloneSave, _generalNav, problem);
         }
 
         ShowRcloneButtons();

@@ -100,7 +100,7 @@ The two in seconds give at most 30 days: a larger number counts as that.
 **Several drives.** Each has its own service, started with `--drive`, and its
 own rclone. The first is the one in the table. The others are in `MoreDrives`, a
 list with the same three settings for each; everything else counts for all of
-them:
+them. The app writes them when you add or remove a drive:
 
 ```json
 "MoreDrives": [
@@ -110,11 +110,14 @@ them:
 
 With `OPENCFDRIVE_ROOT` or `OPENCFDRIVE_REMOTE` set there is one drive, the
 first, and `MoreDrives` is ignored. A drive whose folder or remote is that of
-one before it, inside it or around it is not run (`DriveOverlap`): what is moved
-from one to the other could be deleted. The app follows the file: a drive
-added there shows at once, stopped until you press **Start syncing** or start
-the app again. Stop a drive before you take it out: the app no longer knows of it
-after that.
+one before it, inside it or around it is not run (`DriveOverlap`), and stopped if
+it runs: what is moved from one to the other could be deleted. The app follows
+the file: a drive added there shows at once, stopped until you press **Start
+syncing** or start the app again, and one taken out of it is stopped. That is
+all: its folder stays registered, its database stays, and put back it goes on
+where it was. If the app isn't running, stop the service first
+(`OpenCfDrive.Service.exe --stop`): it no longer knows of the drive after that.
+**Remove drive** in the window does the rest too.
 
 `OPENCFDRIVE_SETTINGS` points both the app and the service at another
 settings file.

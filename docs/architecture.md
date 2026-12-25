@@ -63,12 +63,27 @@ stop, its start again after a crash, and the user told of its failures. One
 start, stop or save of a drive runs at a time, whatever the others are at.
 `DriveList` has them all. It reads the settings file again at every look and
 before every change, as it can be edited by hand: a drive whose folder is still
-in it goes on as it is, and saving one writes nothing of another. While the file
+in it goes on as it is, saving one writes nothing of another, and one that is
+not in it any more is stopped, as nobody would see that it runs. While the file
 can't be read, the drives known stay, and nothing is started or saved. How
 rclone runs is the same for all of them, so a change of that stops every drive
 first, as an update does; if one does not stop, nothing changes and the others
 start again. `TrayApp` shows them: one icon with the worst state of any
 (`DriveIndicators.Rank`), and one window, about the drive chosen in it.
+
+One added in the window goes to the end of the file and starts; no other is
+touched. It gets a new database, unless its folder is still registered as this
+remote's drive (`DriveChange`), as after the settings were lost. Removing one
+stops it, unregisters its folder, takes it out of the file, and last deletes its
+database, in that order: if a step fails, the drive is still in the settings and
+is started again. A database left behind does no harm, since a drive added or
+moved in the window to a folder that isn't registered starts with a new one. A
+drive on a disk that isn't there can be removed too, as the disk may never come
+back: its database stays, because the folder on that disk is this drive's still.
+One whose folder a later drive in the file shares (edited by hand) is neither
+removed nor moved: the other would run there next, and upload what is left. One
+change of the drives runs at a time (`DriveList.AloneAsync`), because each is
+checked against the others as they are.
 
 The provider behaviour is modelled on Microsoft's
 [CloudMirror sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/CloudMirror),

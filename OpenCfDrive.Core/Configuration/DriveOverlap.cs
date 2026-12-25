@@ -41,6 +41,10 @@ public static class DriveOverlap
         return null;
     }
 
+    /// <summary>The two have the same folder, or one's is inside the other's.</summary>
+    public static bool InFolders(EffectiveSettings one, EffectiveSettings other) =>
+        Compare(FolderKey(one.SyncRoot.Value), FolderKey(other.SyncRoot.Value)) != Place.Apart;
+
     private static string Say(string mine, Place place, string its, string what, EffectiveSettings other) =>
         (place switch
         {

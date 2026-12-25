@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Diagnostics;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
@@ -454,7 +455,7 @@ internal sealed class Drive : IDrive, IDisposable
     {
         if (drives.Any(drive => drive.Busy))
         {
-            return "OpenCfDrive is busy with something else; try again in a moment.";
+            return BusyWithSomethingElse;
         }
 
         foreach (var drive in drives)
@@ -473,7 +474,7 @@ internal sealed class Drive : IDrive, IDisposable
         {
             problem = await action();
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception ex) when (IsForTheUser(ex))
         {
             problem = ex.Message;
         }
@@ -489,6 +490,12 @@ internal sealed class Drive : IDrive, IDisposable
         await Task.WhenAll(actions.Where(a => a.Drive._actions == a.Own).Select(a => a.Drive.LookAgainAsync()));
         return problem;
     }
+
+    public const string BusyWithSomethingElse = "OpenCfDrive is busy with something else; try again in a moment.";
+
+    /// <summary>What a start, stop or save may throw that the user is told, as nothing in the app is wrong.</summary>
+    public static bool IsForTheUser(Exception ex) =>
+        ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or DbException;
 
     /// <summary>
     /// Its own part of what is done with several drives is over: it is as

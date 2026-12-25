@@ -1,33 +1,24 @@
-using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
-using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.App;
 
 /// <summary>
-/// The Settings page of the chosen drive: its remote, folder and name.
-/// Changes wait for Save, which checks them and carries them out; what rclone
-/// has to say about a remote shows before.
+/// The Settings page of the chosen drive: its remote, folder and name, and
+/// its removal. Changes wait for Save, which checks them and carries them out.
 /// </summary>
 internal sealed partial class MainForm
 {
-    private readonly ComboBox _remoteBox = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right, DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "rclone remote", Margin = new Padding(0, 4, 8, 4) };
-    private readonly Label _remoteDetails = Theme.Hint();
-    private readonly TextBox _folderBox = Input("Drive folder");
-    private readonly TextBox _nameBox = Input("Drive name", SyncRootRegistrar.ProviderName);
-    private readonly Button _browseFolder = Theme.Button("Browse...");
-    private readonly Card _rcloneBar = new(2, stretch: 0) { Visible = false };
-    private readonly Label _rcloneProblem = Theme.Text();
     private readonly Label _overrides = Theme.Text(color: Theme.Busy);
     private readonly SaveRow _driveSave = new();
-    private readonly System.Windows.Forms.Timer _describeSoon = new() { Interval = 600 };
+    private readonly Card _removeCard = new(2, stretch: 0);
+    private readonly Button _remove = Theme.Button("Remove drive...");
+    private readonly List<(Card Bar, Label Problem)> _rcloneBars = [];
+    private DriveFields _fields = null!;
     private TableLayoutPanel _settingsColumn = null!;
-
-    private DriveFields? _loaded;
-    private bool _loading;
 
     /// <summary>The drive whose fields are being saved: they are neither edited nor loaded again until that is over.</summary>
     private IDrive? _saving;
+    private DriveFields.Values _sent = NothingFilled;
 
     /// <summary>
     /// The fields were filled while the settings could not be read, with none
@@ -35,19 +26,12 @@ internal sealed partial class MainForm
     /// </summary>
     private bool _loadedUnread;
 
-    private static TextBox Input(string name, string? placeholder = null) => new()
-    {
-        Anchor = AnchorStyles.Left | AnchorStyles.Right,
-        AccessibleName = name,
-        PlaceholderText = placeholder ?? "",
-        Margin = new Padding(0, 4, 8, 4),
-    };
+    private const string RemoteHint =
+        "A remote in rclone's config, optionally with a path inside it: myremote: or myremote:backup. " +
+        "Create remotes with rclone config.";
 
     private Panel BuildSettingsPage()
     {
-        _browseFolder.Click += (_, _) => BrowseForFolder();
-        var refresh = Theme.Button("Refresh list");
-        refresh.Click += async (_, _) => await _app.CheckRcloneAsync();
         _driveSave.Save.Click += async (_, _) => await SaveDriveAsync();
         _driveSave.Discard.Click += (_, _) =>
         {
@@ -58,38 +42,56 @@ internal sealed partial class MainForm
                 ShowDriveButtons();
             }
         };
-
-        // Without rclone there is no remote to choose.
-        var openGeneral = Theme.Button("Open General");
-        openGeneral.Click += (_, _) => ShowGeneralPage();
-        openGeneral.Anchor = AnchorStyles.Right;
-        openGeneral.Margin = new Padding(12, 0, 0, 0);
-        _rcloneProblem.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        _rcloneProblem.Dock = DockStyle.None;
-        _rcloneBar.AddRow(_rcloneProblem, openGeneral);
-
-        // The drive: what it shows, and where.
-        var drive = new Card(3);
-        drive.AddRow(Theme.FieldCaption("Remote"), _remoteBox, refresh);
-        drive.AddIndented(_remoteDetails);
-        drive.AddIndented(Theme.Hint(
-            "A remote in rclone's config, optionally with a path inside it: myremote: or myremote:backup. " +
-            "Create remotes with rclone config."));
-        drive.AddRow(Theme.FieldCaption("Folder"), _folderBox, _browseFolder);
-        drive.SameWidthButtons();
-        drive.AddIndented(Theme.Hint(
+        _fields = new DriveFields(
+            () => RcloneAccess.From(Drive.Settings),
+            _app.CheckRcloneAsync,
+            RemoteHint,
             "Where the drive appears in Explorer: a normal folder on this PC, not one inside OneDrive or another synced folder. " +
             "Moving it, or choosing another remote, needs a new or empty folder; " +
-            "the old one stays as an ordinary folder with the files already downloaded."));
-        drive.AddRow(Theme.FieldCaption("Name"), _nameBox, null);
-        drive.AddIndented(Theme.Hint("The drive's name in Explorer's navigation pane. Leave it empty for the default shown in the box."));
-        ShowOnlyWithText(_remoteDetails);
-        ShowOnlyWithText(_overrides);
+            "the old one stays as an ordinary folder with the files already downloaded.",
+            "The drive's name in Explorer's navigation pane. Leave it empty for the default shown in the box.");
+        _fields.Changed += () =>
+        {
+            _driveSave.Clear();
+            ShowDriveButtons();
+        };
 
+        _remove.Click += async (_, _) => await RemoveDriveAsync();
+        _removeCard.AddRow(
+            Beside(Theme.Text("Removing the drive deletes nothing on the server. Its folder stays, with the files already downloaded.")),
+            AtTheRight(_remove));
+
+        Theme.ShowOnlyWithText(_overrides);
         (_settingsPage, _settingsColumn) = PageWithSave(_driveSave);
-        Add(_settingsColumn, Heading("Drive"), _rcloneBar, drive, _overrides);
-        WatchDriveFields();
+        Add(_settingsColumn, Heading("Drive"), RcloneBar(), _fields.Card, _overrides, _removeCard);
         return _settingsPage;
+    }
+
+    /// <summary>Above a drive's fields: why rclone can't be used, and where that is put right. Without it there is no remote to choose.</summary>
+    private Card RcloneBar()
+    {
+        var bar = new Card(2, stretch: 0) { Visible = false };
+        var openGeneral = Theme.Button("Open General");
+        openGeneral.Click += (_, _) => ShowGeneralPage();
+        var problem = Theme.Text();
+        bar.AddRow(Beside(problem), AtTheRight(openGeneral));
+        _rcloneBars.Add((bar, problem));
+        return bar;
+    }
+
+    /// <summary>What a card's button is about, in the middle beside it.</summary>
+    private static Label Beside(Label text)
+    {
+        text.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        text.Dock = DockStyle.None;
+        return text;
+    }
+
+    private static Button AtTheRight(Button button)
+    {
+        button.Anchor = AnchorStyles.Right;
+        button.Margin = new Padding(12, 0, 0, 0);
+        return button;
     }
 
     /// <summary>A page whose fields wait for Save, which stays in view below them.</summary>
@@ -103,33 +105,16 @@ internal sealed partial class MainForm
         return (wrapper, column);
     }
 
-    /// <summary>How tall the taller of the pages with fields is at <paramref name="width"/>, with its Save row.</summary>
-    private int SettingsHeight(int width) => Math.Max(
+    /// <summary>How tall the tallest of the pages with fields is at <paramref name="width"/>, with its Save row.</summary>
+    private int SettingsHeight(int width) => new[]
+    {
         HeightAt(width, _settingsColumn, _driveSave),
-        HeightAt(width, _generalColumn, _rcloneSave));
+        HeightAt(width, _addColumn, _addSave),
+        HeightAt(width, _generalColumn, _rcloneSave),
+    }.Max();
 
     private static int HeightAt(int width, params Control[] parts) =>
         parts.Sum(part => part.GetPreferredSize(new Size(width, 0)).Height);
-
-    private void WatchDriveFields()
-    {
-        foreach (var input in new Control[] { _folderBox, _nameBox, _remoteBox })
-        {
-            input.TextChanged += (_, _) => DriveFieldsChanged();
-        }
-
-        // The default name depends on the folder.
-        _folderBox.TextChanged += (_, _) => _nameBox.PlaceholderText = DefaultName(_folderBox.Text);
-
-        // The chosen remote's details, once typing pauses.
-        _remoteBox.TextChanged += (_, _) => DescribeSoon();
-        _remoteBox.SelectedIndexChanged += (_, _) => DescribeSoon();
-        _describeSoon.Tick += async (_, _) =>
-        {
-            _describeSoon.Stop();
-            await DescribeTypedRemoteAsync();
-        };
-    }
 
     /// <summary>The page's part of what is known of the drive: the fields, unless the user is editing them.</summary>
     private void ShowSettingsState(DriveSnapshot snapshot)
@@ -137,179 +122,71 @@ internal sealed partial class MainForm
         if (snapshot.SettingsProblem is null)
         {
             _driveSave.Readable();
+            _addSave.Readable();
         }
 
-        if (_loaded is null || (_saving != Drive && (!Edited || (_loadedUnread && snapshot.SettingsProblem is null))))
+        if (!_fields.Loaded || (_saving != Drive && (!Edited || (_loadedUnread && snapshot.SettingsProblem is null))))
         {
             LoadDrive(snapshot);
+            if (_saving == Drive)
+            {
+                _fields.Restore(_sent); // back from another drive: the settings have the old ones until it is saved
+            }
         }
 
         if (snapshot.Rclone?.Remotes is { } remotes)
         {
-            FillRemotes(remotes);
+            _fields.List(remotes);
+            _newDrive.List(remotes);
         }
 
-        _rcloneProblem.Text = snapshot.Rclone is { Usable: false } rclone ? $"The drives need rclone. {rclone.Problem}" : "";
-        _rcloneBar.Visible = _rcloneProblem.Text.Length > 0;
+        foreach (var (bar, problem) in _rcloneBars)
+        {
+            problem.Text = snapshot.Rclone is { Usable: false } rclone ? $"The drives need rclone. {rclone.Problem}" : "";
+            bar.Visible = problem.Text.Length > 0;
+        }
 
         // A folder or remote in the environment is for scripts and tests: one
         // drive, as they set it.
-        var fixedBy = new[] { snapshot.Settings.SyncRoot, snapshot.Settings.Remote }
-            .Where(s => s.Source == SettingSource.Environment)
-            .Select(s => s.EnvironmentVariable)
-            .ToList();
-        _folderBox.Enabled = _browseFolder.Enabled = fixedBy.Count == 0;
-        _remoteBox.Enabled = fixedBy.Count == 0 || !snapshot.Settings.HasRemote;
+        var fixedBy = snapshot.Settings.FromEnvironment;
+        _fields.Folder.Enabled = _fields.Browse.Enabled = fixedBy.Count == 0;
+        _fields.Remote.Enabled = fixedBy.Count == 0 || !snapshot.Settings.HasRemote;
         _overrides.Text = fixedBy.Count == 0
             ? ""
-            : $"Set in your environment: {string.Join(", ", fixedBy)}. So there is only this drive, and its folder and remote can't be changed here.";
+            : $"Set in your environment: {string.Join(", ", fixedBy)}. So there is only this drive: its folder {(_fields.Remote.Enabled ? "" : "and remote ")}" +
+              "can't be changed here, it can't be removed, and no other can be added.";
+        _removeCard.Visible = fixedBy.Count == 0 && !OnlyOneToSetUp;
         ShowDriveButtons();
     }
+
+    /// <summary>There is no drive yet: the only one is still to be set up.</summary>
+    private bool OnlyOneToSetUp => _app.Drives is [{ Settings.HasRemote: false }];
 
     private void ShowDriveButtons()
     {
         _driveSave.Save.Enabled = Drive.Idle && (Edited || !Drive.Settings.HasRemote);
         _driveSave.Discard.Enabled = Drive.Idle && Edited;
-    }
-
-    private void DriveFieldsChanged()
-    {
-        if (!_loading)
-        {
-            _driveSave.Clear();
-            ShowDriveButtons();
-        }
-    }
-
-    private void DescribeSoon()
-    {
-        if (!_loading)
-        {
-            _describeSoon.Stop();
-            _describeSoon.Start();
-        }
+        _remove.Enabled = Drive.Idle;
     }
 
     private static string? Blank(string text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
 
-    /// <summary>Describes the remote typed, so it can be checked before saving.</summary>
-    private async Task DescribeTypedRemoteAsync()
-    {
-        var remote = _remoteBox.Text.Trim();
-        if (remote.Length == 0)
-        {
-            _remoteDetails.Text = "";
-            return;
-        }
-
-        var normalized = SyncStatePaths.NormalizeRemote(remote);
-        if (Drive.Latest?.RemoteInfo is { } known && known.Remote == normalized)
-        {
-            ShowRemoteDetails(known);
-            return;
-        }
-
-        _remoteDetails.Text = "Asking rclone about it...";
-        _remoteDetails.ForeColor = Theme.Subtle;
-        var info = await RcloneProbe.DescribeAsync(RcloneAccess.From(Drive.Settings), normalized);
-        if (_remoteBox.Text.Trim() == remote)
-        {
-            ShowRemoteDetails(info);
-        }
-    }
-
-    private void ShowRemoteDetails(RemoteInfo info)
-    {
-        _remoteDetails.Text = info.Problem ?? $"{info.Kind ?? info.Remote}. Space: {SpaceText(info)}";
-        _remoteDetails.ForeColor = info.Problem is null ? SystemColors.ControlText : Theme.Problem;
-    }
-
     private void LoadDrive(DriveSnapshot snapshot)
     {
-        _loading = true;
         _loadedUnread = snapshot.SettingsProblem is not null;
-        try
-        {
-            // What the environment sets can't be changed: as it is.
-            var (saved, settings) = (snapshot.Entry.Saved, snapshot.Settings);
-            _folderBox.Text = settings.SyncRoot.Value;
-            _nameBox.Text = saved.DriveName ?? "";
-            _nameBox.PlaceholderText = DefaultName(_folderBox.Text);
-            _remoteBox.Text = settings.Remote.Source == SettingSource.Environment ? settings.Remote.Value : saved.Remote ?? "";
-            _remoteBox.Select(_remoteBox.Text.Length, 0); // not all of it selected, as setting it leaves it
-            _loaded = DriveValues;
 
-            // What the app already knows about this remote, or ask once.
-            var remote = _remoteBox.Text.Trim();
-            if (remote.Length == 0)
-            {
-                _remoteDetails.Text = "";
-            }
-            else if (snapshot.RemoteInfo is { } info && info.Remote == SyncStatePaths.NormalizeRemote(remote))
-            {
-                ShowRemoteDetails(info);
-            }
-            else if (_remoteDetails.Text.Length == 0)
-            {
-                _describeSoon.Start();
-            }
-        }
-        finally
-        {
-            _loading = false;
-        }
+        // What the environment sets can't be changed: as it is.
+        var (saved, settings) = (snapshot.Entry.Saved, snapshot.Settings);
+        _fields.Load(
+            new DriveFields.Values(
+                settings.Remote.Source == SettingSource.Environment ? settings.Remote.Value : saved.Remote ?? "",
+                settings.SyncRoot.Value,
+                saved.DriveName ?? ""),
+            snapshot.RemoteInfo);
     }
 
-    /// <summary>What the page's fields hold, to tell whether the user changed any.</summary>
-    private sealed record DriveFields(string Folder, string Name, string Remote);
-
-    private DriveFields DriveValues => new(_folderBox.Text, _nameBox.Text, _remoteBox.Text);
-
-    /// <summary>The drive's name in Explorer when none is chosen, for the folder typed.</summary>
-    private static string DefaultName(string folder) =>
-        Path.IsPathFullyQualified(folder.Trim())
-            ? SyncRootRegistrar.DefaultDisplayName(folder.Trim())
-            : SyncRootRegistrar.ProviderName;
-
-    /// <summary>The fields differ from what was loaded into them: the user is editing the drive.</summary>
-    internal bool Edited => _saving != Drive && _loaded is { } loaded && loaded != DriveValues;
-
-    private void FillRemotes(IReadOnlyList<string> remotes)
-    {
-        // Not under the user's pointer: at the next look, then.
-        var items = remotes.Select(r => r + ":").ToArray();
-        if (_remoteBox.DroppedDown || _remoteBox.Items.Cast<string>().SequenceEqual(items))
-        {
-            return;
-        }
-
-        // What is typed stays, and so does the place to type at.
-        var (text, at, selected, loading) = (_remoteBox.Text, _remoteBox.SelectionStart, _remoteBox.SelectionLength, _loading);
-        _loading = true;
-        _remoteBox.Items.Clear();
-        _remoteBox.Items.AddRange(items);
-        _remoteBox.Text = text;
-        _remoteBox.Select(at, selected);
-        _loading = loading;
-    }
-
-    private void BrowseForFolder()
-    {
-        var drive = Drive;
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = "Choose the drive folder: a new or empty one, or the current drive",
-            UseDescriptionForTitle = true,
-            ShowNewFolderButton = true,
-            InitialDirectory = Directory.Exists(_folderBox.Text) ? _folderBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        };
-
-        // The icon's windows may lead to another drive while it is open.
-        if (dialog.ShowDialog(this) == DialogResult.OK && Drive == drive)
-        {
-            _folderBox.Text = dialog.SelectedPath;
-        }
-    }
+    /// <summary>The user changed the drive's fields, and that is not saved.</summary>
+    internal bool Edited => _saving != Drive && _fields.Edited;
 
     private async Task SaveDriveAsync()
     {
@@ -326,26 +203,13 @@ internal sealed partial class MainForm
             return;
         }
 
-        var saved = new SavedDrive(
-            _folderBox.Enabled ? _folderBox.Text.Trim() : snapshot.Entry.Saved.SyncRoot,
-            Blank(_nameBox.Text),
-            _remoteBox.Enabled ? _remoteBox.Text.Trim() : snapshot.Entry.Saved.Remote);
-        var invalid =
-            _folderBox.Enabled && !Path.IsPathFullyQualified(saved.SyncRoot!)
-                ? "The drive folder must be a full path, like C:\\Users\\you\\OpenCfDrive."
-            : saved.DriveName is not null ? SyncRootRegistrar.NameProblem(saved.DriveName)
-            : null;
-        if (invalid is null && _remoteBox.Enabled && (saved.Remote!.Length == 0 || saved.Remote.StartsWith(':')))
-        {
-            invalid = "Choose an rclone remote, like myremote:.";
-        }
-
-        if (invalid is not null)
+        if (_fields.Problem is { } invalid)
         {
             _driveSave.Tell(invalid, Theme.Problem);
             return;
         }
 
+        var saved = _fields.ToSave(snapshot.Entry.Saved);
         var change = DriveList.Check(drive, _app.Drives, saved);
         if (!change.Allowed)
         {
@@ -356,19 +220,20 @@ internal sealed partial class MainForm
         if (change.OldSyncRootToUnregister is { } oldRoot &&
             !_app.Ask(
                 "Move the drive",
-                $"The drive moves to {change.NewSyncRoot}.\n\n" +
-                (Directory.Exists(oldRoot)
-                    ? $"{oldRoot} stops being a drive: it is removed from Explorer's navigation pane and stays as an ordinary folder with the files already downloaded."
-                    : DriveChange.IsDiskThere(oldRoot)
-                        ? $"{oldRoot} stops being a drive. The folder is no longer there."
-                        : $"{oldRoot} is not there now. If it is on a disk you can plug in, do that first: files in it that are only online can't be opened or deleted later.") +
-                (snapshot.UnsentChanges is { Length: > 0 } unsent ? $"\n\n{unsent}" : "")))
+                $"The drive moves to {change.NewSyncRoot}.\n\n{WhatBecomesOf(oldRoot, snapshot)}"))
         {
             return;
         }
 
-        var sent = DriveValues;
-        _saving = drive;
+        if (_saving is not null)
+        {
+            // Another drive's, still: one change at a time (DriveList).
+            _driveSave.Tell(App.Drive.BusyWithSomethingElse, Theme.Problem);
+            return;
+        }
+
+        var sent = _fields.Filled;
+        (_saving, _sent) = (drive, sent);
         string? problem;
         try
         {
@@ -393,9 +258,9 @@ internal sealed partial class MainForm
         // Also one that is saved, but did not start. What was typed meanwhile stays, not saved.
         if (drive.Latest is { } latest && (problem is null || latest.Entry.Saved == saved))
         {
-            if (DriveValues != sent && DriveValues != _loaded)
+            if (_fields.Edited && _fields.Filled != sent)
             {
-                _loaded = sent;
+                _fields.KeepSince(sent);
             }
             else
             {
@@ -409,7 +274,87 @@ internal sealed partial class MainForm
         }
         else
         {
-            _driveSave.Tell(problem, Theme.Problem);
+            TellFailure(_driveSave, _settingsNav, problem, drive.Name);
+        }
+
+        ShowDriveButtons();
+    }
+
+    /// <summary>
+    /// Why something that took a while failed: below its page, and in a
+    /// message too if the user has gone on to another page, or closed the
+    /// window, by then.
+    /// </summary>
+    private void TellFailure(SaveRow row, NavItem page, string problem, string title = "OpenCfDrive")
+    {
+        row.Tell(problem, Theme.Problem);
+        if (!Visible || !page.Checked)
+        {
+            _app.Tell(problem, title);
+        }
+    }
+
+    /// <summary>What becomes of a folder that stops being the drive, and of the changes there that are not sent yet, for the user.</summary>
+    private static string WhatBecomesOf(string folder, DriveSnapshot snapshot)
+    {
+        var isThere = Directory.Exists(folder);
+        return !isThere && DriveChange.IsDiskThere(folder)
+            ? $"The folder {folder} is not there, so nothing stays in it." // deleted, or never made: the drive did not start yet
+            : (isThere
+                ? $"{folder} stops being a drive: it is removed from Explorer's navigation pane and stays as an ordinary folder with the files already downloaded."
+                : $"{folder} is not there now. If it is on a disk you can plug in, do that first: files in it that are only online can't be opened or deleted later.") +
+              (snapshot.UnsentChanges is { Length: > 0 } unsent ? $"\n\n{unsent}" : "");
+    }
+
+    private async Task RemoveDriveAsync()
+    {
+        var drive = Drive;
+        if (drive.Latest is not { } snapshot)
+        {
+            return;
+        }
+
+        if (_app.SettingsProblem is { } unreadable)
+        {
+            _driveSave.TellUnreadable(unreadable);
+            return;
+        }
+
+        // One without a remote, or in another drive's folder, has none that is its own.
+        if (!_app.Ask(
+                "Remove the drive",
+                $"{drive.Name} is removed from OpenCfDrive. Nothing is deleted on the server." +
+                (snapshot.DriveFolder is { } folder ? $"\n\n{WhatBecomesOf(folder, snapshot)}" : "")))
+        {
+            return;
+        }
+
+        _driveSave.Clear();
+        var name = drive.Name;
+        var problem = await _app.RemoveDriveAsync(drive);
+        if (drive != Drive || !_app.Drives.Contains(drive))
+        {
+            // Another one is shown by now; what went wrong is told all the same.
+            if (problem is not null)
+            {
+                _app.Tell(problem, name);
+            }
+
+            return;
+        }
+
+        if (problem is not null)
+        {
+            TellFailure(_driveSave, _settingsNav, problem, name);
+        }
+        else if (drive.Latest is { } latest)
+        {
+            // It was the only one, in the folder a first drive gets: that one is to be set up again.
+            LoadDrive(latest);
+            if (_settingsNav.Checked)
+            {
+                ShowStatusPage();
+            }
         }
 
         ShowDriveButtons();
