@@ -1121,7 +1121,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await settled.Task.WaitAsync(Timeout);
         Assert.Empty(drive.Engine.Conflicts());
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
+        Assert.Equal(new SyncActivity(), drive.Engine.Activity with { Unsent = false }); // the watcher may tell of the delete only now
     }
 
     /// <summary>

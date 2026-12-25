@@ -680,42 +680,6 @@ public class LocalChangePlannerTests
         Assert.Contains("was not renamed after all", Assert.Single(plan.Dropped).Reason);
     }
 
-    /// <summary>
-    /// A file is moved into a new folder, that folder goes elsewhere, and
-    /// another file gets the name: the watcher tells of the folder a moment
-    /// after it was done, and a run can look at the drive before that. It was
-    /// taken for refused then, and the file stayed on the server where it was.
-    /// </summary>
-    [Fact]
-    public void WhatWentOnFromItsNewName_WaitsUntilThatIsReported()
-    {
-        var into = Renamed("c/4.txt", "b/N/4.txt") with { FileId = 7 };
-        var along = into with { LocalPath = Local("b/N/4.txt"), NewLocalPath = Local("a/N/4.txt") };
-        var taken = Renamed("5.txt", "c/4.txt") with { FileId = 5 };
-        var other = Renamed("6.txt", "d.txt") with { FileId = 6 };
-        var drive = new Drive().File("a/N/4.txt", 7).File("b/N/4.txt", 9).File("c/4.txt", 5).File("d.txt", 6);
-
-        // What was reported of its names after it waits too: the server still has the file there.
-        var plan = LocalChangePlanner.Plan(InOrder(into, taken, other, Changed("b/N/4.txt")), drive, Now);
-        Assert.Equal(["6.txt -> d.txt"], Steps(plan));
-        Assert.Empty(plan.Uploads);
-        Assert.Empty(plan.Dropped);
-        Assert.Equal([1L, 2L, 4L], plan.Later.Select(c => c.Seq));
-
-        plan = LocalChangePlanner.Plan(InOrder(into, along, taken, Changed("b/N/4.txt")), drive, Now);
-        Assert.Equal(["c/4.txt -> a/N/4.txt", "5.txt -> c/4.txt"], Steps(plan));
-        Assert.Single(plan.Uploads);
-        Assert.Empty(plan.Later);
-
-        // Gone from the drive: its delete is still to come.
-        Assert.Single(LocalChangePlanner.Plan(InOrder(into), new Drive(), Now).Later);
-
-        // Not for ever.
-        plan = LocalChangePlanner.Plan(InOrder(into), drive, Now + LocalChangePlanner.LeaveTimeout);
-        Assert.Empty(plan.Later);
-        Assert.Contains("was not renamed after all", Assert.Single(plan.Dropped).Reason);
-    }
-
     [Fact]
     public void AMoveReportedAsDeleteAndCreate_IsOneMove()
     {
@@ -875,6 +839,14 @@ public class LocalChangePlannerTests
     [InlineData("late; mv x/f N/f; mv N c/N; md N; mk N/f; mv b/g x/f; early")]
     [InlineData("late; mv x/f N/f; mv N c/N; md N; mv b/g N/f; early; rd x")]
     [InlineData("late; mv x/f N/f; mv N c/N; early; mk x/f; early")]
+    [InlineData("mv x/f N/f; mk x/f; late; mv N c/N; early")]
+    [InlineData("mv x/f k; mv k N/k; mk k; late; mv N c/N; early")]
+    [InlineData("mv x/f k; mv k N/k; late; mv N c/N; md N; mk N/k; early")]
+    [InlineData("!rd x/f; mv x N/x; late; mv N c/N; early")]
+    [InlineData("!rd x/f; mv x N/x; late; mv N c/N; md N; mk N/x; early")]
+    [InlineData("rd b; md b; mv x/f b/f; late; mv b c/b; md b; mk b/f; early")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; early")]
+    [InlineData("mv x/f N/f; late; mv N c/N; mv c/N N; early")]
     [InlineData("mv b b2; md b; mv x/f b/f; mv b c/b")]
     [InlineData("rd b; md b; mv x/f b/f; mv b c/b")]
     public void WhatWentAlongWithANewFolder_IsMoved_AndWhatWindowsRefusedIsNot(string script)
@@ -1214,8 +1186,10 @@ public class LocalChangePlannerTests
                 _changes,
                 folder,
                 isNameOfAnother ? null : at => _server.Where(e => LocalChanges.IsUnder(e.Key, at)).Select(e => new FileRecord { LocalPath = e.Key, RemotePath = "sent" + (e.Value.IsFolder ? "/" : ""), FileId = e.Value.Id }),
-                id => _drive.FirstOrDefault(e => e.Value.Id == id).Key,
+                WhereIs,
                 IsInNewFolder).ForEach(ReportMoved);
+
+        private string? WhereIs(long fileId) => _drive.FirstOrDefault(e => e.Value.Id == fileId).Key;
 
         private bool IsInNewFolder(string path) => _drive.TryGetValue(Path.GetDirectoryName(path)!, out var folder) && IsWatched(folder);
 
@@ -1278,7 +1252,7 @@ public class LocalChangePlannerTests
             }
         }
 
-        /// <param name="isEarly">The watcher has not told of everything yet, and what was told was told just now.</param>
+        /// <param name="isEarly">The watcher has not told of everything yet.</param>
         private void Run(double failures, bool isEarly = false)
         {
             if (!isEarly)
@@ -1288,7 +1262,8 @@ public class LocalChangePlannerTests
                 late?.ToList().ForEach(report => report());
             }
 
-            var plan = LocalChangePlanner.Plan(_changes.ToList(), this, isEarly ? Now - LocalChangePlanner.LeaveTimeout : Now);
+            LocalChanges.MovedWithFolders(_changes, WhereIs, IsInNewFolder).ForEach(ReportMoved);
+            var plan = LocalChangePlanner.Plan(_changes.ToList(), this, Now);
             _done.Add($"run: {string.Join(", ", Steps(plan))}; uploads {string.Join(", ", plan.Uploads.Select(u => Path.GetRelativePath(Root, u.LocalPath)))}");
             plan.Dropped.ToList().ForEach(d => Complete(d.Changes));
             var held = new List<string>();

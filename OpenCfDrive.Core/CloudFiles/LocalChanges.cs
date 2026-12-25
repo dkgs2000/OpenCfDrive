@@ -67,6 +67,18 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         }
     }
 
+    /// <summary>A delete or rename waits: unlike a change of a file, nothing here tells of it but this.</summary>
+    public bool HasMoveOrDelete
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _changes.Exists(c => c.Kind != LocalChangeKind.Changed);
+            }
+        }
+    }
+
     /// <summary>
     /// A file written or created, or a folder created. Reported again, it
     /// keeps its place but is numbered anew: a run already sending it must
@@ -276,7 +288,10 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         IReadOnlyList<LocalChange> changes, string folder, Func<string, IEnumerable<FileRecord>>? sentIn, Func<long, string?> find, Func<string, bool> isInNewFolder)
     {
         var steps = changes.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
-        var sent = sentIn is not null && UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder) is { } before ? sentIn(before).ToList() : [];
+
+        // By the name the folder had before what waits, and, sent since it was moved, by this one.
+        string?[] names = sentIn is null ? [] : [folder, UnreportedRenames.Before(steps.Select(c => (c.LocalPath, c.NewLocalPath)), folder)];
+        var sent = names.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(name => sentIn!(name)).ToList();
 
         // Nothing was moved into it or out of it: so for nearly all that is deleted, and thousands of changes can be waiting.
         bool Concerns(LocalChange step, string path) => IsUnder(path, folder) || (IsFolder(step) && IsAtOrUnder(folder, path));
@@ -301,6 +316,28 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
 
             // Not if it was reported there since: what was reported after that, Windows refused.
             if (find(fileId) is { } now && !places.Skip(last + 1).Any(place => Same(place, now)) && !Same(from, now) && isInNewFolder(now))
+            {
+                moved.Add(new MovedItem(from, now, remotePath, fileId));
+            }
+        }
+
+        return moved;
+    }
+
+    /// <summary>
+    /// The same for everything that waits, whatever is reported of a folder:
+    /// the watcher tells of one after it was moved, and a run that looks at
+    /// the drive before that finds nothing at an item's last place, or
+    /// something else. Not if the item was at this place before: Windows
+    /// refused what was reported of it since then, or its report is to come.
+    /// </summary>
+    public static List<MovedItem> MovedWithFolders(IReadOnlyList<LocalChange> changes, Func<long, string?> find, Func<string, bool> isInNewFolder)
+    {
+        var moved = new List<MovedItem>();
+        foreach (var (fileId, (remotePath, places)) in Follow(changes, []).OrderBy(i => i.Value.Places[^1], StringComparer.OrdinalIgnoreCase))
+        {
+            var from = moved.Aggregate(places[^1], (path, other) => IsUnder(path, other.From) ? other.To + path[other.From.Length..] : path);
+            if (find(fileId) is { } now && !Same(from, now) && !places.Any(place => Same(place, now)) && isInNewFolder(now))
             {
                 moved.Add(new MovedItem(from, now, remotePath, fileId));
             }
@@ -492,7 +529,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
 
     internal static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    internal static bool Touch(string a, string b) => IsAtOrUnder(a, b) || IsAtOrUnder(b, a);
+    private static bool Touch(string a, string b) => IsAtOrUnder(a, b) || IsAtOrUnder(b, a);
 
     internal static bool IsAtOrUnder(string path, string root) =>
         Same(path, root) || IsUnder(path, root);
@@ -704,10 +741,7 @@ public static class LocalChangePlanner
         // and downloads what is only online). Or if a renamed one never was at
         // its new name: something else is there, or nothing is and the item is
         // nowhere in the drive, and nothing reported took it from there; but one from
-        // before the service was started may have left it since, unreported,
-        // and of a later one that report may only not be here yet: the watcher
-        // tells of a folder after it was moved, and the drive is looked at now
-        // (ahead: null until LeaveTimeout).
+        // before the service was started may have left it since, unreported.
         // (What was renamed meanwhile is found by the look at the start, unless
         // that failed.) For the same reason a folder deleted before that was
         // not, if it is anywhere in the drive (of a file, that is found to be a
@@ -717,7 +751,6 @@ public static class LocalChangePlanner
         // leaves it at both, as Windows has it: there the name itself tells.
         var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var happened = new Dictionary<long, bool?>();
-        var ahead = new HashSet<long>();
         bool? Happened(int index)
         {
             var change = left[index];
@@ -752,7 +785,7 @@ public static class LocalChangePlanner
                     }
                     else if (LocalChanges.IsUnder(stayed, to) || (LocalChanges.Same(stayed, to) && (change.NewLocalPath is not null || next.FileId == change.FileId)))
                     {
-                        return Left(true); // it was brought back since; or, renamed, had left its name to another one
+                        return true; // it was brought back since; or, renamed, had left its name to another one
                     }
                 }
             }
@@ -767,26 +800,10 @@ public static class LocalChangePlanner
                 return false;
             }
 
-            return Left(false);
-
-            // It is not where it was. With nothing at the new name, and the item still in the drive: it moved on since, which is reported later.
-            bool? Left(bool ifNeverTold)
-            {
-                if (change.NewLocalPath is not { } arrived || change.BeforeStart ||
-                    (side.Find(arrived) is { } there ? there.FileId == 0 || there.FileId == change.FileId : side.Has(change.FileId)) ||
-                    left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath)))
-                {
-                    return true;
-                }
-
-                if (now - change.RecordedAt >= LeaveTimeout)
-                {
-                    return ifNeverTold;
-                }
-
-                ahead.Add(change.Seq);
-                return null;
-            }
+            // With nothing at the new name, and the item still in the drive: it moved on since, which is reported later.
+            return change.NewLocalPath is not { } arrived || change.BeforeStart ||
+                   (side.Find(arrived) is { } there ? there.FileId == 0 || there.FileId == change.FileId : side.Has(change.FileId)) ||
+                   left.Skip(index + 1).Any(c => happened[c.Seq] == true && LocalChanges.IsAtOrUnder(arrived, c.LocalPath));
         }
 
         // The last one first: what happened after a change tells of it.
@@ -795,33 +812,8 @@ public static class LocalChangePlanner
             happened[left[i].Seq] = Happened(i);
         }
 
-        // What else has to do with the names of such a one waits with it: the
-        // server still has the item there, and it would be taken for another.
-        // That is the moves and deletes after it, and all that was written,
-        // which is sent as it is now (a folder with what is in it).
-        var waiting = new HashSet<long>();
-        if (ahead.Count > 0)
-        {
-            var names = new List<string>();
-            foreach (var change in left.Concat(inOrder.Where(c => c.Kind == LocalChangeKind.Changed).OrderBy(c => c.LocalPath.Length)))
-            {
-                string[] own = change.NewLocalPath is { } newName ? [change.LocalPath, newName] : [change.LocalPath];
-                if (ahead.Contains(change.Seq) || own.Any(name => names.Any(other => LocalChanges.Touch(name, other))))
-                {
-                    waiting.Add(change.Seq);
-                    names.AddRange(own);
-                }
-            }
-        }
-
         foreach (var change in inOrder)
         {
-            if (waiting.Contains(change.Seq))
-            {
-                later.Add(change);
-                continue;
-            }
-
             if (happened.GetValueOrDefault(change.Seq, true) is not true and var refused)
             {
                 if (refused is null)

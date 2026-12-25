@@ -63,8 +63,13 @@ public sealed record ServiceStatus(
 /// It has just started: what was changed while it was stopped, or not sent
 /// before, is still looked for, so the numbers don't have it yet.
 /// </param>
+/// <param name="Unsent">
+/// Deletes or renames made here wait to be sent; the numbers don't have those
+/// made since the current run began.
+/// </param>
 public sealed record SyncActivity(
-    int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false)
+    int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false,
+    bool Unsent = false)
 {
     public static SyncActivity None { get; } = new();
 

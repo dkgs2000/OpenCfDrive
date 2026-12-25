@@ -1155,6 +1155,12 @@ public sealed partial class MainFormLayoutTests
         // Saved by a program that still has it open.
         Assert.StartsWith("1 change there is not synced yet.", (running with { Status = running.Status! with { Activity = new SyncActivity(HeldOpen: 1) } }).UnsentChanges);
 
+        // Made while a run lists folders: the next one sends it.
+        Assert.StartsWith(
+            "What was just deleted or renamed there is not synced yet.",
+            (running with { Status = running.Status! with { Activity = new SyncActivity(Unsent: true) } }).UnsentChanges);
+        Assert.StartsWith("2 changes there", (running with { Status = running.Status! with { Activity = new SyncActivity(Sending: 2, Unsent: true) } }).UnsentChanges);
+
         // Just started: what the last session left unsent is not counted yet.
         Assert.StartsWith(
             "The drive has just started and is still looked through, so OpenCfDrive can't tell",
@@ -1167,6 +1173,27 @@ public sealed partial class MainFormLayoutTests
         Assert.StartsWith(
             "The drive is not syncing, so OpenCfDrive can't tell",
             (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = new SyncActivity(Looking: true) } }).UnsentChanges);
+    }
+
+    /// <summary>
+    /// A drive whose remote was changed by hand in the settings file goes on
+    /// with the one before until it is restarted: no other gets that one.
+    /// </summary>
+    [Fact]
+    public void ARemoteADriveStillRunsWith_IsNotFree()
+    {
+        var app = Samples.App("up to date");
+        var latest = app.Latest!;
+        var added = new SavedDrive(Path.Combine(Path.GetTempPath(), "opencfdrive-not-there"), "Another", latest.Status!.Remote);
+        app.Latest = latest with
+        {
+            Entry = latest.Entry with { Settings = latest.Settings with { Remote = new EffectiveSetting("elsewhere:", SettingSource.SettingsFile, "") } },
+        };
+
+        Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added).Problem);
+        Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added with { Remote = "elsewhere:" }).Problem);
+        app.Latest = app.Latest with { Status = null, Running = false };
+        Assert.Null(DriveList.Check(app.Drives, added).Problem);
     }
 
     /// <summary>

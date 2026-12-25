@@ -56,6 +56,7 @@ internal sealed record DriveSnapshot(
 
             return (activity.Sending + activity.Waiting + activity.Failing + activity.HeldOpen) switch
             {
+                0 when activity.Unsent => $"What was just deleted or renamed there is not synced yet. {WhatHappens}",
                 0 => "",
                 1 => $"1 change there is not synced yet. {WhatHappens}",
                 var changes => $"{changes:N0} changes there are not synced yet. {WhatHappens}",

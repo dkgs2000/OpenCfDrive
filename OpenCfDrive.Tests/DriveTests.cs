@@ -360,12 +360,14 @@ public sealed class DriveTests : IDisposable
         Assert.Empty(host.Doing);
 
         // Edited by hand meanwhile, in the shared settings and in another drive.
+        var told = host.Changes;
         Save(Photos, plain, Work with { DriveName = "Office" });
         DriveSettingsFile.Save(DriveSettingsFile.Load() with { Theme = AppTheme.Dark });
         var moved = new SavedDrive(Path.Combine(_folder, "elsewhere"), "Moved", null);
         Assert.Null(await drives.SaveDriveAsync(drive, moved));
         Assert.Equal([Photos, moved, Work with { DriveName = "Office" }], DriveSettingsFile.Load().Drives);
         Assert.Equal(AppTheme.Dark, DriveSettingsFile.Load().Theme);
+        Assert.Equal(told + 2, host.Changes); // of the save too: with the first remote, "Add a drive" comes
         Assert.Same(drive, drives.All[1]);
         Assert.Equal(["Photos", "Moved", "Office"], drives.All.Select(d => d.Name));
         Assert.All(drives.All, d => Assert.False(d.IsRunning));

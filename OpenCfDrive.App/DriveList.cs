@@ -60,7 +60,8 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
     /// there goes on as it is. While the file can't be read, the drives known
     /// stay, and nothing is started or saved.
     /// </summary>
-    public void Read()
+    /// <param name="isSaved">A drive was given the settings just saved, so its entry does not tell that they changed.</param>
+    public void Read(bool isSaved = false)
     {
         var before = Problem;
         List<DriveEntry> entries;
@@ -79,7 +80,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
         }
 
         var known = _drives.ToList();
-        var changed = false;
+        var changed = isSaved;
         var drives = new List<Drive>();
         foreach (var entry in entries)
         {
@@ -173,7 +174,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
     public static DriveChange Check(IEnumerable<IDrive> drives, SavedDrive added)
     {
         var after = DriveSettingsFile.Resolve(new DriveSettings { Drives = [added] });
-        var others = drives.Select(drive => drive.Settings).ToList();
+        var others = Taken(drives);
         var refused = after.FromEnvironment.Count > 0
             ? FixedByEnvironment(after)
             : DriveOverlap.Find(after, others) ?? NameTaken(after, others);
@@ -181,6 +182,16 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
             ? DriveChange.Check(null, "", after.SyncRoot.Value, after.Remote.Value)
             : Refused(after, refused);
     }
+
+    /// <summary>
+    /// What the drives have. One whose remote was changed by hand in the file
+    /// still syncs with the one before, until it is restarted: it has both.
+    /// </summary>
+    private static List<EffectiveSettings> Taken(IEnumerable<IDrive> drives) =>
+        drives.SelectMany(drive =>
+            drive.Latest?.Status is { Remote: { Length: > 0 } remote } && remote != drive.Settings.Remote.Value
+                ? new[] { drive.Settings, drive.Settings with { Remote = new EffectiveSetting(remote, SettingSource.SettingsFile, "") } }
+                : [drive.Settings]).ToList();
 
     private static DriveChange Refused(EffectiveSettings after, string why) => new(false, why, after.SyncRoot.Value, after.Remote.Value, null, false);
 
@@ -211,7 +222,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
     {
         // The folder and remote of a drive are its own; for them, the other settings don't matter.
         var after = DriveSettingsFile.Resolve(new DriveSettings { Drives = [saved] });
-        var others = drives.Where(other => other != drive).Select(other => other.Settings).ToList();
+        var others = Taken(drives.Where(other => other != drive));
 
         // It is not in the way of a later one that shares its files: that one is, and is not run.
         var moves = drive.Settings is var before &&
@@ -335,7 +346,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
         }
 
         drive.Entry = after;
-        Read();
+        Read(isSaved: true);
         left ??= DeleteState(gone, Moved);
         return (restart && drive.Entry.MayRun ? await drive.StartServiceAsync() : null) ?? left;
     }

@@ -513,7 +513,9 @@ The invariants below spell out how.
   system's own number of the item, which stays with it wherever it is moved on
   the drive. If something is there again when the watcher's delete is handled,
   no delete is recorded: the server never had the folder, only what was moved
-  into it.
+  into it. A run looks for such items too, before it plans: the watcher tells of
+  the folder a moment after it was moved, and to a plan made in between, an item
+  that is at neither of its names looks like one Windows refused to rename.
 - **A delete is read from the drive when the run plans it.** It is reported
   before it happens, and it may not end in a delete:
   - A move out of the drive (Recycle Bin, another drive) is announced before
@@ -556,11 +558,6 @@ The invariants below spell out how.
   while the service was stopped; but not where the file it was to replace is
   still in the drive, by its id. A folder deleted before a restart is not deleted
   on the server if it is anywhere in the drive: it was renamed meanwhile.
-  The drive can be ahead of the reports: a new folder is moved away with what
-  was moved into it, another file gets the name there, and the watcher tells of
-  the folder a moment later. So a renamed item that is at neither name, and that
-  nothing told of since, waits for that report, for 30 s at most, and whatever
-  has to do with its names waits with it.
 - **Moves and deletes are made on the server in the order they were made
   here** (`LocalChangePlan.Steps`), so each finds the server as this PC was at
   that moment. A program that saves by putting the old file aside, the new one

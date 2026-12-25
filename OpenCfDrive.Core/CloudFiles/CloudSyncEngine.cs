@@ -302,7 +302,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _log = log;
         _keptVersions = new KeptVersions(SqliteMetadataStore.DownloadsFolder(dbPath));
         _changes = new LocalChanges(_store);
-        _changes.Recorded += () => _scheduler?.RequestLocalRun();
+        _changes.Recorded += () =>
+        {
+            LookForUnsent();
+            _scheduler?.RequestLocalRun();
+        };
         _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
 
@@ -344,7 +348,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Failing: _itemStates.Failing,
         Conflicts: _conflicts.Count,
         HeldOpen: _retries.HeldOpen,
-        Looking: !_changesCounted);
+        Looking: !_changesCounted,
+        Unsent: _changes.HasMoveOrDelete);
+
+    // Whether that was so when it was last told.
+    private int _unsent;
 
     // The steps of the run's plan not yet done, and the changes the last
     // plan kept while offline.
@@ -581,6 +589,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Interlocked.Add(ref _sending, steps);
         OnActivityChanged();
+    }
+
+    /// <summary>Tells when the first delete or rename waits, and when the last one is over: thousands can be made at once.</summary>
+    private void LookForUnsent()
+    {
+        var unsent = _changes.HasMoveOrDelete ? 1 : 0;
+        if (Interlocked.Exchange(ref _unsent, unsent) != unsent)
+        {
+            OnActivityChanged();
+        }
     }
 
     private void SetWaiting(int changes)
@@ -1374,6 +1392,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        RecordMovedWithFolders();
         var pending = _changes.Pending();
         FinishFolderDeletes(pending);
         var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow);
@@ -1389,6 +1408,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ClearStates(dropped.Changes);
             _changes.Complete(dropped.Changes);
         }
+
+        LookForUnsent();
 
         // Where something was really changed here (not the client's own
         // writes, which the plan dropped), the folder is in use. Asked of the
@@ -1610,6 +1631,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             noListing?.Dispose();
             _beingSent.Clear(); // those that did not get their turn
             SetSending(0);
+            LookForUnsent();
         }
     }
 
@@ -1989,6 +2011,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         LocalChanges.MovedWithFolders(
             _changes.Pending(), localFolder, isNameOfAnother ? null : folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
             .ForEach(RecordMoved);
+
+    /// <summary>Before a plan, which looks at the drive as it is now: that a new folder was moved is told only after it was.</summary>
+    private void RecordMovedWithFolders()
+    {
+        lock (_reporting)
+        {
+            LocalChanges.MovedWithFolders(_changes.Pending(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
+        }
+    }
 
     private void RecordMoved(MovedItem? item)
     {
