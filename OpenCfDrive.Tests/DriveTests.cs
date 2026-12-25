@@ -509,10 +509,12 @@ public sealed class DriveTests : IDisposable
         var folder = Photos.SyncRoot!;
         try
         {
+            // First: in a drive that was never listed, Windows makes no file while no service is connected (0x801F0005).
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "mine.txt"), "mine");
             var registered = new SyncRootRegistrar().Register(folder, Guid.NewGuid(), Guid.NewGuid());
             Assert.True(registered.Success, registered.Message);
             Placeholders.Create(folder, new RcloneItemMetadata("online.txt", "online.txt", 5, DateTimeOffset.UtcNow, IsDirectory: false));
-            File.WriteAllText(Path.Combine(folder, "mine.txt"), "mine");
             Save(Photos, Work);
             var host = new DriveHost();
             using var drives = await DrivesAsync(host);
