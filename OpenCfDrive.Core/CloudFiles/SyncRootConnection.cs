@@ -1586,7 +1586,8 @@ public sealed class SyncRootConnection : IDisposable
     /// delete or rename simply hangs. Both are always allowed; the server is
     /// told by the next sync run.
     /// </summary>
-    private static void Acknowledge(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)
+    /// <returns>False when Windows had taken the request back (<see cref="RequestCanceled"/>).</returns>
+    private static bool Acknowledge(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)
     {
         var opInfo = new CF_OPERATION_INFO
         {
@@ -1606,11 +1607,25 @@ public sealed class SyncRootConnection : IDisposable
         };
 
         var hr = CfApi.CfExecute(ref opInfo, ref opParams);
+        if (hr == RequestCanceled)
+        {
+            return false;
+        }
+
         if (!CfApi.Succeeded(hr))
         {
             throw new InvalidOperationException($"CfExecute({type}) failed with {HResult.Describe(hr)}.");
         }
+
+        return true;
     }
+
+    /// <summary>
+    /// ERROR_CLOUD_FILE_REQUEST_CANCELED: the request was over before its
+    /// answer came, because the program that asked ended or no longer waits.
+    /// Seen while Explorer deleted a folder of many files.
+    /// </summary>
+    private const int RequestCanceled = unchecked((int)0x8007018E);
 
     /// <summary>Full local path for a volume-relative path from a callback.</summary>
     private string ToLocalPath(string normalized)
@@ -1718,12 +1733,20 @@ public sealed class SyncRootConnection : IDisposable
         }
     }
 
-    /// <summary>Unacknowledged, the user's delete or rename would hang.</summary>
+    /// <summary>
+    /// Unacknowledged, the user's delete or rename would hang. One that Windows
+    /// took back waits for no answer: nothing failed, so it is only logged.
+    /// </summary>
     private void AcknowledgeAlways(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)
     {
         try
         {
-            Acknowledge(info, type);
+            if (!Acknowledge(info, type))
+            {
+                _log?.Invoke(
+                    $"{type} for '{Marshal.PtrToStringUni(info.NormalizedPath)}' not needed: " +
+                    $"Windows had taken the request back ({HResult.Describe(RequestCanceled)}).");
+            }
         }
         catch (Exception ex)
         {

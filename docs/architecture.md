@@ -495,9 +495,12 @@ The invariants below spell out how.
   `NOTIFY_RENAME` arrive *before* the operation, and the platform holds it until
   the provider answers `ACK_DELETE` / `ACK_RENAME`; without that the user's
   delete or rename hangs. Both are always allowed, recorded for the next run
-  just before. For placeholders these notifications are the source of truth:
-  the file watcher reports a move between folders as delete + create, and its
-  own delete and rename events for placeholders are ignored.
+  just before. Windows refuses an answer with `0x8007018E` when it had already
+  taken the request back, for example because the program that asked ended.
+  Nothing failed then, so it's only logged. For placeholders these
+  notifications are the source of truth: the file watcher reports a move
+  between folders as delete + create, and its own delete and rename events for
+  placeholders are ignored.
 - **A new folder that is moved to another one takes along what was moved into
   it.** The folder is no placeholder until it is sent, so there is no
   notification, only the watcher's delete + create, and nothing says that the
