@@ -13,15 +13,22 @@ public sealed class OpenProblemsTests : IDisposable
     private readonly Clock _clock = new();
     private readonly OpenProblems _problems;
     private int _changes;
+    private int _looks;
 
     public OpenProblemsTests()
     {
         Directory.CreateDirectory(Path.Combine(_root, "docs", "work"));
-        _problems = new OpenProblems(path => Path.Combine(_root, path.Replace('/', '\\')), _clock);
+        _problems = new OpenProblems(LocalPathOf, _clock);
         _problems.Changed += () => _changes++;
     }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
+
+    private string LocalPathOf(string path)
+    {
+        _looks++;
+        return Path.Combine(_root, path.Replace('/', '\\'));
+    }
 
     private string[] Paths() => _problems.Items().Select(item => item.Path).ToArray();
 
@@ -91,8 +98,32 @@ public sealed class OpenProblemsTests : IDisposable
         _problems.NotTaken("docs/work/b.txt", "in use");
         _problems.NotTaken("docs/a.txt", "in use");
 
+        Later();
+        _problems.ForgetGone();
+        Assert.Equal(3, Paths().Length);
+
         Directory.Delete(Path.Combine(_root, "docs", "work"));
+        _problems.ForgetGone();
         Assert.Equal(["docs/a.txt"], Paths());
+        Assert.Equal(4, _changes); // told: the icon goes by it
+    }
+
+    /// <summary>The app waits two seconds for a status, which has the list twice: thousands must not each ask the disk.</summary>
+    [Fact]
+    public void ManyProblems_AreListedWithoutAskingTheDisk()
+    {
+        for (var i = 0; i < 5_000; i++)
+        {
+            _problems.NotTaken($"docs/log 10:{i}.txt", "Windows can't use its name");
+        }
+
+        Assert.Equal(5_000, _problems.Items().Count);
+        Assert.Equal(0, _looks);
+
+        Later();
+        _problems.ForgetGone();
+        Assert.Equal(1, _looks); // once for the folder they are all in
+        Assert.Equal(5_000, _problems.Items().Count);
     }
 
     [Fact]

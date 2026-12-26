@@ -1441,6 +1441,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (full)
         {
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
+            _openProblems.ForgetGone();
         }
 
         LookForConflicts();
@@ -1893,13 +1894,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var givenUp = ex is GivenUpException;
 
             // Reported once; a later try that fails the same way is only
-            // logged. The user is notified of what is not tried again, or
-            // not before a day is over.
+            // logged. The user is notified of what is not tried again, or not
+            // before a day is over, and of what still fails after a day.
             var told = false;
             var notify = givenUp || (sent is null && waitsAt is null);
             if (sent is not null)
             {
-                (var retry, var isNew, notify) = _retries.Failed(sent, ex.Message);
+                (var retry, var isNew, notify) = _retries.Failed(sent, ex.Message, ChangedHere(sent));
                 told = !isNew;
                 if (File.Exists(sent))
                 {
@@ -1959,6 +1960,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         AddSending(-1);
         return done;
+    }
+
+    /// <summary>When a file or folder was last written or made here, whichever is later; null if that can't be told.</summary>
+    private static DateTimeOffset? ChangedHere(string localPath)
+    {
+        try
+        {
+            var (written, made) = (File.GetLastWriteTimeUtc(localPath), File.GetCreationTimeUtc(localPath));
+            var changed = written > made ? written : made;
+            return changed.Year > 1601 ? changed : null; // 1601: it is not there
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The local paths a plan step touched (a rename has both names).</summary>
@@ -4054,7 +4070,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             catch (Exception ex)
             {
                 _keptFolders.TryRemove(localPath, out _);
-                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                PinFailed(localPath, ex);
                 return;
             }
 
@@ -4104,12 +4120,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
                 catch (Exception ex)
                 {
-                    ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
+                    PinFailed(file, ex);
                 }
             }
         });
         _pinRequests[request] = 0;
         request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
+
+        // The next full run downloads what is to be kept; nothing frees again.
+        void PinFailed(string path, Exception ex)
+        {
+            if (keep)
+            {
+                ReportProblem($"\"Always keep on this device\" failed for '{RelativeOf(path)}': {ex.Message}");
+            }
+            else
+            {
+                ReportGivenUp($"\"Free up space\" failed for '{RelativeOf(path)}': {ex.Message}");
+            }
+        }
     }
 
     /// <summary>The folders seen with "Always keep" on.</summary>

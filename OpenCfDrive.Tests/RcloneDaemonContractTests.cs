@@ -90,6 +90,47 @@ public sealed class RcloneDaemonContractTests : IDisposable
         Assert.Contains(await rc.ListDirectoryAsync("files:", ""), item => item.Name == "hello.txt");
     }
 
+    /// <summary>Its program is gone: after a few tries that is no moment's trouble any more.</summary>
+    [SkippableFact]
+    public async Task WhenRcloneCannotBeStartedAnyMore_ItSaysSo()
+    {
+        Skip.IfNot(Prerequisites.RcloneAvailable, "rclone is not on PATH.");
+        Prepare();
+        var program = Path.Combine(_folder, "rclone.exe");
+        File.Copy(Prerequisites.RcloneExe, program);
+
+        RcloneDaemon? daemon = null;
+        var states = new List<RcloneDaemonState>();
+        var everyMinute = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Log(string message)
+        {
+            if (daemon is not null && message.Contains("Starting it again in", StringComparison.Ordinal))
+            {
+                states.Add(daemon.State);
+                if (message.Contains("in 60 s", StringComparison.Ordinal))
+                {
+                    everyMinute.TrySetResult();
+                }
+            }
+        }
+
+        daemon = await RcloneDaemon.StartAsync(new RcloneProgram(program, RcloneSource.Chosen), ConfigPath, LogPath, Log, CancellationToken.None);
+        await using (daemon)
+        {
+            File.Move(program, program + ".gone"); // Windows lets a running program be renamed
+            using (var process = Process.GetProcessById(daemon.ProcessId!.Value))
+            {
+                process.Kill();
+            }
+
+            await everyMinute.Task.WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.Equal(
+                [RcloneDaemonState.Restarting, RcloneDaemonState.Restarting, RcloneDaemonState.Restarting, RcloneDaemonState.NotStarting],
+                states);
+            Assert.Contains("could not be started", daemon.Detail);
+        }
+    }
+
     [SkippableFact]
     public async Task Dispose_EndsRclone()
     {

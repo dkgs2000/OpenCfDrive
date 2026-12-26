@@ -68,30 +68,41 @@ public sealed class OpenProblems(Func<string, string> localPathOf, TimeProvider?
         }, since);
     }
 
-    /// <summary>Those that are not over, newest first, without those whose folder is gone here.</summary>
+    /// <summary>
+    /// Those that are not over, newest first. Read with every status, which the
+    /// app does not wait long for: there can be thousands, so nothing is asked
+    /// of the disk here.
+    /// </summary>
     public IReadOnlyList<NotSyncedItem> Items()
     {
         lock (_gate)
         {
-            if (_open.Count == 0)
-            {
-                return [];
-            }
-
-            foreach (var key in _open.Keys.Where(IsGone).ToList())
-            {
-                _open.Remove(key);
-            }
-
             return _open.Values.Select(problem => problem.Item).OrderByDescending(item => item.Time).ToList();
         }
     }
 
-    private bool IsGone((Of Kind, string Path) key) => key.Kind switch
+    /// <summary>What was in a folder that is gone here is over: nothing looks at that folder again. For each full run.</summary>
+    public void ForgetGone()
     {
-        Of.Folder => !Directory.Exists(localPathOf(key.Path)),
-        Of.Item => !Directory.Exists(localPathOf(FolderPollSchedule.ParentOf(key.Path))),
-        _ => false,
+        var since = _time.GetUtcNow();
+        List<string> folders;
+        lock (_gate)
+        {
+            folders = _open.Keys.Select(FolderOf).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        var gone = folders.Where(folder => !Directory.Exists(localPathOf(folder))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (gone.Count > 0)
+        {
+            Remove(key => FolderOf(key) is { } folder && gone.Contains(folder), since);
+        }
+    }
+
+    private static string? FolderOf((Of Kind, string Path) key) => key.Kind switch
+    {
+        Of.Folder => key.Path,
+        Of.Item => FolderPollSchedule.ParentOf(key.Path),
+        _ => null,
     };
 
     private void Add(Of kind, string key, string path, string problem)

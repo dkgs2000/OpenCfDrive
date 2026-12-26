@@ -107,13 +107,41 @@ public sealed class UploadRetriesTests
             Enumerable.Range(0, 8).Select(_ => retries.Failed(File, "507 Insufficient Storage").GivenUp));
     }
 
-    /// <summary>Asked again within the hour, whatever comes: often a firewall that lets it through some time.</summary>
+    /// <summary>Asked again every hour, as it is often a firewall that lets it through some time: told once a day has gone by.</summary>
     [Fact]
-    public void WhatTheServerForbids_IsNeverGivenUp()
+    public void WhatTheServerForbids_IsGivenUpADayAfterTheChange()
     {
         var retries = New();
+        var changed = _clock.GetUtcNow();
+        var told = new List<TimeSpan>();
+        for (var i = 0; i < 60; i++)
+        {
+            var (retry, _, givenUp) = retries.Failed(File, "403 Forbidden", changed);
+            if (givenUp)
+            {
+                told.Add(_clock.GetUtcNow() - changed);
+            }
 
-        Assert.All(Enumerable.Range(0, 20), _ => Assert.False(retries.Failed(File, "403 Forbidden").GivenUp));
+            _clock.Advance(retry.Wait);
+        }
+
+        Assert.InRange(Assert.Single(told), TimeSpan.FromHours(24), TimeSpan.FromHours(25));
+    }
+
+    /// <summary>
+    /// The PC is off every night, and each start begins with short waits: how
+    /// long the file has waited tells. Not at its first failure: one moved
+    /// here has an old date, and most of those go at the next try.
+    /// </summary>
+    [Fact]
+    public void AFileChangedADayAgo_IsGivenUpOnceItFailsThreeTimesInARow()
+    {
+        var retries = New();
+        var changed = _clock.GetUtcNow() - TimeSpan.FromHours(25);
+
+        Assert.Equal(
+            [false, false, true, false, false],
+            Enumerable.Range(0, 5).Select(_ => retries.Failed(File, "507 Insufficient Storage", changed).GivenUp));
     }
 
     [Fact]

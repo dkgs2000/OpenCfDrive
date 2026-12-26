@@ -155,11 +155,12 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   Windows' code for it. While the app is closed, nothing restarts the service.
 - **A notification comes only for what won't get over by itself:**
   - an upload the server won't take (for example "413 Payload Too Large" from a
-    server that refuses big uploads), or one that has failed for a day. You're
-    told once, and again only if it fails for another reason;
-  - a rename, move or delete the server refused;
+    server that refuses big uploads), or one that still fails a day after you
+    changed the file. You're told once, and again only if it fails for another
+    reason or after a restart;
+  - a rename, move or delete the server refused, or "Free up space" that failed;
   - a drive that doesn't sync until you do something, such as one with a
-    problem in its settings.
+    problem in its settings, or whose rclone is gone.
 
   Several at once come as one. Click it to open the app. Everything else shows
   on the icon only, for as long as it lasts: the drive being offline, files that

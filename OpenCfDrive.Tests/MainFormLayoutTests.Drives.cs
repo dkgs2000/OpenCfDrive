@@ -3,6 +3,7 @@ using OpenCfDrive.App;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Tests.TestSupport;
 using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Services;
 
 namespace OpenCfDrive.Tests;
 
@@ -805,6 +806,24 @@ public sealed partial class MainFormLayoutTests
     {
         var running = Samples.App("up to date").Latest!;
         Assert.Equal(told, (running with { Status = running.Status! with { State = state } }).NeedsTheUser);
+    }
+
+    /// <summary>
+    /// The program is gone (an antivirus removed it, for example), and each
+    /// request that fails for it makes the drive say that it is offline.
+    /// </summary>
+    [Theory]
+    [InlineData(ServiceState.Syncing)]
+    [InlineData(ServiceState.Offline)]
+    public void AnRcloneThatCannotBeStarted_IsToldOf(ServiceState state)
+    {
+        var running = Samples.App("rclone stopped").Latest!;
+        var rclone = running.Status!.Rclone! with { State = nameof(RcloneDaemonState.NotStarting), Detail = "rclone could not be started: no such file. Starting it again in 60 s." };
+        var snapshot = running with { Status = running.Status with { State = state, Rclone = rclone } };
+
+        Assert.True(snapshot.NeedsTheUser);
+        Assert.Equal(DriveIndicator.Problem, snapshot.Indicator);
+        Assert.Equal(("rclone can't be started", rclone.Detail), (snapshot.Summary.Headline, snapshot.Summary.Detail));
     }
 
     /// <summary>What could not be brought here is no change of the user's that is not sent.</summary>

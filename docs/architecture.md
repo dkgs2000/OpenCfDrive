@@ -1276,8 +1276,11 @@ move exist on only some remotes, so they aren't used either.
     long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
     change of the file, or "sync now", sends it at once. It goes with a run as
     any other change, so the check of the server's version comes first. The
-    user is notified once the next try is a day away, once for each reason.
-    What is deleted here, or needs no
+    user is notified once the next try is a day away, or once a file last
+    changed here a day ago has failed three times in a row; once for each
+    reason. The file's own date is what tells that it has waited for a day:
+    nothing is remembered for it, a PC that is off every night never gets to
+    the long waits, and 403 has none. What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
     whole drive is next read, within the hour. A file another program holds
@@ -1312,21 +1315,24 @@ move exist on only some remotes, so they aren't used either.
   change that could not be put in place) is raised as
   `CloudSyncEngine.ProblemReported`, which the service logs as a warning.
 - **A notification is only for what nothing gets over by itself.** Those are
-  raised as `CloudSyncEngine.GivenUp` too: an upload whose next try is a day
-  away (413 and 415 at once, anything else that has failed for a day), a rename
-  or delete the server refused, what was renamed while the service was not
-  running and could not be renamed on the server, a file that is not kept any
-  more, and a watcher that stopped. The service counts them in its status
-  (`ProblemsReported`, `RecentProblems`), and the app shows a Windows
-  notification for each new one (`ProblemNotifier`): several at once in one,
-  the same problem again after 30 minutes. It also notifies of a drive that
+  raised as `CloudSyncEngine.GivenUp` too: an upload the server will not take
+  (413 and 415 at once), or that still fails a day after the file was changed, a
+  rename or delete the server refused, what was renamed while the service was
+  not running and could not be renamed on the server, "Free up space" that
+  failed, a file that is not kept any more, and a watcher that stopped. The
+  service counts them in its status (`ProblemsReported`, `RecentProblems`), and
+  the app shows a Windows notification for each new one (`ProblemNotifier`):
+  several at once in one, the same problem again after 30 minutes. It also
+  notifies of a drive that
   does not sync until the user does something (`DriveSnapshot.NeedsTheUser`): a
-  problem in its settings, no rclone, or a service that could not start the
-  drive or keeps crashing.
+  problem in its settings, no rclone, one that could not be started three times
+  in a row (`RcloneDaemonState.NotStarting`), or a service that could not start
+  the drive or keeps crashing.
 - What is tried again shows on the icon and in the app's list instead, until it
   is over. A file that could not be sent is marked (`ItemStates`). What could
   not be brought here has no file to mark, so `OpenProblems` keeps it, in
-  memory only: a folder that could not be listed is over with its next listing,
+  memory only and without a look at the disk when it is read, as there can be
+  thousands: a folder that could not be listed is over with its next listing,
   a server change that could not be put in place with the next look at its
   folder that does not find it again, a failed run with the next full one.
 

@@ -1230,6 +1230,11 @@ public sealed class SyncRootConnection : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"Handing out the listing of '{directory}' failed: {ex.Message}");
+            if (IsWholeOnDisk(directory)) // as in ReportFailedListing
+            {
+                _openProblems?.NotListed(directory, $"The folder could not be filled, so it shows only what is on this PC. {ProblemText.Reason(ex.Message)}");
+            }
+
             _problem?.Invoke($"Handing out the listing of '{directory}' failed, so it shows only what is on this PC: {ex.Message}");
         }
     }

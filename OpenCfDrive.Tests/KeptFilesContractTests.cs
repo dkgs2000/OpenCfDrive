@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
@@ -481,6 +483,39 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         Assert.False(File.Exists(Path.Combine(drive.PathOf("docs"), "passing.tmp")), "It is still here.");
         Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>"Free up space" is done once: where it fails, nothing tries it again, so the user is notified.</summary>
+    [SkippableFact]
+    public async Task AFolderThatCouldNotBeFreed_IsToldOf()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c type \"{drive.PathOf(@"docs\kept.txt")}\" > nul"); // downloads it
+
+        // No program may list what is in the folder.
+        var docs = new DirectoryInfo(drive.PathOf("docs"));
+        var noListing = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.ListDirectory, AccessControlType.Deny);
+        var access = docs.GetAccessControl();
+        access.AddAccessRule(noListing);
+        docs.SetAccessControl(access);
+        try
+        {
+            var failed = drive.Next("\"Free up space\" failed for 'docs'");
+            docs.Attributes |= Unpinned;
+            await failed.WaitAsync(Timeout);
+            await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+            Assert.StartsWith("\"Free up space\" failed for 'docs'", Assert.Single(drive.GivenUp));
+        }
+        finally
+        {
+            access.RemoveAccessRule(noListing);
+            docs.SetAccessControl(access);
+        }
+
+        Assert.True(CloudPlaceholderService.HasLocalData(drive.PathOf(@"docs\kept.txt")));
     }
 
     /// <summary>A file freed up on its own in a kept folder stays online-only, also after the server changes it.</summary>
