@@ -21,6 +21,9 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     public static readonly TimeSpan Longest = TimeSpan.FromDays(1);
     public static readonly TimeSpan LongestForbidden = TimeSpan.FromHours(1);
 
+    /// <summary>One that waits this long has failed three times in a row: not just for a moment.</summary>
+    private static readonly TimeSpan Lasting = TimeSpan.FromMinutes(5);
+
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
     private readonly Dictionary<string, Retry> _retries = new(StringComparer.OrdinalIgnoreCase);
@@ -28,10 +31,20 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     /// <param name="At">When it is sent again.</param>
     /// <param name="Reason">Why it failed, in one line.</param>
     /// <param name="InUse">Another program holds it open: due at every run, once it opens.</param>
-    public sealed record Retry(string LocalPath, TimeSpan Wait, DateTimeOffset At, string Reason, bool InUse);
+    /// <param name="GivenUp">The user was told that this reason keeps it from being sent.</param>
+    public sealed record Retry(string LocalPath, TimeSpan Wait, DateTimeOffset At, string Reason, bool InUse, bool GivenUp = false);
 
-    /// <summary>Its upload failed. New when it did not fail before, or for another reason: the user is told then.</summary>
-    public (Retry Retry, bool New) Failed(string localPath, string message)
+    /// <summary>
+    /// Its upload failed. New when it did not fail before, or for another
+    /// reason. As good as given up when its next try is a day away (what the
+    /// server will not take), or when it goes on failing a day after
+    /// <paramref name="changed"/>. The user is notified then, once for each reason.
+    /// </summary>
+    /// <param name="changed">
+    /// When the file was last changed here, if known: how long it waits, also
+    /// where the PC is off every night, or it is asked again every hour (403).
+    /// </param>
+    public (Retry Retry, bool New, bool GivenUp) Failed(string localPath, string message, DateTimeOffset? changed = null)
     {
         var reason = ProblemText.Reason(message);
         lock (_gate)
@@ -48,9 +61,13 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
             }
 
             wait = wait < First ? First : wait > Longest ? Longest : wait;
-            var retry = new Retry(localPath, wait, _time.GetUtcNow() + wait, reason, InUse: false);
+            var isNew = before is null || before.InUse || before.Reason != reason;
+            var told = !isNew && before!.GivenUp;
+            var now = _time.GetUtcNow();
+            var givenUp = told || wait == Longest || (wait >= Lasting && now - changed >= Longest);
+            var retry = new Retry(localPath, wait, now + wait, reason, InUse: false, givenUp);
             _retries[localPath] = retry;
-            return (retry, before is null || before.InUse || before.Reason != reason);
+            return (retry, isNew, retry.GivenUp && !told);
         }
     }
 

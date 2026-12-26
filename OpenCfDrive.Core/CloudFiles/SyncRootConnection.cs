@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Storage;
@@ -46,6 +47,8 @@ public sealed class SyncRootConnection : IDisposable
 
     /// <summary>A download or listing that failed, for the user (see CloudSyncEngine.ProblemReported).</summary>
     private readonly Action<string>? _problem;
+    private readonly Action<string>? _givenUp;
+    private readonly OpenProblems? _openProblems;
     private readonly LocalDelete? _localDelete;
     private readonly LocalRename? _localRename;
     private readonly ListDirectory? _listDirectory;
@@ -194,6 +197,8 @@ public sealed class SyncRootConnection : IDisposable
     /// If not, the folder shows what is local, as offline. The wait counts in
     /// <see cref="ListingLimit"/>, but is no answer the server owes.
     /// </param>
+    /// <param name="givenUp">Told instead of <paramref name="problem"/> of what nothing tries again.</param>
+    /// <param name="openProblems">Keeps what is tried again until it is over.</param>
     public SyncRootConnection(
         SqliteMetadataStore store,
         RcloneServeClient serve,
@@ -209,9 +214,13 @@ public sealed class SyncRootConnection : IDisposable
         Action<string>? folderChanged = null,
         Func<string, string?>? localCopyOf = null,
         Func<string, bool>? askedForHere = null,
-        Func<Task<bool>>? mayList = null)
+        Func<Task<bool>>? mayList = null,
+        Action<string>? givenUp = null,
+        OpenProblems? openProblems = null)
     {
         _mayList = mayList;
+        _givenUp = givenUp ?? problem;
+        _openProblems = openProblems;
         _localCopyOf = localCopyOf;
         _askedForHere = askedForHere;
         _time = time ?? TimeProvider.System;
@@ -1122,6 +1131,13 @@ public sealed class SyncRootConnection : IDisposable
         }
         else
         {
+            // Listed before, it is looked at again by itself. One that was
+            // not shows an error where it was opened.
+            if (IsWholeOnDisk(directory))
+            {
+                _openProblems?.NotListed(directory, $"The folder could not be listed, so it shows only what is on this PC. {ProblemText.Reason(ex.Message)}");
+            }
+
             _problem?.Invoke($"Listing '{directory}' from the server failed, so it shows only what is on this PC: {ex.Message}");
         }
     }
@@ -1232,6 +1248,11 @@ public sealed class SyncRootConnection : IDisposable
                 _folderChanged(localDirectory);
             }
 
+            foreach (var (path, why) in created.NotCreated)
+            {
+                _openProblems?.NotTaken(path, $"It is on the server, but could not be shown here. {why}");
+            }
+
             _log?.Invoke(
                 $"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' ended after Windows stopped waiting for it -> " +
                 $"{listing.Entries.Count} new, handed out as placeholders" +
@@ -1242,6 +1263,11 @@ public sealed class SyncRootConnection : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"Handing out the listing of '{directory}' failed: {ex.Message}");
+            if (IsWholeOnDisk(directory)) // as in ReportFailedListing
+            {
+                _openProblems?.NotListed(directory, $"The folder could not be filled, so it shows only what is on this PC. {ProblemText.Reason(ex.Message)}");
+            }
+
             _problem?.Invoke($"Handing out the listing of '{directory}' failed, so it shows only what is on this PC: {ex.Message}");
         }
     }
@@ -1519,6 +1545,7 @@ public sealed class SyncRootConnection : IDisposable
                 if (!CfApi.Succeeded(result) && result != HRESULT_ALREADY_EXISTS)
                 {
                     _log?.Invoke($"  placeholder error: {entries[call].RelativeName}: {HResult.Describe(result)}");
+                    _openProblems?.NotTaken(entries[call].FileIdentity, $"It is on the server, but could not be shown here. {HResult.Describe(result)}.");
                     _problem?.Invoke($"'{entries[call].RelativeName}' on the server could not be shown in the drive: {HResult.Describe(result)}");
                 }
             }
@@ -1706,7 +1733,7 @@ public sealed class SyncRootConnection : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"NOTIFY_DELETE handler failed: {ex.Message}");
-            _problem?.Invoke($"A delete in the drive could not be handled: {ex.Message}");
+            _givenUp?.Invoke($"A delete in the drive could not be handled: {ex.Message}");
         }
         finally
         {
@@ -1758,7 +1785,7 @@ public sealed class SyncRootConnection : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"NOTIFY_RENAME handler failed: {ex.Message}");
-            _problem?.Invoke($"A rename in the drive could not be handled: {ex.Message}");
+            _givenUp?.Invoke($"A rename in the drive could not be handled: {ex.Message}");
         }
         finally
         {

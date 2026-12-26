@@ -80,7 +80,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
     private volatile int _askedForSoFar;
 
-    /// <summary>The items left out for their name, which the user was told of (see <see cref="LeaveOutUnusable"/>).</summary>
+    /// <summary>The items left out for their name that were logged (see <see cref="LeaveOutUnusable"/>).</summary>
     private readonly ConcurrentDictionary<string, byte> _leftOut = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -309,6 +309,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         };
         _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
+        _openProblems = new OpenProblems(LocalPathOf);
+        _openProblems.Changed += OnActivityChanged;
 
         // The metadata DB and its SQLite side files are engine state, never
         // user data. If they live inside the sync root they must not be
@@ -329,10 +331,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>
     /// A sync step that failed for a file or folder (an upload, rename,
     /// delete, download, a listing, a server change that could not be put in
-    /// place), as one line. The service shows each to the user. Without a
-    /// handler it goes to the log like any other line.
+    /// place), as one line, for the log. Without a handler it goes there like
+    /// any other line. What is tried again shows in <see cref="Activity"/> and
+    /// <see cref="NotSynced"/> until it is over.
     /// </summary>
     public event Action<string>? ProblemReported;
+
+    /// <summary>
+    /// One of those problems (<see cref="ProblemReported"/> has told it) that
+    /// nothing here gets over by itself: a rename or delete the server
+    /// refused, or an upload it won't take. Only these are worth a
+    /// notification.
+    /// </summary>
+    public event Action<string>? GivenUp;
 
     /// <summary>
     /// Raised, on any thread, when <see cref="Activity"/> or
@@ -346,6 +357,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
         Failing: _itemStates.Failing,
+        NotReceived: KeptNotReceived().Count() + OpenProblemsElsewhere().Count(),
         Conflicts: _conflicts.Count,
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
@@ -413,7 +425,36 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) =>
         _itemStates.NotSynced(most)
             .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath) ?? _stepRetries.NextTry(item.LocalPath)))
+            .Concat(KeptNotReceived()
+                .OrderByDescending(kept => kept.Value.Time)
+                .Take(most)
+                .Select(kept => new NotSyncedItem(
+                    RelativeOf(kept.Key), $"Always kept on this device, but could not be downloaded. {kept.Value.Reason}", kept.Value.Time, _keptRetries.NextTry(kept.Key))))
+            .Concat(OpenProblemsElsewhere())
+            .OrderByDescending(item => item.Time)
+            .Take(most)
             .ToList();
+
+    /// <summary>What failed without a file here that is marked for it (see <see cref="OpenProblems"/>).</summary>
+    private readonly OpenProblems _openProblems;
+
+    // The problems of the whole drive, and how those with the server's changes begin.
+    private const string SyncRun = "run";
+    private const string LookForChanges = "look";
+    private const string NotRemoved = "Deleted on the server, but could not be removed here. ";
+    private const string NotUpdated = "Changed on the server, but could not be updated here. ";
+
+    /// <summary>How long the start waits for what the remote can do, from a server that answers.</summary>
+    private static readonly TimeSpan CapabilitiesLimit = TimeSpan.FromMinutes(1);
+
+    /// <summary>Kept files that could not be downloaded, but for those with an edit that waits for it: they are marked, and counted as failing.</summary>
+    private IEnumerable<KeyValuePair<string, KeptFailure>> KeptNotReceived() =>
+        _keptFailures.Where(kept => !_itemStates.IsFailing(kept.Key));
+
+    /// <summary>The open problems of files that are not counted already.</summary>
+    private IEnumerable<NotSyncedItem> OpenProblemsElsewhere() =>
+        _openProblems.Items().Where(item =>
+            item.Path.Length == 0 || (LocalPathOf(item.Path) is var local && !_itemStates.IsFailing(local) && !_keptFailures.ContainsKey(local)));
 
     /// <summary>
     /// The conflict copies neither renamed nor deleted yet (those
@@ -422,7 +463,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public IReadOnlyList<ConflictItem> Conflicts(int most = ConflictItem.Most) =>
         _conflicts.List(most).Select(localPath => new ConflictItem(RelativeOf(localPath))).ToList();
 
-    /// <summary>A conflict was found, and this PC's version kept as <paramref name="copy"/>: the user is told, and the app lists it.</summary>
+    /// <summary>A conflict was found, and this PC's version kept as <paramref name="copy"/>: the app lists it until it is settled.</summary>
     private void ReportConflict(string copy, string message)
     {
         _conflicts.Found(copy);
@@ -621,6 +662,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    /// <summary>A problem that nothing tries again by itself: the user is notified.</summary>
+    private void ReportGivenUp(string message)
+    {
+        ReportProblem(message);
+        GivenUp?.Invoke(message);
+    }
+
     private bool IsStateFile(string localPath)
     {
         try
@@ -686,9 +734,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     }
                 };
                 _scheduler = new SyncScheduler(
-                    RunAsync,
+                    async (full, token) =>
+                    {
+                        await RunAsync(full, token).ConfigureAwait(false);
+                        if (full)
+                        {
+                            _openProblems.OfDrive(SyncRun, null);
+                        }
+                    },
                     SyncScheduler.ConfiguredInterval(),
-                    failed: ex => ReportProblem($"A sync run failed: {ex.Message}"));
+                    failed: ex =>
+                    {
+                        _openProblems.OfDrive(SyncRun, $"A sync run failed. {ProblemText.Reason(ex.Message)}");
+                        ReportProblem($"A sync run failed: {ex.Message}");
+                    });
 
                 _connection = new SyncRootConnection(
                     _store,
@@ -700,6 +759,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     server: _server,
                     prepareDownload: PrepareDownload,
                     problem: ReportProblem,
+                    givenUp: ReportGivenUp,
+                    openProblems: _openProblems,
                     folderChanged: _folderChanged,
                     localCopyOf: _keptVersions.CopyToPlace,
                     askedForHere: _keptHydrations.ContainsKey,
@@ -724,7 +785,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 };
                 _connection.DownloadFailed += (path, ex) =>
                 {
-                    _keptHydrations.TryUpdate(path, ex, null);
+                    // A kept file's failure is told by who asked for it here.
+                    if (!_keptHydrations.TryUpdate(path, ex, null) && !_keptHydrations.ContainsKey(path) &&
+                        ex is not OperationCanceledException && !ServerConnection.IsUnreachable(ex))
+                    {
+                        _openProblems.NotTaken(RelativeOf(path), $"Download failed. {ProblemText.Reason(ex.Message)}");
+                    }
+
                     if (_downloads.TryRemove(path, out var transfer))
                     {
                         EndDownload(transfer, ex);
@@ -739,6 +806,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     if (_connection?.IsHydrating(path) != true && _downloads.TryRemove(path, out var transfer))
                     {
                         _transfers.Done(transfer);
+                        _openProblems.Taken(RelativeOf(path));
                     }
 
                     OnActivityChanged();
@@ -753,7 +821,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // starts, which would take its removals for deletes made here.
                 if (connected)
                 {
-                    UnreadableItemsCleanup.Run(_store.GetAll().Select(row => row.LocalPath), _log, ReportProblem);
+                    UnreadableItemsCleanup.Run(_store.GetAll().Select(row => row.LocalPath), _log, ReportGivenUp);
                 }
             }
         }
@@ -779,7 +847,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
-                _capabilities = await _rc.GetCapabilitiesAsync(_remote, cancellationToken).ConfigureAwait(false);
+                // Some remotes connect for it. A server that does not answer
+                // takes the drive offline, and the start goes on.
+                _capabilities = await _server!.RunAsync(
+                    token => _rc.GetCapabilitiesAsync(_remote, token),
+                    CapabilitiesLimit,
+                    "the question what the remote can do",
+                    cancellationToken).ConfigureAwait(false);
                 RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
                 if (!RemoteKeepsEmptyFolders)
                 {
@@ -802,7 +876,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     _store.SetConfig(HashTypeKey, hashType);
                 }
             }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException)
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException
+                                           or ServerUnreachableException or TooSlowException)
             {
                 // Assume folders are kept and no hashes, as on most remotes.
             }
@@ -1141,6 +1216,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             _pendingDiffs[relativeDirectory] = new DirectoryDiff(listedAt, deleted, changed);
         }
+        else
+        {
+            _openProblems.Looked(relativeDirectory, listedAt);
+        }
 
         // The background sync asks again after one interval while there is
         // something to apply: what cannot be applied now (the file is open, or
@@ -1169,14 +1248,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Items whose name Windows can't use are left out, and stay on the server
-    /// as they are. The user is told of each once while the service runs.
+    /// as they are. Each is logged once while the service runs, and listed as
+    /// not synced for as long as the server has it.
     /// </summary>
     private List<CloudItem> LeaveOutUnusable(IReadOnlyList<CloudItem> items)
     {
         var usable = items.ToLookup(item => ServerNames.AreUsable(item.RelativePath));
-        foreach (var item in usable[false].Where(item => _leftOut.TryAdd(item.RelativePath, 0)))
+        foreach (var item in usable[false])
         {
-            ReportProblem($"Windows can't use the name of '{item.RelativePath}', so it is not shown here. It stays on the server.");
+            _openProblems.NotTaken(item.RelativePath, "Windows can't use its name, so it is not shown here. It stays on the server.");
+            if (_leftOut.TryAdd(item.RelativePath, 0))
+            {
+                ReportProblem($"Windows can't use the name of '{item.RelativePath}', so it is not shown here. It stays on the server.");
+            }
         }
 
         return usable[true].ToList();
@@ -1246,31 +1330,31 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// anything else is done with the drive. Until that is found nothing is
     /// sent, and no folder is listed for Windows either: either would bring
     /// back under its old name what was renamed, or give that name to what is
-    /// there now, and the rename could no longer be told from a copy. So one
-    /// that fails is made again by the next full run, and nothing is synced
-    /// until one succeeds. The user is told when it fails a second time.
+    /// there now, and the rename could no longer be told from a copy. So while
+    /// a program holds what is to get a conflict name, nothing is synced, and
+    /// every full run looks again. Any other failure would only come back: the
+    /// user is told, and the drive syncs without it.
     /// </summary>
-    /// <returns>Whether it is found.</returns>
+    /// <returns>Whether that is over.</returns>
     private bool LookAtStart()
     {
+        _renamedAtStart.Clear();
         try
         {
             DiscoverLocalChanges(atStart: true);
+            _openProblems.OfDrive(LookForChanges, null);
+        }
+        catch (CannotBeMovedAsideException ex)
+        {
+            _openProblems.OfDrive(LookForChanges, ex.Message);
+            ReportProblem(ex.Message);
+            _waitNoLonger.TrySetResult();
+            return false;
         }
         catch (Exception ex)
         {
-            var message = $"Looking for changes made while OpenCfDrive was not running failed, and nothing is synced until it succeeds: {ex.Message}";
-            if (++_failedLooksAtStart == 2)
-            {
-                ReportProblem(message);
-            }
-            else
-            {
-                _log?.Invoke(message);
-            }
-
-            _waitNoLonger.TrySetResult();
-            return false;
+            _openProblems.OfDrive(LookForChanges, $"Looking for changes made while OpenCfDrive was not running failed. {ProblemText.Reason(ex.Message)}");
+            ReportGivenUp($"Looking for changes made while OpenCfDrive was not running failed, and what was renamed or moved meanwhile was not renamed on the server: {ex.Message}");
         }
 
         _lookedAtStart.TrySetResult();
@@ -1286,9 +1370,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
-    /// has succeeded. Only the first look is waited for. Explorer hangs
-    /// meanwhile, and what fails twice can fail for as long as a program keeps
-    /// a file open.
+    /// is over. Only the first look is waited for: Explorer hangs meanwhile,
+    /// and a program can keep a file open for long.
     /// </summary>
     private async Task<bool> MayListAsync()
     {
@@ -1407,6 +1490,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (full)
         {
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
+            _openProblems.ForgetGone();
         }
 
         LookForConflicts();
@@ -1858,11 +1942,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // a rename that could not be undone here.
             var givenUp = ex is GivenUpException;
 
-            // Told once; a later try that fails the same way is only logged.
+            // Reported once; a later try that fails the same way is only
+            // logged. The user is notified of what is not tried again, or not
+            // before a day is over, and of what still fails after a day.
             var told = false;
+            var notify = givenUp || (sent is null && waitsAt is null);
             if (sent is not null)
             {
-                var (retry, isNew) = _retries.Failed(sent, ex.Message);
+                (var retry, var isNew, notify) = _retries.Failed(sent, ex.Message, ChangedHere(sent));
                 told = !isNew;
                 if (File.Exists(sent))
                 {
@@ -1873,7 +1960,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             else if (waitsAt is not null && !givenUp)
             {
-                var (retry, isNew) = _stepRetries.Failed(waitsAt, ex.Message);
+                (var retry, var isNew, notify) = _stepRetries.Failed(waitsAt, ex.Message);
                 told = !isNew;
                 _log?.Invoke($"'{RelativeOf(waitsAt)}' is tried again in {retry.Wait}.");
             }
@@ -1901,7 +1988,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
             }
 
-            if (told)
+            if (notify)
+            {
+                ReportGivenUp($"{failure}: {ex.Message}");
+            }
+            else if (told)
             {
                 _log?.Invoke($"{failure}, again: {ex.Message}");
             }
@@ -1918,6 +2009,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         AddSending(-1);
         return done;
+    }
+
+    /// <summary>When a file or folder was last written or made here, whichever is later; null if that can't be told.</summary>
+    private static DateTimeOffset? ChangedHere(string localPath)
+    {
+        try
+        {
+            var (written, made) = (File.GetLastWriteTimeUtc(localPath), File.GetCreationTimeUtc(localPath));
+            var changed = written > made ? written : made;
+            return changed.Year > 1601 ? changed : null; // 1601: it is not there
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The local paths a plan step touched (a rename has both names).</summary>
@@ -2527,6 +2633,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 return FolderCheck.NotFound;
             }
 
+            _openProblems.NotListed(directory, $"The folder could not be checked for changes on the server. {ProblemText.Reason(reason)}");
             ReportProblem($"Background sync could not list '{directory}' ({reason}); the next run tries again.");
             return IsNotFound(ex) && directory.Length > 0 ? FolderCheck.NotFound : FolderCheck.Failed;
         }
@@ -2547,6 +2654,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _log?.Invoke(
                 $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
                 (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
+
+            foreach (var (path, why) in result.NotCreated)
+            {
+                _openProblems.NotTaken(path, $"It is on the server, but could not be shown here. {why}");
+            }
 
             // A window open on the folder would not show them: Explorer is
             // not told of placeholders made this way.
@@ -2613,6 +2725,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             catch (Exception ex)
             {
+                _openProblems.NotTaken(remotePath, $"The server's change could not be put in place here. {ProblemText.Reason(ex.Message)}");
                 ReportProblem($"Applying the server's change to '{remotePath}' failed: {ex.Message}");
             }
         }
@@ -2656,6 +2769,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _applyGate.Release();
         }
 
+        _openProblems.Looked(relativeDirectory, diff.ListedAt);
         if (applied)
         {
             _folderChanged(LocalPathOf(relativeDirectory));
@@ -2691,6 +2805,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Open in another program. The row stays, so the next listing of
             // this directory tries again.
             _serverDeletes.TryRemove(record.RemotePath, out _);
+            _openProblems.NotTaken(record.RemotePath, NotRemoved + ProblemText.Reason(ex.Message));
             ReportProblem($"Server deleted '{record.RemotePath}', but the local file could not be removed: {ex.Message}");
         }
     }
@@ -2808,6 +2923,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _serverDeletes.TryRemove(prefix, out _);
+            _openProblems.NotTaken(prefix, NotRemoved + ProblemText.Reason(ex.Message));
             ReportProblem($"Server deleted folder '{prefix}', but the local folder could not be removed: {ex.Message}");
         }
     }
@@ -2838,6 +2954,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 _serverDeletes.TryRemove(remotePath, out _);
+                _openProblems.NotTaken(remotePath, NotRemoved + ProblemText.Reason(ex.Message));
                 ReportProblem($"Server deleted '{remotePath}', but the local file could not be removed: {ex.Message}");
             }
         }
@@ -3008,6 +3125,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (!_placeholders.QueryState(localPath).IsPlaceholder &&
             !_placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: false))
         {
+            _openProblems.NotTaken(remotePath, NotUpdated + "Windows could not make the file here ready for it.");
             ReportProblem($"Server changed '{remotePath}', but the local file could not be made a placeholder to take it.");
             return false;
         }
@@ -3034,6 +3152,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // Typically open in another program. The row keeps the old
             // metadata, so the next listing retries.
+            _openProblems.NotTaken(remotePath, $"{NotUpdated}{HResult.Describe(hr)}.");
             ReportProblem($"Server changed '{remotePath}', but the local copy could not be updated: {HResult.Describe(hr)}.");
         }
 
@@ -3058,6 +3177,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         ClearState(localPath);
         _keptVersions.Drop(remotePath);
         ForgetKeptFailure(localPath);
+        _openProblems.Taken(remotePath);
         _log?.Invoke($"Server changed '{remotePath}' ({size} bytes); " + (newVersion is not null && isHere
             ? "the new version is on this PC."
             : isKept ? "it is always kept on this device, and is downloaded now."
@@ -3073,7 +3193,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <param name="Version">The version that could not be downloaded; null for the one the file has, online-only.</param>
     /// <param name="NoSpace">It was not begun, for want of space: looked at again at every run.</param>
-    private sealed record KeptFailure(KeptVersions.Version? Version, string Reason, bool NoSpace);
+    private sealed record KeptFailure(KeptVersions.Version? Version, string Reason, bool NoSpace, DateTimeOffset Time);
 
     /// <summary>The kept files whose last download failed, by local path.</summary>
     private readonly ConcurrentDictionary<string, KeptFailure> _keptFailures = new(StringComparer.OrdinalIgnoreCase);
@@ -3426,9 +3546,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// A kept file could not be downloaded. Told when that is new, not at each
-    /// later try. Offline it is told as the drive being offline, and the first
-    /// run after that tries again.
+    /// A kept file could not be downloaded. The app lists it until it is; it is
+    /// reported when that is new, not at each later try. Offline it is only
+    /// the drive that is, and the first run after that tries again.
     /// </summary>
     private void KeptFailed(string localPath, Exception ex, KeptVersions.Version? version = null)
     {
@@ -3449,18 +3569,26 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string again;
         if (noSpace)
         {
-            // Told for the first file, not for all of a folder that lack it.
+            // Reported for the first file, not for all of a folder that lack it.
             isNew = !_keptFailures.Any(failure => failure.Value.NoSpace);
             _keptRetries.InUse(localPath); // due at every run
             again = "It is downloaded once there is.";
         }
         else
         {
-            (var retry, isNew) = _keptRetries.Failed(localPath, ex.Message);
+            (var retry, isNew, _) = _keptRetries.Failed(localPath, ex.Message);
             again = $"It is tried again in {retry.Wait.TotalSeconds:0} s.";
         }
 
-        _keptFailures[localPath] = new KeptFailure(version, ProblemText.Reason(ex.Message), noSpace);
+        // One that goes on failing the same way keeps its time, and so its place in the list.
+        var reason = ProblemText.Reason(ex.Message);
+        var known = _keptFailures.GetValueOrDefault(localPath);
+        _keptFailures[localPath] = new KeptFailure(version, reason, noSpace, known?.Reason == reason ? known.Time : DateTimeOffset.UtcNow);
+        if (known is null)
+        {
+            OnActivityChanged();
+        }
+
         if (stillNoSpace)
         {
             return; // every run looks: nothing new to say, or to copy aside
@@ -3481,7 +3609,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void ForgetKeptFailure(string localPath)
     {
         _keptRetries.Forget(localPath);
-        _keptFailures.TryRemove(localPath, out _);
+        if (_keptFailures.TryRemove(localPath, out _))
+        {
+            OnActivityChanged();
+        }
+
         _editsAside.TryRemove(localPath, out _);
     }
 
@@ -3498,7 +3630,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            ReportProblem($"'{RelativeOf(localPath)}' is not set to \"Always keep on this device\" any more: {ex.Message}");
+            ReportGivenUp($"'{RelativeOf(localPath)}' is not set to \"Always keep on this device\" any more: {ex.Message}");
         }
     }
 
@@ -3917,7 +4049,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
                 catch (Exception ex) when (ex is IOException or ArgumentException or FileNotFoundException)
                 {
-                    ReportProblem($"Changes made on the drive are not seen any more: {ex.Message}");
+                    ReportGivenUp($"Changes made on the drive are not seen any more: {ex.Message}");
                 }
             }
 
@@ -3987,7 +4119,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             catch (Exception ex)
             {
                 _keptFolders.TryRemove(localPath, out _);
-                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
+                PinFailed(localPath, ex);
                 return;
             }
 
@@ -4037,12 +4169,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
                 catch (Exception ex)
                 {
-                    ReportProblem($"Pin/unpin handling failed for '{file}': {ex.Message}");
+                    PinFailed(file, ex);
                 }
             }
         });
         _pinRequests[request] = 0;
         request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
+
+        // The next full run downloads what is to be kept; nothing frees again.
+        void PinFailed(string path, Exception ex)
+        {
+            if (keep)
+            {
+                ReportProblem($"\"Always keep on this device\" failed for '{RelativeOf(path)}': {ex.Message}");
+            }
+            else
+            {
+                ReportGivenUp($"\"Free up space\" failed for '{RelativeOf(path)}': {ex.Message}");
+            }
+        }
     }
 
     /// <summary>The folders seen with "Always keep" on.</summary>
@@ -4909,13 +5054,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
 
-    /// <summary>What was changed while the service was not running is found (<see cref="LookAtStart"/>).</summary>
+    /// <summary>What was changed while the service was not running is found, or never will be (<see cref="LookAtStart"/>).</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Set once that failed, or the engine stops: folders are not kept waiting for it (<see cref="MayListAsync"/>).</summary>
     private readonly TaskCompletionSource _waitNoLonger = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool _started;
-    private int _failedLooksAtStart;
 
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).
@@ -4929,6 +5073,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             OnActivityChanged();
         }
     }
+
+    /// <summary>What <see cref="LookAtStart"/> waits for: it can be renamed once no program uses it.</summary>
+    private sealed class CannotBeMovedAsideException(string name, Exception failure) : Exception(
+        $"Nothing is synced until '{name}' can be renamed here, as the server has something else with that name. " +
+        $"Close the programs that use it. {ProblemText.Reason(failure.Message)}", failure);
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);
@@ -4958,9 +5107,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 DiscoverLocalChanges(atStart: false);
             }
+
+            _openProblems.OfDrive(LookForChanges, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            _openProblems.OfDrive(LookForChanges, $"Looking at the whole drive for changes failed. {ProblemText.Reason(ex.Message)}");
             ReportProblem($"Looking at the whole drive for changes failed: {ex.Message}");
         }
     }
@@ -5066,7 +5218,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _movedAside[aside] = 0;
             }
 
-            Directory.Move(taken, aside); // files too
+            try
+            {
+                Directory.Move(taken, aside); // files too
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new CannotBeMovedAsideException(RelativeOf(taken), ex);
+            }
+
             _renamedAtStart.Add(aside);
             ReportMovedAside(taken, aside);
             return null;
@@ -5075,7 +5235,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var leftOut = _changes.RenamedUnreported(renames, path => _placeholders.QueryState(path).FileId);
         if ((taken ?? leftOut.FirstOrDefault()?.To) is { } name)
         {
-            ReportProblem($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', was not renamed on the server: something there was renamed or deleted as well.");
+            ReportGivenUp($"What was renamed or moved while OpenCfDrive was not running, such as '{RelativeOf(name)}', was not renamed on the server: something there was renamed or deleted as well.");
         }
 
         return renames.Count - leftOut.Count;

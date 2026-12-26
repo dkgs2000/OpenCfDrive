@@ -15,6 +15,9 @@ public enum RcloneDaemonState
 
     /// <summary>It stopped; it is started again after a delay (Detail says why and when).</summary>
     Restarting,
+
+    /// <summary>It could not be started several times in a row. It is still tried, every minute.</summary>
+    NotStarting,
 }
 
 /// <summary>
@@ -190,7 +193,7 @@ public sealed class RcloneDaemon : IAsyncDisposable
     {
         var delay = RestartDelays[Math.Min(_restarts, RestartDelays.Length - 1)];
         _restarts++;
-        State = RcloneDaemonState.Restarting;
+        State = _restarts < RestartDelays.Length ? RcloneDaemonState.Restarting : RcloneDaemonState.NotStarting;
         Detail = $"{why} Starting it again in {delay.TotalSeconds:0} s.";
         _log?.Invoke(LastLogLine() is { } last ? $"{Detail} rclone's last log line: {last}" : Detail);
         _ = RestartAfterAsync(delay);

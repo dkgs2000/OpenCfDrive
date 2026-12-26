@@ -64,13 +64,16 @@ public sealed class ServerNamesTests : IDisposable
     [Theory]
     [InlineData("")]
     [InlineData("work/")]
-    public async Task ItemsWithSuchNames_AreLeftOut_AndTheUserIsToldOnce(string folder)
+    public async Task ItemsWithSuchNames_AreLeftOut_LoggedOnce_AndListedAsNotSynced(string folder)
     {
+        Directory.CreateDirectory(Path.Combine(_folder, "drive", folder));
         using var rclone = new ListingRclone(folder, "ok.txt", "what?.md", "docs ");
         var problems = new ConcurrentQueue<string>();
         await using var engine = new CloudSyncEngine(
             Path.Combine(_folder, "drive"), "server:", new RcloneEndpoint(rclone.Url), _store.DbPath, folderChanged: _ => { }, itemChanged: _ => { });
+        var givenUp = new ConcurrentQueue<string>();
         engine.ProblemReported += problems.Enqueue;
+        engine.GivenUp += givenUp.Enqueue;
 
         for (var listing = 0; listing < 2; listing++)
         {
@@ -84,6 +87,9 @@ public sealed class ServerNamesTests : IDisposable
                 $"Windows can't use the name of '{folder}docs ', so it is not shown here. It stays on the server.",
             ],
             problems);
+        Assert.Empty(givenUp);
+        Assert.Equal([$"{folder}docs ", $"{folder}what?.md"], engine.NotSynced().Select(item => item.Path).Order(StringComparer.Ordinal));
+        Assert.Equal(2, engine.Activity.NotReceived);
     }
 
     /// <summary>A database of an earlier version: no listing has them any more, which must not look like a delete on the server.</summary>

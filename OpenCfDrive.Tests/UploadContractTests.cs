@@ -172,6 +172,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             await inUse.WaitAsync(Timeout);
             await copySent.WaitAsync(Timeout);
             await drive.Engine.SyncNowAsync().WaitAsync(Timeout); // lists the folder
+            Assert.Contains(drive.Engine.NotSynced(), item => item.Path == "note.txt");
             Assert.Equal("another PC's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
             Assert.Equal("this PC's edit", File.ReadAllText(path));
         }
@@ -180,6 +181,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Edit(path, "saved again");
         await copySent.WaitAsync(Timeout);
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Empty(drive.Engine.NotSynced());
+        Assert.Empty(drive.GivenUp);
 
         Assert.Equal("another PC's", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
         Run($"/c type \"{path}\" > nul"); // downloads it
@@ -568,6 +571,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
 
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(drive.Problems, drive.GivenUp); // nobody tries it again: worth a notification
         Assert.True(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "note.txt"));
         Run($"/c type \"{drive.PathOf("note.txt")}\" > nul"); // downloads it
         Assert.Equal("first", File.ReadAllText(drive.PathOf("note.txt")));
@@ -655,6 +659,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal(["note.txt"], Directory.GetFiles(drive.Root).Select(Path.GetFileName));
         Assert.Empty(drive.Engine.NotSynced());
         Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Equal(drive.Problems, drive.GivenUp);
 
         server.Refuses = null;
         var deleted = drive.Next("Deleted remote 'probe:note.txt'");
@@ -709,6 +714,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.False(RcloneTestEnvironment.RemoteFileExists(env.WebDavUrl, "docs/note.txt"));
         Assert.Equal("first", File.ReadAllText(drive.PathOf(@"papers\note.txt")));
         Assert.Equal(0, drive.Engine.Activity.Failing);
+        Assert.Empty(drive.GivenUp);
     }
 
     /// <summary>
@@ -1122,6 +1128,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Engine.Conflicts());
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         Assert.Equal(new SyncActivity(), drive.Engine.Activity with { Unsent = false }); // the watcher may tell of the delete only now
+        Assert.Empty(drive.GivenUp); // the icon and the app show it: no notification
     }
 
     /// <summary>
@@ -1407,6 +1414,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Single(drive.Problems.Distinct());
         line = Assert.Single((await drive.Engine.GetTransfersAsync()).Recent);
         Assert.InRange((line.RetryAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, 1, 25);
+        Assert.Empty(drive.GivenUp); // tried again by itself: no notification
     }
 
     /// <summary>
@@ -1439,6 +1447,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.StartsWith("Upload failed. ", notSynced.Problem);
         Assert.Contains("413", notSynced.Problem);
         Assert.Equal(2, server.Uploads.Count); // what the server refuses is not sent again at once
+        Assert.Contains("413", Assert.Single(drive.GivenUp)); // not before a day is over: worth a notification
         Assert.Equal("first", RcloneTestEnvironment.GetFile(env.WebDavUrl, "note.txt"));
 
         server.RefuseUploads(0);
@@ -2177,8 +2186,11 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>What tells it of the folders programs read; nothing unless a test gives it. Needs <see cref="Windows"/>.</summary>
         public FolderReads? Reads { get; init; }
 
-        /// <summary>What the user would be told.</summary>
+        /// <summary>What is logged as a problem.</summary>
         public ConcurrentQueue<string> Problems { get; } = new();
+
+        /// <summary>What the user is notified of: the problems nothing gets over by itself.</summary>
+        public ConcurrentQueue<string> GivenUp { get; } = new();
 
         /// <summary>Every message, problems too.</summary>
         public ConcurrentQueue<string> Logged { get; } = new();
@@ -2205,6 +2217,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
                 Problems.Enqueue(message);
                 Log(message);
             };
+            Engine.GivenUp += GivenUp.Enqueue;
             var status = await Engine.InitializeAsync().WaitAsync(Timeout);
             Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
             connected?.Invoke();

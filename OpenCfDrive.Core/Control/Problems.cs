@@ -3,8 +3,8 @@ using System.Text.RegularExpressions;
 namespace OpenCfDrive.Core.Control;
 
 /// <summary>
-/// The sync problems a service has had since it started: a count that only
-/// grows, and the latest few. The app compares the count with what it last
+/// The sync problems a service has had since it started that nothing gets over
+/// by itself: a count that only grows, and the latest few. The app compares the count with what it last
 /// told the user about.
 /// </summary>
 public sealed class ProblemLog
@@ -52,10 +52,10 @@ public sealed class ProblemLog
 public sealed record ProblemNotice(string Title, string Text);
 
 /// <summary>
-/// Decides what the app tells the user about the service's sync problems,
-/// from the status it reads every few seconds: each new problem once, several
-/// at once in one notification, and the same problem again (a file that keeps
-/// failing at every sync run) only after <see cref="RepeatAfter"/>. When the
+/// Decides what the app notifies the user of, from the status it reads every
+/// few seconds: each new problem that nothing gets over by itself once,
+/// several at once in one notification, and the same problem again (a delete
+/// tried again and refused again) only after <see cref="RepeatAfter"/>. When the
 /// app starts while the service runs, what happened before is not told again;
 /// a service that started anew while the app runs starts from nothing.
 /// </summary>
@@ -104,18 +104,11 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
             _told[text] = now;
         }
 
-        // A conflict is a problem of its own kind: both versions were synced,
-        // and the user is to choose.
-        var conflicts = fresh.Count(text => text.StartsWith(ProblemText.Conflict, StringComparison.Ordinal));
         return fresh.Count switch
         {
             0 => null,
-            1 => new ProblemNotice(conflicts == 1 ? $"{who} found a conflict" : $"{who} couldn't sync", fresh[0]),
-            _ => new ProblemNotice(
-                conflicts == fresh.Count ? $"{who} found {conflicts} conflicts"
-                    : conflicts > 0 ? $"{who} had {fresh.Count} problems"
-                    : $"{who} couldn't sync {fresh.Count} items",
-                $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
+            1 => new ProblemNotice($"{who} couldn't sync", fresh[0]),
+            _ => new ProblemNotice($"{who} couldn't sync {fresh.Count} items", $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
         };
     }
 }

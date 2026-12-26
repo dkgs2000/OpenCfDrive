@@ -70,11 +70,13 @@ public sealed class DriveTests : IDisposable
 
         for (var crash = 1; crash <= ServiceRestarts.MaxRestarts; crash++)
         {
-            // The app starts it again right after it says so.
+            // The app starts it again right after it logs that. All is well
+            // again, so the user gets no notification.
             var crashed = drive.Latest!.Status!.ProcessId;
             Crash(crashed);
             await host.UntilAsync(() => !drive.Busy && drive.Latest?.Status is { } status && status.ProcessId != crashed);
-            Assert.Equal(crash, host.Warnings.Count(w => w == "Photos: syncing started again"));
+            Assert.Equal(crash, host.Logged.Count(line => line.EndsWith("Starting it again.", StringComparison.Ordinal)));
+            Assert.DoesNotContain(host.Warnings, title => title.Contains("crash", StringComparison.Ordinal) || title.Contains("again", StringComparison.Ordinal));
         }
 
         Crash(drive.Latest!.Status!.ProcessId);

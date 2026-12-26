@@ -2,7 +2,7 @@ using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.App;
 
-/// <summary>How the drives are doing, in the few words that a line of a list, a tooltip or a notification has room for.</summary>
+/// <summary>How the drives are doing, in the few words that a line of a list or a tooltip has room for.</summary>
 internal static class DriveTexts
 {
     /// <summary>What Windows takes for the icon's tooltip.</summary>
@@ -82,20 +82,6 @@ internal static class DriveTexts
             : indicator is DriveIndicator.Syncing or DriveIndicator.Offline or DriveIndicator.Warning &&
               latest.Status?.Activity?.Describe() is { Length: > 0 } doing ? $"{text}\n{doing}"
             : text;
-    }
-
-    /// <summary>
-    /// The one notification of the drives that are offline: which they are,
-    /// first, as Windows shows only the first lines; then why the one that
-    /// just went is.
-    /// </summary>
-    /// <param name="called">What a notification calls <paramref name="drive"/>.</param>
-    public static (string Title, string Text) Offline(IDrive drive, string called, string why, IEnumerable<IDrive> drives)
-    {
-        var others = drives.Where(other => other != drive && other.Latest?.Status?.State == ServiceState.Offline).Select(other => other.Name).ToList();
-        return others.Count == 0
-            ? ($"{called}: Offline", why)
-            : ($"{others.Count + 1} drives are offline", $"{string.Join(", ", others.Prepend(drive.Name))}\n{drive.Name}: {why}");
     }
 
     public static string Cut(string text, int most) => text.Length <= most ? text : text[..(most - 1)] + "…";

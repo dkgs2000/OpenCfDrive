@@ -1,5 +1,6 @@
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.App;
@@ -110,6 +111,8 @@ internal sealed record DriveSnapshot(
             var (health, headline, detail) = Status.State switch
             {
                 ServiceState.Starting => (Health.Busy, "Starting", Status.Detail),
+                // Before "Offline", which only comes of it: the server is asked through rclone.
+                _ when ownRclone?.State == nameof(RcloneDaemonState.NotStarting) => (Health.Problem, "rclone can't be started", ownRclone.Detail),
                 ServiceState.Offline => (Health.Busy, "Offline", $"{Status.Detail} {Status.Activity?.Describe()}".TrimEnd()),
                 ServiceState.Unavailable => (Health.Problem, "Cloud Files unavailable", Status.Detail),
                 ServiceState.Failed when ownRclone?.State == "NotFound" => (Health.Problem, "rclone not found", Status.Detail),
@@ -124,6 +127,18 @@ internal sealed record DriveSnapshot(
                 : (health, headline, detail);
         }
     }
+
+    /// <summary>
+    /// Nothing syncs, and that stays so until the user does something: only
+    /// then is the drive's state worth a notification. A server that can't be
+    /// reached answers again some time, and an rclone that stopped is started
+    /// again, or is the user's own: the icon shows those. One that can't be
+    /// started, as its program is gone, waits for the user.
+    /// </summary>
+    public bool NeedsTheUser => Summary.Health == Health.Problem &&
+                                (SettingsProblem is not null || Entry.Overlap is not null || !Running ||
+                                 Status is { State: ServiceState.Unavailable or ServiceState.Failed } or
+                                     { Rclone: { Managed: true, State: nameof(RcloneDaemonState.NotStarting) } });
 
     /// <summary>What the notification area icon shows.</summary>
     public DriveIndicator Indicator =>
@@ -151,9 +166,9 @@ internal sealed record DriveSnapshot(
         }
 
         var problems = new List<string>();
-        if (activity.Failing > 0)
+        if (activity.NotSynced > 0)
         {
-            problems.Add(activity.Failing == 1 ? "1 file not synced" : $"{activity.Failing:N0} files not synced");
+            problems.Add(activity.NotSynced == 1 ? "1 file not synced" : $"{activity.NotSynced:N0} files not synced");
         }
 
         if (activity.Conflicts > 0)
@@ -169,7 +184,7 @@ internal sealed record DriveSnapshot(
         // The Status page lists them (a service from before that does not say which).
         var what = status.Conflicts is { Count: > 0 } ? "what to do" : "what went wrong";
         var listed = status.NotSynced is { Count: > 0 } || status.Conflicts is { Count: > 0 }
-            ? activity.Failing + activity.Conflicts == 1 ? $" See below {what}." : $" See below which, and {what}."
+            ? activity.NotSynced + activity.Conflicts == 1 ? $" See below {what}." : $" See below which, and {what}."
             : "";
         return (Health.Busy, string.Join(", ", problems), activity.Describe() + listed);
     }

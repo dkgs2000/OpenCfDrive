@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
 using Xunit.Abstractions;
@@ -213,8 +214,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     /// <summary>
     /// The renames cannot be found while a program holds a file in a folder
     /// that is to get its conflict name. Nothing is synced until they are, and
-    /// the user is told, once. The drive opens meanwhile, with what is on this
-    /// PC. What was renamed is not lost, also if the service stops before.
+    /// the icon shows it. The drive opens meanwhile, with what is on this PC.
+    /// What was renamed is not lost, also if the service stops before.
     /// </summary>
     [SkippableTheory]
     [InlineData(false)]
@@ -232,7 +233,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
             await drive.StartAsync(connected: () => opened = OpenTopFolder(drive));
             Assert.Equal(["5.txt", "6.txt", "b", "c"], (await opened!.WaitAsync(Timeout)).Split("\r\n").Order());
             await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-            Assert.Contains("nothing is synced until it succeeds", Assert.Single(drive.Problems));
+            Assert.All(drive.Problems, p => Assert.StartsWith("Nothing is synced until 'b' can be renamed here", p));
+            Assert.Equal(new SyncActivity(NotReceived: 1, Looking: true), drive.Engine.Activity);
             Assert.DoesNotContain(drive.Logged, m => m.StartsWith("Uploaded", StringComparison.Ordinal));
             if (stopped)
             {
@@ -246,7 +248,43 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         }
 
         await SyncTwiceAsync(drive);
+        Assert.Equal(new SyncActivity(Conflicts: 1), drive.Engine.Activity);
+        Assert.Empty(drive.GivenUp);
+
+        // Within a second of the answer that it cannot be listed yet, the top
+        // folder gets the same one again.
+        for (var end = DateTime.UtcNow + Timeout; !Directory.Exists(drive.PathOf("b")) && DateTime.UtcNow < end;)
+        {
+            Cmd($"dir /b \"{drive.Root}\"");
+        }
+
         AssertHolds(drive, "b~/1.txt=1 b~/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 6.txt=new");
+    }
+
+    /// <summary>
+    /// The drive cannot be read to its end, and never will be: it holds a link
+    /// that leads back to it. The user is told, and the drive syncs.
+    /// </summary>
+    [SkippableFact]
+    public async Task ADriveThatCannotBeReadAtTheStart_SyncsAllTheSame()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        var link = drive.PathOf(new string('l', 200)); // the longer, the sooner a path is too long
+        Assert.Contains("<<===>>", Cmd($"mklink /J \"{link}\" \"{drive.Root}\""));
+        try
+        {
+            await drive.StartAsync();
+            Assert.Contains("while OpenCfDrive was not running", Assert.Single(drive.GivenUp));
+            Assert.Equal("", In(drive, "echo new>6.txt"));
+            await SyncTwiceAsync(drive);
+        }
+        finally
+        {
+            Directory.Delete(link); // not what it leads to
+        }
+
+        AssertHolds(drive, "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 6.txt=new");
     }
 
     /// <summary>A program that waits for the top folder does not go on waiting for a service that stops.</summary>
@@ -484,15 +522,24 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         Assert.Equal("1", In(drive, @"type a\1.txt"));
         await SyncTwiceAsync(drive);
         await drive.RestAsync();
+        drive.Logged.Clear();
         return drive;
     }
 
-    /// <summary>Another program opens the drive's top folder. Returns once that waits for the look at the start.</summary>
+    /// <summary>
+    /// Another program opens the drive's top folder. Returns once that waits
+    /// for the look at the start, or Explorer does, which can be quicker.
+    /// </summary>
     private static Task<string> OpenTopFolder(Drive drive)
     {
-        var waits = drive.Next("Listing '' waits");
+        const string Waits = "Listing '' waits";
+        var waits = drive.Next(Waits);
         var opened = Task.Run(() => Cmd($"dir /b \"{drive.Root}\""));
-        waits.WaitAsync(Timeout).GetAwaiter().GetResult();
+        if (!drive.Logged.Any(m => m.Contains(Waits, StringComparison.Ordinal)))
+        {
+            waits.WaitAsync(Timeout).GetAwaiter().GetResult();
+        }
+
         return opened;
     }
 
