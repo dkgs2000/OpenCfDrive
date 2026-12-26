@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.IO.Enumeration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.Models;
@@ -1343,12 +1342,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         LookAtWholeDriveIfDue(full);
 
-        // Windows does not report the mark of the top folder itself.
-        if (CloudPlaceholderService.AttributesOf(_syncRootPath) is { } attributes && (attributes & UnpinnedAttribute) != 0)
-        {
-            QueuePinChange(_syncRootPath);
-        }
-
         QueueRetries();
         await SendLocalChangesAsync(cancellationToken).ConfigureAwait(false);
         if (_server is not { IsOnline: false })
@@ -2175,11 +2168,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// (<see cref="IsPinnedFolder"/>).
     /// </summary>
     /// <param name="keptNotHere">The kept files found online-only by the same lookups.</param>
-    /// <param name="marked">The files on this PC, and the folders, found marked "Free up space" by them.</param>
-    private HashSet<string> LocalDirectories(out List<string> keptNotHere, out (List<string> Files, List<string> Folders) marked)
+    /// <param name="marked">The files on this PC found marked "Free up space" by them.</param>
+    private HashSet<string> LocalDirectories(out List<string> keptNotHere, out List<string> marked)
     {
-        var missing = new List<string>();
-        var (markedFiles, markedFolders) = (new List<string>(), new List<string>());
+        var (missing, toFree) = (new List<string>(), new List<string>());
         var keptFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         var local = LocalDirectories(_store, path =>
         {
@@ -2192,7 +2184,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 if (IsToFree(attributes))
                 {
-                    markedFiles.Add(path);
+                    toFree.Add(path);
                 }
 
                 return true;
@@ -2204,16 +2196,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             return false;
-        },
-        folder =>
-        {
-            if (HasFreeMark(folder))
-            {
-                markedFolders.Add(folder);
-            }
         });
         keptNotHere = missing;
-        marked = (markedFiles, markedFolders);
+        marked = toFree;
         foreach (var change in _changes.Pending())
         {
             foreach (var path in change.NewLocalPath is null ? [change.LocalPath] : new[] { change.LocalPath, change.NewLocalPath })
@@ -2236,11 +2221,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// each, no handle opened), be it downloaded, edited or a plain file the
     /// store knows.
     /// </summary>
-    /// <param name="eachFolder">Given every folder the store knows, in the same pass.</param>
     internal static HashSet<string> LocalDirectories(
         SqliteMetadataStore store,
-        Func<string, bool> hasLocalData,
-        Action<string>? eachFolder = null)
+        Func<string, bool> hasLocalData)
     {
         // The root is always kept current: it is what Explorer opens first.
         var local = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { string.Empty };
@@ -2248,7 +2231,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (row.IsDirectory)
             {
-                eachFolder?.Invoke(row.LocalPath);
                 continue;
             }
 
@@ -3917,12 +3899,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// request: the provider downloads (hydrates) or drops (dehydrates) the
     /// local copy.
     /// <para>
-    /// The mark is the request, and all that is kept of it. On a file that is
-    /// on this PC, "Free up space" is still to be done; on an online-only one
-    /// it says no more than that, as OneDrive's does, and Windows takes it off
-    /// when the file is opened. A folder's is taken off once its files are
-    /// freed (<see cref="FreeFolderNow"/>). Marks Windows did not tell of here
-    /// are found by the next full run (<see cref="FreeMarked"/>).
+    /// "Free up space" goes by the mark of the file itself, as Nextcloud's
+    /// client does it, and no mark is ever taken off here. On a file that is
+    /// on this PC, the mark says that it is still to be freed; on an
+    /// online-only one it says no more than that, and Windows takes it off when
+    /// it downloads the file. A folder's is not acted on: Explorer marks each
+    /// file in it too, and as Windows never takes it off, what is opened in the
+    /// folder later would be freed again and again. Marks Windows did not
+    /// report are found by the next full run (<see cref="FreeMarked"/>).
     /// </para>
     /// <para>
     /// "Always keep" stays on. A file that comes to a kept folder later is not
@@ -3938,21 +3922,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var isFolder = (attributes & FileAttributes.Directory) != 0;
         var keep = (attributes & PinnedAttribute) != 0;
-        var free = (attributes & UnpinnedAttribute) != 0;
         if (!keep)
         {
             _keptFolders.TryRemove(localPath, out _);
-        }
-
-        if (!free)
-        {
-            _notFreed.TryRemove(localPath, out _);
-            _markStays.TryRemove(localPath, out _);
-        }
-
-        if (keep == free)
-        {
-            return;
         }
 
         if (keep)
@@ -3963,15 +3935,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 ActOnMark(() => KeepMarkedAsync(localPath, isFolder));
             }
         }
-        else if (isFolder)
+        else if (!IsToFree(attributes))
         {
-            FreeFolder(localPath);
+            _notFreed.TryRemove(localPath, out _);
         }
         else if (CloudPlaceholderService.HasLocalData(attributes) && !_notFreed.ContainsKey(localPath))
         {
             // One that was tried is left to the full runs, not tried again at
             // each write of the program that has it open.
-            ActOnMark(() => FreeFile(localPath, byItsFolder: false));
+            ActOnMark(() =>
+            {
+                FreeFile(localPath);
+                return Task.CompletedTask;
+            });
         }
     }
 
@@ -3983,18 +3959,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         request.ContinueWith(over => _pinRequests.TryRemove(over, out _), TaskScheduler.Default);
     }
 
-    private void ActOnMark(Action act) => ActOnMark(() =>
-    {
-        act();
-        return Task.CompletedTask;
-    });
-
     private async Task KeepMarkedAsync(string localPath, bool isFolder)
     {
         List<string> files;
         try
         {
-            files = isFolder ? InMarked(localPath, keep: true).Files : [localPath];
+            files = isFolder ? FilesOfKept(localPath) : [localPath];
         }
         catch (Exception ex)
         {
@@ -4034,15 +4004,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// What is marked "Free up space" and not freed yet, as each full run finds
-    /// it: Windows did not tell of the mark (many at once, or the service was
-    /// not running), or a file could not be freed when it was tried.
+    /// The files marked "Free up space" and not freed yet, as each full run
+    /// finds them: Windows did not tell of the mark (many at once, or the
+    /// service was not running), or a file could not be freed when it was tried.
     /// </summary>
-    private void FreeMarked((List<string> Files, List<string> Folders) marked)
+    private void FreeMarked(List<string> files)
     {
-        // One round at a time, and one thing after another in it: there can be
-        // thousands, and a long round is not doubled by the next run.
-        if (marked.Files.Count + marked.Folders.Count == 0 || Interlocked.Exchange(ref _freeingMarked, 1) != 0)
+        // One round at a time: a long one is not doubled by the next run.
+        if (files.Count == 0 || Interlocked.Exchange(ref _freeingMarked, 1) != 0)
         {
             return;
         }
@@ -4051,234 +4020,56 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
-                // With a folder goes all that is in it.
-                var topmost = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var folder in marked.Folders.OrderBy(folder => folder.Length).TakeWhile(_ => !_stopping.IsCancellationRequested))
+                foreach (var file in files.TakeWhile(_ => !_stopping.IsCancellationRequested))
                 {
-                    if (_markStays.ContainsKey(folder))
-                    {
-                        TakeOffFreeMark(folder);
-                    }
-                    else if (!IsUnderOneOf(topmost, folder) && TakeToFree(folder))
-                    {
-                        topmost.Add(folder);
-                        FreeTaken(folder);
-                    }
-                }
-
-                foreach (var file in marked.Files.TakeWhile(_ => !_stopping.IsCancellationRequested))
-                {
-                    FreeFile(file, byItsFolder: false);
+                    FreeFile(file);
                 }
             }
             finally
             {
                 Volatile.Write(ref _freeingMarked, 0);
             }
+
+            return Task.CompletedTask;
         });
     }
 
     private int _freeingMarked;
 
-    private static bool IsUnderOneOf(HashSet<string> folders, string path)
-    {
-        for (var above = Path.GetDirectoryName(path); above is not null; above = Path.GetDirectoryName(above))
-        {
-            if (folders.Contains(above))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>The marked folders whose files are being freed. What changes in one meanwhile is no request.</summary>
-    private readonly ConcurrentDictionary<string, byte> _foldersBeingFreed = new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>
-    /// What is marked and could not be freed when it was tried, which was
-    /// logged. Each full run tries it again, not each change in it.
+    /// The marked files that could not be freed when it was tried, which was
+    /// logged. Each full run tries them again.
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> _notFreed = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The folders that were freed, but whose mark could not be taken off. That
-    /// alone is tried again: what was opened in one since is not freed for it.
+    /// Frees a marked file. One that is in use, or has changes the server does
+    /// not have, stays, and its mark with it: each full run tries it again.
     /// </summary>
-    private readonly ConcurrentDictionary<string, byte> _markStays = new(StringComparer.OrdinalIgnoreCase);
-
-    private void FreeFolder(string localFolder)
+    private void FreeFile(string localPath)
     {
-        if (!_notFreed.ContainsKey(localFolder) && !_markStays.ContainsKey(localFolder) && TakeToFree(localFolder))
-        {
-            ActOnMark(() => FreeTaken(localFolder));
-        }
-    }
-
-    /// <summary>False for a folder that is being freed already, on its own or with one it is in.</summary>
-    private bool TakeToFree(string localFolder) =>
-        !_foldersBeingFreed.Keys.Any(folder => LocalChanges.IsAtOrUnder(localFolder, folder)) &&
-        _foldersBeingFreed.TryAdd(localFolder, 0);
-
-    private void FreeTaken(string localFolder)
-    {
-        var done = true;
-        try
-        {
-            done = FreeFolderNow(localFolder);
-            _notFreed.TryRemove(localFolder, out _);
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            // Deleted or renamed meanwhile: its mark goes with it.
-        }
-        catch (Exception ex)
-        {
-            if (_notFreed.TryAdd(localFolder, 0))
-            {
-                _log?.Invoke($"Free up space: '{RelativeOf(localFolder)}' could not be gone through ({ex.Message}); each sync tries it again.");
-            }
-        }
-        finally
-        {
-            _foldersBeingFreed.TryRemove(localFolder, out _);
-        }
-
-        if (!done)
-        {
-            QueuePinChange(localFolder); // marked again since, it was taken for this one
-        }
-    }
-
-    /// <summary>
-    /// Frees the files in a marked folder, at any depth, then takes the mark
-    /// off it and the folders in it. Not before: stopped midway, the next start
-    /// goes on from the mark. But then at once: left on, each run would free
-    /// what was opened in it since, and Windows would give the mark to every
-    /// folder made in it. What could not be freed has its own by then.
-    /// </summary>
-    /// <returns>False when the mark was taken off by someone else meanwhile: that ends it.</returns>
-    private bool FreeFolderNow(string localFolder)
-    {
-        var attributes = File.GetAttributes(localFolder);
-        if (!IsToFree(attributes))
-        {
-            return false;
-        }
-
-        // What a link leads to is not in the folder.
-        if (CloudPlaceholderService.IsLink(localFolder))
-        {
-            TakeOffFreeMark(localFolder);
-            return true;
-        }
-
-        // In a folder that is kept, its own mark says of each file that it is
-        // not, as Explorer's does: else it would be downloaded again.
-        var inKept = IsKept(localFolder, attributes & ~UnpinnedAttribute);
-        var (files, folders) = InMarked(localFolder, keep: false);
-        foreach (var file in files)
-        {
-            if (_stopping.IsCancellationRequested)
-            {
-                return true;
-            }
-
-            if (!HasFreeMark(localFolder))
-            {
-                return false;
-            }
-
-            FreeFile(file, byItsFolder: true, markAnyway: inKept);
-        }
-
-        foreach (var folder in folders)
-        {
-            // One in a kept folder in this one is freed on its own, by the next
-            // full run: its files need marks of their own, as above.
-            if (CloudPlaceholderService.AttributesOf(folder) is { } own && IsToFree(own) && !IsKept(folder, own & ~UnpinnedAttribute))
-            {
-                TakeOffFreeMark(folder);
-            }
-        }
-
-        TakeOffFreeMark(localFolder);
-        return true;
-    }
-
-    /// <summary>
-    /// Frees a file that is marked, or whose folder is. One that is in use, or
-    /// has changes the server does not have, stays, and so does its mark (it
-    /// gets the one its folder had): each full run tries it again.
-    /// </summary>
-    /// <param name="markAnyway">Marked also when it is freed.</param>
-    private void FreeFile(string localPath, bool byItsFolder, bool markAnyway = false)
-    {
+        var why = "in use, or not uploaded yet";
         try
         {
             lock (PinLockOf(localPath))
             {
-                // Kept by its own mark, or by a folder in the freed one.
-                var attributes = File.GetAttributes(localPath);
-                var marked = (attributes & UnpinnedAttribute) != 0;
-                if (IsKept(localPath, attributes) || !(marked || byItsFolder))
+                // An empty one has nothing to free.
+                if (CloudPlaceholderService.AttributesOf(localPath) is not { } attributes || !IsToFree(attributes) ||
+                    !CloudPlaceholderService.HasLocalData(attributes) || SizeOf(localPath) == 0 || FreeNow(localPath))
                 {
                     _notFreed.TryRemove(localPath, out _);
                     return;
-                }
-
-                // An empty one that is here has nothing to free, and Windows does
-                // not take its mark off: what is written to it one day would be
-                // freed.
-                var toFree = CloudPlaceholderService.HasLocalData(attributes);
-                if (toFree && new FileInfo(localPath).Length == 0)
-                {
-                    if (marked)
-                    {
-                        File.SetAttributes(localPath, attributes & ~UnpinnedAttribute);
-                    }
-
-                    _notFreed.TryRemove(localPath, out _);
-                    return;
-                }
-
-                var freed = false;
-                var why = "in use, or not uploaded yet";
-                try
-                {
-                    freed = toFree && FreeNow(localPath);
-                }
-                catch (Exception ex) when (ex is not (FileNotFoundException or DirectoryNotFoundException))
-                {
-                    why = ex.Message; // It gets the mark all the same, and is tried again.
-                }
-
-                if (!marked && (markAnyway || (toFree && !freed)))
-                {
-                    File.SetAttributes(localPath, File.GetAttributes(localPath) | UnpinnedAttribute);
-                }
-
-                if (!toFree || freed)
-                {
-                    _notFreed.TryRemove(localPath, out _);
-                }
-                else if (_notFreed.TryAdd(localPath, 0))
-                {
-                    _log?.Invoke($"Free up space: kept '{RelativeOf(localPath)}' for now ({why}); each sync tries it again.");
                 }
             }
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            // Deleted or renamed meanwhile.
         }
         catch (Exception ex)
         {
-            if (_notFreed.TryAdd(localPath, 0)) // told once, not by each run
-            {
-                ReportProblem($"Pin/unpin handling failed for '{localPath}': {ex.Message}");
-            }
+            why = ex.Message;
+        }
+
+        if (_notFreed.TryAdd(localPath, 0))
+        {
+            _log?.Invoke($"Free up space: kept '{RelativeOf(localPath)}' for now ({why}); each sync tries it again.");
         }
     }
 
@@ -4307,33 +4098,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return true;
     }
 
-    /// <summary>"Free up space" on the file or folder itself.</summary>
-    private static bool HasFreeMark(string localPath) =>
-        CloudPlaceholderService.AttributesOf(localPath) is { } attributes && IsToFree(attributes);
-
-    /// <summary>Marked to be freed; one with both marks is kept.</summary>
+    /// <summary>Marked "Free up space" itself; an item with both marks is kept.</summary>
     private static bool IsToFree(FileAttributes attributes) =>
         (attributes & (PinnedAttribute | UnpinnedAttribute)) == UnpinnedAttribute;
 
     /// <summary>The folders seen with "Always keep" on.</summary>
     private readonly ConcurrentDictionary<string, byte> _keptFolders = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>"Free up space" is over for the folder: it is as any other again.</summary>
-    private void TakeOffFreeMark(string localFolder)
-    {
-        try
-        {
-            File.SetAttributes(localFolder, File.GetAttributes(localFolder) & ~UnpinnedAttribute);
-            _markStays.TryRemove(localFolder, out _);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (_markStays.TryAdd(localFolder, 0))
-            {
-                _log?.Invoke($"Free up space: the mark of '{RelativeOf(localFolder)}' could not be taken off: {ex.Message}");
-            }
-        }
-    }
 
     /// <summary>The marks being acted on.</summary>
     private readonly ConcurrentDictionary<Task, byte> _pinRequests = new();
@@ -4342,40 +4112,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     internal Task WhenMarksAreActedOnAsync() => Task.WhenAll(_pinRequests.Keys);
 
     /// <summary>
-    /// The files and folders in a folder that was marked, at any depth. All of
-    /// them before the first file is downloaded, which can take long: meanwhile
-    /// no folder in there is held, as looking through them is no program's read.
-    /// Not beyond a link, as what it leads to is not in the folder.
+    /// The files in a folder that is kept, at any depth. All of them before
+    /// the first is downloaded, which can take long: meanwhile no folder in
+    /// there is held, as looking through them is no program's read.
     /// </summary>
-    private (List<string> Files, List<string> Folders) InMarked(string localFolder, bool keep)
+    private List<string> FilesOfKept(string localFolder)
     {
         using var own = _reads?.LetGoUnder(localFolder);
-        var (files, folders) = (new List<string>(), new List<string>());
-        var items = new FileSystemEnumerable<(string Path, bool IsFolder)>(
-            localFolder,
-            (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory),
-            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
-        {
-            ShouldRecursePredicate = (ref FileSystemEntry entry) => !IsLink(ref entry),
-            ShouldIncludePredicate = (ref FileSystemEntry entry) => !IsLink(ref entry),
-        };
-        foreach (var (path, isFolder) in items)
-        {
-            if (isFolder)
-            {
-                folders.Add(path);
-            }
-            else if (!IsStateFile(path))
-            {
-                files.Add(path);
-            }
-        }
-
-        static bool IsLink(ref FileSystemEntry entry) =>
-            entry.Attributes.HasFlag(FileAttributes.ReparsePoint) && CloudPlaceholderService.IsLink(entry.ToFullPath());
-
-        _log?.Invoke($"{(keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
-        return (files, folders);
+        var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
+        _log?.Invoke($"Always keep on this device: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
+        return files;
     }
 
     /// <summary>

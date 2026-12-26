@@ -78,7 +78,7 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
         {
             var last = $"last{Guid.NewGuid():N}";
             Directory.CreateDirectory(At(last));
-            await MarkAndWaitAsync(last, Free);
+            await MarkAndWaitAsync(last, Keep);
             await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
             _engine = null;
             await engine.DisposeAsync();
@@ -101,16 +101,12 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     private void Mark(string folder, FileAttributes mark) =>
         File.SetAttributes(At(folder), (File.GetAttributes(At(folder)) & ~Marks) | mark);
 
-    /// <summary>
-    /// ...and waits until that is acted on, to the end (it writes marks, too):
-    /// all that was done in the drive before it was seen by then.
-    /// </summary>
+    /// <summary>...and waits until that is acted on: all that was done in the drive before it was seen by then.</summary>
     private async Task MarkAndWaitAsync(string folder, FileAttributes mark)
     {
         var acted = ActedOn(folder);
         Mark(folder, mark);
         await acted.WaitAsync(Timeout);
-        await _engine!.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
     }
 
     /// <summary>When the folder is next gone through for its mark.</summary>
@@ -154,102 +150,48 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
         Assert.Equal(marker, told);
     }
 
-    [Theory]
-    [InlineData(Keep)]
-    [InlineData(Free)]
-    public async Task AFolderThatIsMarked_IsGoneThroughOnce_AndWhatChangesInItLaterIsNoRequest(FileAttributes mark)
+    [Fact]
+    public async Task AFolderThatIsKept_IsGoneThroughOnce_AndWhatChangesInItLaterIsNoRequest()
     {
         File.WriteAllText(At(@"docs\sub\deep\file.txt"), "file");
         Start();
         Hold(@"docs\sub", @"docs\sub\deep");
-        await MarkAndWaitAsync("docs", mark);
+        await MarkAndWaitAsync("docs", Keep);
         NothingWasTold();
 
         Hold(@"docs\sub", @"docs\sub\deep");
         ChangeSomethingIn("docs");
-        await MarkAndWaitAsync("other", mark);
+        await MarkAndWaitAsync("other", Keep);
         Assert.Equal(1, TimesActedOn("docs"));
         Assert.Equal((true, true), (_reads.IsHeld(At(@"docs\sub")), _reads.IsHeld(At(@"docs\sub\deep"))));
         NothingWasTold();
 
         // Asked for again, it is done again.
-        await MarkAndWaitAsync("docs", mark == Keep ? Free : Keep);
-        await MarkAndWaitAsync("docs", mark);
-        Assert.Equal(3, TimesActedOn("docs"));
-    }
-
-    /// <summary>
-    /// "Free up space" is over for a folder once it was acted on: neither it nor
-    /// a folder in it has the mark any more, so none that is made in it or moved
-    /// there gets it from Windows, and it can be asked for again. A file the
-    /// server does not have stays, and has the mark now: it is still to be freed.
-    /// </summary>
-    [Fact]
-    public async Task AFolderThatWasFreed_IsAsAnyOther()
-    {
-        var file = At(@"docs\sub\file.txt");
-        File.WriteAllText(file, "file");
-        Mark(@"docs\sub", Free); // before the drive is watched: nothing tells of it
-        Mark(@"docs\sub\deep", Free);
-        var engine = Start();
-        await MarkAndWaitAsync("docs", Free);
-        await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
-        Directory.CreateDirectory(At(@"docs\new"));
-        Directory.Move(At("other"), At(@"docs\moved"));
-        Assert.DoesNotContain(new[] { "docs", @"docs\sub", @"docs\sub\deep", @"docs\new", @"docs\moved" }.Select(At), HasOwnMark);
-        Assert.True(HasOwnMark(file));
-        Assert.Equal("file", File.ReadAllText(file));
-
-        await MarkAndWaitAsync("docs", Free);
+        Mark("docs", Free);
+        Directory.CreateDirectory(At("seen"));
+        await MarkAndWaitAsync("seen", Keep); // the change before it was seen by then
+        await MarkAndWaitAsync("docs", Keep);
         Assert.Equal(2, TimesActedOn("docs"));
     }
 
-    /// <summary>What a junction in the folder leads to is not in the folder: it is neither freed nor marked.</summary>
-    [Fact]
-    public async Task WhatALinkInAFreedFolderLeadsTo_IsLeftAlone()
-    {
-        var elsewhere = Directory.CreateDirectory(Path.Combine(_folder, "elsewhere", "folder")).FullName;
-        var file = Path.Combine(elsewhere, "file.txt");
-        File.WriteAllText(file, "file");
-        File.SetAttributes(elsewhere, File.GetAttributes(elsewhere) | Free);
-        using (var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-            "cmd.exe", $"/d /c mklink /J \"{At(@"docs\link")}\" \"{Path.Combine(_folder, "elsewhere")}\"") { CreateNoWindow = true })!)
-        {
-            await link.WaitForExitAsync().WaitAsync(Timeout);
-        }
-
-        try
-        {
-            Assert.True(File.Exists(At(@"docs\link\folder\file.txt")));
-            Start();
-            await MarkAndWaitAsync("docs", Free);
-            Assert.Equal((false, false, true), (HasOwnMark(At("docs")), HasOwnMark(file), HasOwnMark(elsewhere)));
-        }
-        finally
-        {
-            Directory.Delete(At(@"docs\link")); // the link only
-        }
-    }
-
     /// <summary>
-    /// An empty file has nothing to free: its mark goes, or it would be freed
-    /// one day, once something was written to it.
+    /// "Free up space" on a folder is for the files in it that are marked
+    /// themselves, as Explorer marks them: the folder is not gone through, no
+    /// file gets a mark for it, and the mark stays on.
     /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AnEmptyFile_HasNoMark_OnceItsFolderWasFreed(bool markedItself)
+    [Fact]
+    public async Task AFolderMarkedToBeFreed_IsNotGoneThrough_AndStaysMarked()
     {
-        var file = At(@"docs\empty.txt");
-        File.WriteAllText(file, "");
-        if (markedItself)
-        {
-            Mark(@"docs\empty.txt", Free);
-        }
-
+        var file = At(@"docs\sub\file.txt");
+        File.WriteAllText(file, "file");
         Start();
-        await MarkAndWaitAsync("docs", Free);
-        Assert.False(HasOwnMark(file));
+        Hold(@"docs\sub", @"docs\sub\deep");
+        Mark("docs", Free);
+        await MarkAndWaitAsync("other", Keep); // the change before it was seen by then
+        Assert.Equal(0, TimesActedOn("docs"));
+        Assert.Equal((true, true), (_reads.IsHeld(At(@"docs\sub")), _reads.IsHeld(At(@"docs\sub\deep"))));
+        Assert.Equal((true, false), (HasOwnMark(At("docs")), HasOwnMark(file)));
+        NothingWasTold();
     }
 
     /// <summary>

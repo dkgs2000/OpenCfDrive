@@ -187,11 +187,14 @@ $mountCheck = {
     & attrib.exe -P $beta | Out-Null
     Write-E2ELog "MOUNT: always keep on this device downloaded beta.txt without opening it"
 
-    # On a folder: everything local inside it is freed.
+    # On a folder, Explorer marks everything inside it too, and that is what
+    # is freed.
     & attrib.exe +U $docs | Out-Null
+    & attrib.exe +U (Join-Path $docs "*") /s /d | Out-Null
     if (-not (Wait-ForAttributes $readme { & $isDehydrated $readme })) {
         throw "Free up space on the docs folder did not remove the local copies inside it."
     }
+    & attrib.exe -U (Join-Path $docs "*") /s /d | Out-Null
     & attrib.exe -U $docs | Out-Null
     Write-E2ELog "MOUNT: free up space on docs\ removed the local copies inside it"
 

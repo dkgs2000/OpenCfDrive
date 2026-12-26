@@ -311,7 +311,7 @@ The invariants below spell out how.
       folders, for seeing whether one that is not listed there is empty here;
     - one with all below it (`LetGoUnder`) for removing a folder the server
       deleted, with the one it is in, where .NET looks it up; and for finding
-      the files in a folder that was set to "Always keep" or "Free up space".
+      the files in a folder that was set to "Always keep".
       Not for as long as those are downloaded.
 
     Letting go of a folder changes the times that the one above it keeps of it,
@@ -894,35 +894,26 @@ The invariants below spell out how.
   Explorer and Storage Sense only set the unpinned / pinned attribute (the same
   as `attrib +U` / `attrib +P`). The engine's watcher includes attribute changes
   and frees the file (`CfUpdatePlaceholder` with `DEHYDRATE` and the file's
-  size) or downloads it (`CfHydratePlaceholder`). On a folder, it applies to
-  the local files inside.
-  - "Free up space": the mark is the request, and all that is kept of it. On a
-    file that is on this PC it says that it is still to be freed. On an
-    online-only one it says no more than that, as OneDrive's does, and stays:
-    Windows takes it off when the file is opened again.
-  - Each full run looks for marks, by the attributes it looks up anyway for every
-    file and folder the store knows, and frees what is marked. So it finds those
-    Windows did not report: many set at once (marking a folder in Explorer marks
-    everything in it, and the watcher can lose some), or set while the service
+  size) or downloads it (`CfHydratePlaceholder`).
+  - "Free up space" goes by the mark of each file itself, and no mark is ever
+    taken off by the engine: that is Windows' part, and it does so when it
+    downloads the file. Nextcloud's client does the same (`statTypeVirtualFile`
+    in its `vfs_cfapi.cpp`). On a file that is on this PC the mark says that it is
+    still to be freed. On an online-only one it says no more than that, and stays.
+  - A file saved over without a download (truncated, or replaced by another one)
+    keeps its mark, so its new version is freed once it is uploaded. An empty
+    file that is on this PC keeps it too, and is freed after it is written to.
+  - Each full run looks for marked files, by the attributes it looks up anyway for
+    every file the store knows, and frees them. So it finds those Windows did not
+    report: many marked at once (the watcher can lose some), or while the service
     was not running. It also tries again a file that could not be freed: one in
-    use, or with changes that are not on the server yet. Such a file keeps its
-    mark, and gets the one of its folder if only that had it (`attrib +U`).
-    A folder that could not be gone through is tried again too. This is logged
-    once, and the user is not told.
-  - What a link (a junction) in a marked folder leads to is not in the folder: it
-    is neither freed nor marked.
-  - A folder's mark is taken off, with those of the folders in it, once its files
-    were gone through. Not before: a service that stops midway goes on from it at
-    its next start. But no later: with the mark still on, each run would free
-    what was opened in the folder since, and Windows would give the mark to every
-    folder made in it or moved to it. Windows reports any change in a folder as a
-    change of the folder, and not that it is the mark that changed, so what
-    changes in one that is being freed is taken for no new request.
-  - Windows does not report the top folder's own mark: each run looks for it.
-  - What is kept in the folder, by a mark of its own or by a kept folder in it,
-    stays. Only if the freed folder is itself in a kept one do all its files get
-    the mark themselves, as Explorer gives it to them: else they would be
-    downloaded again.
+    use, or with changes that are not on the server yet. That is logged once, and
+    the user is not told.
+  - A folder's own mark frees nothing. Explorer marks everything in the folder
+    with it, and `attrib +U` does with `/s /d`. Windows never takes it off, so if
+    it counted for the files inside, each one opened later would be freed again
+    and again. Windows gives it to the folders made in it, but not to files.
+    In a kept folder it still says that what comes to it later is not kept.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
   - A file that comes to a kept folder later, from the server or moved in
