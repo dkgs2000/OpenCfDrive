@@ -841,6 +841,10 @@ The invariants below spell out how.
     was not running. It also tries again a file that could not be freed: one in
     use, or with changes that are not on the server yet. Such a file keeps its
     mark, and gets the one of its folder if only that had it (`attrib +U`).
+    A folder that could not be gone through is tried again too. This is logged
+    once, and the user is not told.
+  - What a link (a junction) in a marked folder leads to is not in the folder: it
+    is neither freed nor marked.
   - A folder's mark is taken off, with those of the folders in it, once its files
     were gone through. Not before: a service that stops midway goes on from it at
     its next start. But no later: with the mark still on, each run would free

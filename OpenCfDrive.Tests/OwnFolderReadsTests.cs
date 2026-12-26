@@ -204,6 +204,54 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
         Assert.Equal(2, TimesActedOn("docs"));
     }
 
+    /// <summary>What a junction in the folder leads to is not in the folder: it is neither freed nor marked.</summary>
+    [Fact]
+    public async Task WhatALinkInAFreedFolderLeadsTo_IsLeftAlone()
+    {
+        var elsewhere = Directory.CreateDirectory(Path.Combine(_folder, "elsewhere", "folder")).FullName;
+        var file = Path.Combine(elsewhere, "file.txt");
+        File.WriteAllText(file, "file");
+        File.SetAttributes(elsewhere, File.GetAttributes(elsewhere) | Free);
+        using (var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "cmd.exe", $"/d /c mklink /J \"{At(@"docs\link")}\" \"{Path.Combine(_folder, "elsewhere")}\"") { CreateNoWindow = true })!)
+        {
+            await link.WaitForExitAsync().WaitAsync(Timeout);
+        }
+
+        try
+        {
+            Assert.True(File.Exists(At(@"docs\link\folder\file.txt")));
+            Start();
+            await MarkAndWaitAsync("docs", Free);
+            Assert.Equal((false, false, true), (HasOwnMark(At("docs")), HasOwnMark(file), HasOwnMark(elsewhere)));
+        }
+        finally
+        {
+            Directory.Delete(At(@"docs\link")); // the link only
+        }
+    }
+
+    /// <summary>
+    /// An empty file has nothing to free: its mark goes, or it would be freed
+    /// one day, once something was written to it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnEmptyFile_HasNoMark_OnceItsFolderWasFreed(bool markedItself)
+    {
+        var file = At(@"docs\empty.txt");
+        File.WriteAllText(file, "");
+        if (markedItself)
+        {
+            Mark(@"docs\empty.txt", Free);
+        }
+
+        Start();
+        await MarkAndWaitAsync("docs", Free);
+        Assert.False(HasOwnMark(file));
+    }
+
     /// <summary>
     /// The server deleted a folder: it goes with all the folders in it, a
     /// read-only one too, and none of them is told as read.

@@ -2215,6 +2215,16 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         public Task StopAsync() => Engine.DisposeAsync().AsTask();
 
+        /// <summary>Changes its database, beside the engine.</summary>
+        public void Sql(string command)
+        {
+            using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_folder, "state.db")}");
+            connection.Open();
+            using var change = connection.CreateCommand();
+            change.CommandText = command;
+            change.ExecuteNonQuery();
+        }
+
         /// <summary>The engine's next message with this in it.</summary>
         public Task<string> Next(string text)
         {
