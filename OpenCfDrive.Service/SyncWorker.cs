@@ -113,7 +113,7 @@ public sealed class SyncWorker(
                 _engine.StartBackgroundSync();
                 SetState(status.Registered && status.Connected
                     ? (ServiceState.Syncing, "The drive is registered with Explorer and connected.")
-                    : (ServiceState.Failed, "The drive could not be registered or connected; see the log."));
+                    : (ServiceState.Failed, "The drive could not be connected; see the log."));
             }
             else
             {
