@@ -384,7 +384,8 @@ The invariants below spell out how.
   most 8 × 62 s. The app shows "Offline".
   The start asks what the remote can do, for which some remotes connect. It
   waits for that as for any request: a server that does not answer takes the
-  drive offline, and the start goes on.
+  drive offline, and the start goes on. The first full run that finds the
+  server back asks again.
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: what was renamed or moved is
   renamed there, edited and new files are uploaded, new folders created. Nothing
@@ -397,7 +398,8 @@ The invariants below spell out how.
   fills in later, as with any slow listing. Where something is to get a conflict
   name and a program uses it, the next full run looks again, and nothing is
   synced until the name can be given; folders open meanwhile with what is on
-  this PC, as offline, and the icon shows it. A look that fails for any other
+  this PC, as offline, the icon shows it, and the user is told once the second
+  look fails too. A look that fails for any other
   reason would fail again: the user is told, and the drive syncs without it
   (`LookAtStart`). Deletes are not taken from it:
   unregistering the drive removes every online-only file, and that must never

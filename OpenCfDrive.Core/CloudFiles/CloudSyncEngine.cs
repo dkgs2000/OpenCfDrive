@@ -845,42 +845,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (_rc is not null)
         {
-            try
-            {
-                // Some remotes connect for it. A server that does not answer
-                // takes the drive offline, and the start goes on.
-                _capabilities = await _server!.RunAsync(
-                    token => _rc.GetCapabilitiesAsync(_remote, token),
-                    CapabilitiesLimit,
-                    "the question what the remote can do",
-                    cancellationToken).ConfigureAwait(false);
-                RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
-                if (!RemoteKeepsEmptyFolders)
-                {
-                    _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
-                }
-
-                _log?.Invoke(_capabilities.Describe(_remote));
-
-                if (!await _rc.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
-                }
-
-                // Another kind of hash than last time (the remote was set up
-                // again): the ones kept say nothing about the new kind.
-                var hashType = _capabilities.HashType ?? string.Empty;
-                if (!string.Equals(_store.GetConfig(HashTypeKey), hashType, StringComparison.Ordinal))
-                {
-                    _store.ClearHashes();
-                    _store.SetConfig(HashTypeKey, hashType);
-                }
-            }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException
-                                           or ServerUnreachableException or TooSlowException)
-            {
-                // Assume folders are kept and no hashes, as on most remotes.
-            }
+            await AskWhatTheRemoteCanDoAsync(cancellationToken).ConfigureAwait(false);
         }
 
         LookForConflicts();
@@ -889,6 +854,49 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             support.Reason,
             registered,
             connected);
+    }
+
+    /// <summary>
+    /// Asks rclone what the remote can do, for which some remotes connect. A
+    /// server that does not answer takes the drive offline, and the start goes
+    /// on: then the first full run that finds it online asks again.
+    /// </summary>
+    private async Task AskWhatTheRemoteCanDoAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _capabilities = await _server!.RunAsync(
+                token => _rc!.GetCapabilitiesAsync(_remote, token),
+                CapabilitiesLimit,
+                "the question what the remote can do",
+                cancellationToken).ConfigureAwait(false);
+            RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
+            if (!RemoteKeepsEmptyFolders)
+            {
+                _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
+            }
+
+            _log?.Invoke(_capabilities.Describe(_remote));
+
+            if (!await _rc!.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
+            {
+                _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
+            }
+
+            // Another kind of hash than last time (the remote was set up
+            // again): the ones kept say nothing about the new kind.
+            var hashType = _capabilities.HashType ?? string.Empty;
+            if (!string.Equals(_store.GetConfig(HashTypeKey), hashType, StringComparison.Ordinal))
+            {
+                _store.ClearHashes();
+                _store.SetConfig(HashTypeKey, hashType);
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException
+                                       or ServerUnreachableException or TooSlowException)
+        {
+            // Until it is known: folders are kept and no hashes, as on most remotes.
+        }
     }
 
     /// <summary>
@@ -1332,8 +1340,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// back under its old name what was renamed, or give that name to what is
     /// there now, and the rename could no longer be told from a copy. So while
     /// a program holds what is to get a conflict name, nothing is synced, and
-    /// every full run looks again. Any other failure would only come back: the
-    /// user is told, and the drive syncs without it.
+    /// every full run looks again; the user is told at the second. Any other
+    /// failure would only come back: the user is told, and the drive syncs
+    /// without it.
     /// </summary>
     /// <returns>Whether that is over.</returns>
     private bool LookAtStart()
@@ -1346,8 +1355,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (CannotBeMovedAsideException ex)
         {
+            // Most programs are done with it by the next look. Else the drive
+            // waits for the user, who is told once.
             _openProblems.OfDrive(LookForChanges, ex.Message);
-            ReportProblem(ex.Message);
+            if (++_looksInVain == 2)
+            {
+                ReportGivenUp(ex.Message);
+            }
+            else
+            {
+                ReportProblem(ex.Message);
+            }
+
             _waitNoLonger.TrySetResult();
             return false;
         }
@@ -1367,6 +1386,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         return true;
     }
+
+    /// <summary>
+    /// The start failed, maybe once the drive was connected: a program that
+    /// opens a folder is not kept waiting for a look that will not come.
+    /// </summary>
+    public void StartFailed() => _waitNoLonger.TrySetResult();
 
     /// <summary>
     /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
@@ -1462,6 +1487,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (!_lookedAtStart.Task.IsCompleted && !(_started && full && LookAtStart()))
         {
             return;
+        }
+
+        if (full && ReferenceEquals(_capabilities, RemoteCapabilities.Unknown) && _server is { IsOnline: true })
+        {
+            await AskWhatTheRemoteCanDoAsync(cancellationToken).ConfigureAwait(false);
         }
 
         LookAtWholeDriveIfDue(full);
@@ -5060,6 +5090,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Set once that failed, or the engine stops: folders are not kept waiting for it (<see cref="MayListAsync"/>).</summary>
     private readonly TaskCompletionSource _waitNoLonger = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool _started;
+    private int _looksInVain;
 
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).

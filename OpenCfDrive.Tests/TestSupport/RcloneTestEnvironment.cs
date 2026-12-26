@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Text;
 
 namespace OpenCfDrive.Tests.TestSupport;
 
@@ -85,6 +86,30 @@ public sealed class RcloneTestEnvironment : IDisposable
         WaitForRcloneRc(rcUrl, TimeSpan.FromSeconds(60));
 
         return new RcloneTestEnvironment(rcd, server, tempRoot, rcUrl, webDavUrl, rcPort, "e2e");
+    }
+
+    /// <summary>An FTP server for demo/demo at an address, with nothing on it. The caller ends it.</summary>
+    public static Process ServeFtp(string tempRoot, string address)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(tempRoot, "ftp-data")).FullName;
+        var server = StartRclone("serve", "ftp", folder, "--addr", address, "--user", "demo", "--pass", "demo");
+        var serves = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var said = new StringBuilder();
+        server.ErrorDataReceived += (_, line) =>
+        {
+            said.AppendLine(line.Data);
+            if (line.Data is null)
+            {
+                serves.TrySetException(new InvalidOperationException($"rclone serve ftp ended: {said}"));
+            }
+            else if (line.Data.Contains("Serving FTP", StringComparison.OrdinalIgnoreCase))
+            {
+                serves.TrySetResult();
+            }
+        };
+        server.BeginErrorReadLine();
+        serves.Task.WaitAsync(TimeSpan.FromSeconds(60)).GetAwaiter().GetResult();
+        return server;
     }
 
     private static Process StartRclone(params string[] arguments)

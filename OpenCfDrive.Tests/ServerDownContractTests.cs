@@ -92,7 +92,8 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
 
     /// <summary>
     /// The server takes connections and says nothing, and rclone asks it at
-    /// the start what it can do: the drive starts all the same, offline.
+    /// the start what it can do: the drive starts all the same, offline. It is
+    /// asked again once it answers.
     /// </summary>
     [SkippableFact]
     public async Task AServerThatNeverAnswers_DoesNotHoldUpTheStart()
@@ -101,6 +102,7 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         using var env = RcloneTestEnvironment.Start();
         using var silent = new TcpListener(IPAddress.Loopback, 0);
         silent.Start();
+        var address = silent.LocalEndpoint.ToString()!;
         using (var client = new HttpClient())
         {
             using var made = await client.PostAsJsonAsync($"{env.RcUrl}/config/create", new
@@ -119,7 +121,24 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         await drive.StartAsync();
         Assert.False(drive.Engine.IsOnline, "The drive is online, and its server does not answer.");
         Assert.Single(drive.Logged, line => line.Contains(WentOffline, StringComparison.Ordinal));
-        Assert.Empty(drive.Problems);
+        Assert.DoesNotContain(drive.Logged, IsWhatItCanDo);
+
+        silent.Stop();
+        using var server = RcloneTestEnvironment.ServeFtp(env.TempRoot, address);
+        try
+        {
+            var sent = drive.Next("Uploaded 'here.txt'");
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            await sent.WaitAsync(Timeout);
+            Assert.Single(drive.Logged, IsWhatItCanDo);
+            Assert.Empty(drive.Problems);
+        }
+        finally
+        {
+            server.Kill();
+        }
+
+        static bool IsWhatItCanDo(string line) => line.StartsWith("'silent:' ", StringComparison.Ordinal);
     }
 
     /// <summary>What is made here meanwhile waits, as offline: it did not fail.</summary>

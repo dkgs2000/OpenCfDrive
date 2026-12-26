@@ -213,8 +213,9 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
 
     /// <summary>
     /// The renames cannot be found while a program holds a file in a folder
-    /// that is to get its conflict name. Nothing is synced until they are, and
-    /// the icon shows it. The drive opens meanwhile, with what is on this PC.
+    /// that is to get its conflict name. Nothing is synced until they are: the
+    /// icon shows it, and the user is told once it still is so at the second
+    /// look. The drive opens meanwhile, with what is on this PC.
     /// What was renamed is not lost, also if the service stops before.
     /// </summary>
     [SkippableTheory]
@@ -249,7 +250,7 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
 
         await SyncTwiceAsync(drive);
         Assert.Equal(new SyncActivity(Conflicts: 1), drive.Engine.Activity);
-        Assert.Empty(drive.GivenUp);
+        Assert.StartsWith("Nothing is synced until 'b' can be renamed here", Assert.Single(drive.GivenUp));
 
         // Within a second of the answer that it cannot be listed yet, the top
         // folder gets the same one again.
@@ -308,6 +309,23 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await drive.StartAsync();
         await SyncTwiceAsync(drive);
         AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+    }
+
+    /// <summary>Nor for one whose start failed once the drive was connected: it gets what is on this PC.</summary>
+    [SkippableFact]
+    public async Task TheTopFolder_WaitedForWhenTheStartFails_OpensWithWhatIsHere()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+
+        Task<string>? opened = null;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => drive.StartAsync(connected: () =>
+        {
+            opened = OpenTopFolder(drive);
+            throw new OperationCanceledException(); // the start goes no further
+        }));
+        drive.Engine.StartFailed();
+        Assert.Equal(["5.txt", "a", "b", "c"], (await opened!.WaitAsync(SyncRootConnection.ListingLimit / 2)).Split("\r\n").Order());
     }
 
     /// <summary>
