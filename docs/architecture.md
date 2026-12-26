@@ -383,8 +383,17 @@ The invariants below spell out how.
   most 8 × 62 s. The app shows "Offline".
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: what was renamed or moved is
-  renamed there, edited and new files are uploaded, new folders created. No sync
-  run starts before the look is over. Deletes are not taken from it:
+  renamed there, edited and new files are uploaded, new folders created. Nothing
+  is sent before that look at the drive is over, and no folder is listed for
+  Windows: Explorer opens the top folder as soon as the drive is back, and the
+  listing would bring back under its old name what was renamed, or take a new
+  folder with that name for it. So the top folder, and one never opened before,
+  open when the look is over (1.5 s for 5,000 files); what was opened before
+  shows at once. After 50 s Windows gets what is on this PC, and the folder
+  fills in later, as with any slow listing. A look that fails is made again by
+  the next full run, and nothing is synced until one succeeds; folders open
+  meanwhile with what is on this PC, as offline, and the user is told when it
+  fails a second time (`LookAtStart`). Deletes are not taken from it:
   unregistering the drive removes every online-only file, and that must never
   delete them on the server. What is missing comes back from the server instead;
   the deletes made before the service stopped are in the journal.

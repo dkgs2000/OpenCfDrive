@@ -702,7 +702,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     problem: ReportProblem,
                     folderChanged: _folderChanged,
                     localCopyOf: _keptVersions.CopyToPlace,
-                    askedForHere: _keptHydrations.ContainsKey);
+                    askedForHere: _keptHydrations.ContainsKey,
+                    mayList: MayListAsync);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -1226,8 +1227,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Starts what runs beside the drive once it is connected and watched, as
     /// Nextcloud does on start: the deletes and renames the journal kept, and
     /// what changed here while the service was not running, go with the first
-    /// run, which starts once the drive was looked at; then a full run every
-    /// interval.
+    /// run, which looks at the drive first (<see cref="LookAtStart"/>); then a
+    /// full run every interval.
     /// </summary>
     public void StartBackgroundSync()
     {
@@ -1236,27 +1237,63 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _ = Task.Run(() =>
+        _started = true;
+        _scheduler.Start();
+    }
+
+    /// <summary>
+    /// Finds what was changed here while the service was not running, before
+    /// anything else is done with the drive. Until that is found nothing is
+    /// sent, and no folder is listed for Windows either: either would bring
+    /// back under its old name what was renamed, or give that name to what is
+    /// there now, and the rename could no longer be told from a copy. So one
+    /// that fails is made again by the next full run, and nothing is synced
+    /// until one succeeds. The user is told when it fails a second time.
+    /// </summary>
+    /// <returns>Whether it is found.</returns>
+    private bool LookAtStart()
+    {
+        try
         {
-            try
+            DiscoverLocalChanges(atStart: true);
+        }
+        catch (Exception ex)
+        {
+            var message = $"Looking for changes made while OpenCfDrive was not running failed, and nothing is synced until it succeeds: {ex.Message}";
+            if (++_failedLooksAtStart == 2)
             {
-                DiscoverLocalChanges(atStart: true);
+                ReportProblem(message);
             }
-            catch (Exception ex)
+            else
             {
-                ReportProblem($"Looking for changes made while OpenCfDrive was not running failed: {ex.Message}");
+                _log?.Invoke(message);
             }
 
-            // Explorer may hang, and holds up no sync.
-            if (_shown is { } shown)
-            {
-                _ = Task.Run(shown.Find);
-            }
+            _waitNoLonger.TrySetResult();
+            return false;
+        }
 
-            // Whatever happened above, the drive syncs.
-            _lookedAtStart.TrySetResult();
-            _scheduler?.Start();
-        });
+        _lookedAtStart.TrySetResult();
+
+        // Explorer may hang, and holds up no sync.
+        if (_shown is { } shown)
+        {
+            _ = Task.Run(shown.Find);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
+    /// has succeeded. Only the first look is waited for. Explorer hangs
+    /// meanwhile, and what fails twice can fail for as long as a program keeps
+    /// a file open.
+    /// </summary>
+    private async Task<bool> MayListAsync()
+    {
+        await Task.WhenAny(_lookedAtStart.Task, _waitNoLonger.Task).ConfigureAwait(false);
+        return _lookedAtStart.Task.IsCompleted;
     }
 
     /// <summary>
@@ -1337,9 +1374,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
-        // One asked for before ("sync now", or a change made here) would bring
-        // back under its old name what the look is about to find renamed.
-        await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Not before the drive is watched: what is changed between the look
+        // and the watch would be missed. The start asks for a full run.
+        if (!_lookedAtStart.Task.IsCompleted && !(_started && full && LookAtStart()))
+        {
+            return;
+        }
+
         LookAtWholeDriveIfDue(full);
 
         // Windows does not report the mark of the top folder itself.
@@ -4868,8 +4909,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
 
-    /// <summary>The look at the whole drive when the service starts is over.</summary>
+    /// <summary>What was changed while the service was not running is found (<see cref="LookAtStart"/>).</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Set once that failed, or the engine stops: folders are not kept waiting for it (<see cref="MayListAsync"/>).</summary>
+    private readonly TaskCompletionSource _waitNoLonger = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _started;
+    private int _failedLooksAtStart;
 
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).
@@ -5402,6 +5448,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _applyGate.Release();
         _keptVersions.Clear();
 
+        _waitNoLonger.TrySetResult();
         _connection?.Dispose();
         _connection = null;
 
