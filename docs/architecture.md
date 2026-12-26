@@ -366,8 +366,9 @@ The invariants below spell out how.
   a delete.
 - **Free up space never drops the only copy of a change.** It removes the local
   copies of what the server has. A file with local changes it does not have yet
-  stays, and can be freed once it is uploaded; the platform's own refusal covers
-  only what in-sync tells.
+  stays, and is freed once it is uploaded; the platform's own refusal covers
+  only what in-sync tells. A file is checked and freed through one handle that
+  shares nothing, so no write comes in between, and one a program has open stays.
 - **A placeholder's size is the platform's record, not the file's.** A save
   in place leaves the platform's record at the old size. A file it made
   bigger, once freed, downloads back only that much and zeros after it. The
@@ -829,23 +830,31 @@ The invariants below spell out how.
   and frees the file (`CfUpdatePlaceholder` with `DEHYDRATE` and the file's
   size) or downloads it (`CfHydratePlaceholder`). On a folder, it applies to
   the local files inside.
-  A file with local edits that have not been uploaded stays.
-  - "Free up space" is done once, and nothing is remembered of it. Windows takes
-    the mark off a file that is opened again. A folder's is taken off by the
-    engine before its files are freed: Windows reports any change in a folder as
-    a change of the folder, and not that it is the mark that changed, so with
-    the mark still on, each file saved in it would have what was opened since
-    freed again. Windows would also give the mark to every folder made in it or
-    moved to it. Windows does not report the top folder's own mark: each run
-    looks for it. (So a mark that an earlier version left on is acted on once
-    more after the update.) What is kept in the folder, by a mark of its own or
-    by a kept folder in it, stays. Only if the freed folder is itself in a kept
-    one do its files get the mark themselves, as Explorer gives it to them:
-    else they would be downloaded again.
+  - "Free up space": the mark is the request, and all that is kept of it. On a
+    file that is on this PC it says that it is still to be freed. On an
+    online-only one it says no more than that, as OneDrive's does, and stays:
+    Windows takes it off when the file is opened again.
+  - Each full run looks for marks, by the attributes it looks up anyway for every
+    file and folder the store knows, and frees what is marked. So it finds those
+    Windows did not report: many set at once (marking a folder in Explorer marks
+    everything in it, and the watcher can lose some), or set while the service
+    was not running. It also tries again a file that could not be freed: one in
+    use, or with changes that are not on the server yet. Such a file keeps its
+    mark, and gets the one of its folder if only that had it (`attrib +U`).
+  - A folder's mark is taken off, with those of the folders in it, once its files
+    were gone through. Not before: a service that stops midway goes on from it at
+    its next start. But no later: with the mark still on, each run would free
+    what was opened in the folder since, and Windows would give the mark to every
+    folder made in it or moved to it. Windows reports any change in a folder as a
+    change of the folder, and not that it is the mark that changed, so what
+    changes in one that is being freed is taken for no new request.
+  - Windows does not report the top folder's own mark: each run looks for it.
+  - What is kept in the folder, by a mark of its own or by a kept folder in it,
+    stays. Only if the freed folder is itself in a kept one do all its files get
+    the mark themselves, as Explorer gives it to them: else they would be
+    downloaded again.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
-  - A file that is in use while its folder is freed stays on this PC: it is not
-    tried again.
   - A file that comes to a kept folder later, from the server or moved in
     online-only, is downloaded by the next full run.
 

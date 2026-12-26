@@ -770,14 +770,19 @@ public sealed class CloudPlaceholderService
     /// as the platform's own record of the size says, and a placeholder marked
     /// in sync without its new size after an edit still has the old one.
     /// </param>
-    public bool Dehydrate(string localPath, long fileSize)
+    /// <param name="unchangedFrom">
+    /// Given, only that version is freed, and only while no program has the
+    /// file open (see <see cref="UpdateFromRemote"/>). Without it, one that is
+    /// open for reading is freed too, and downloaded again as it is read.
+    /// </param>
+    public bool Dehydrate(string localPath, long fileSize, (long Length, DateTime WriteUtc)? unchangedFrom = null)
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
             return false;
         }
 
-        return CfApi.Succeeded(UpdateFromRemote(localPath, fileSize, modifiedUtc: null));
+        return CfApi.Succeeded(UpdateFromRemote(localPath, fileSize, modifiedUtc: null, unchangedFrom: unchangedFrom));
     }
 
     /// <summary>

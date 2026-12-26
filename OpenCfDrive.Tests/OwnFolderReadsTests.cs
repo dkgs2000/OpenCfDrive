@@ -101,12 +101,16 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     private void Mark(string folder, FileAttributes mark) =>
         File.SetAttributes(At(folder), (File.GetAttributes(At(folder)) & ~Marks) | mark);
 
-    /// <summary>...and waits until that is acted on: all that was done in the drive before it was seen by then.</summary>
+    /// <summary>
+    /// ...and waits until that is acted on, to the end (it writes marks, too):
+    /// all that was done in the drive before it was seen by then.
+    /// </summary>
     private async Task MarkAndWaitAsync(string folder, FileAttributes mark)
     {
         var acted = ActedOn(folder);
         Mark(folder, mark);
         await acted.WaitAsync(Timeout);
+        await _engine!.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
     }
 
     /// <summary>When the folder is next gone through for its mark.</summary>
@@ -175,21 +179,25 @@ public sealed class OwnFolderReadsTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// "Free up space" is over once it was acted on: the folder has the mark no
-    /// more, so none that is made in it or moved there gets it from Windows, and
-    /// it can be asked for again. Its files that the server does not have stay.
+    /// "Free up space" is over for a folder once it was acted on: neither it nor
+    /// a folder in it has the mark any more, so none that is made in it or moved
+    /// there gets it from Windows, and it can be asked for again. A file the
+    /// server does not have stays, and has the mark now: it is still to be freed.
     /// </summary>
     [Fact]
     public async Task AFolderThatWasFreed_IsAsAnyOther()
     {
         var file = At(@"docs\sub\file.txt");
         File.WriteAllText(file, "file");
+        Mark(@"docs\sub", Free); // before the drive is watched: nothing tells of it
+        Mark(@"docs\sub\deep", Free);
         var engine = Start();
         await MarkAndWaitAsync("docs", Free);
         await engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
         Directory.CreateDirectory(At(@"docs\new"));
         Directory.Move(At("other"), At(@"docs\moved"));
-        Assert.DoesNotContain(new[] { At("docs"), At(@"docs\new"), At(@"docs\moved"), file }, HasOwnMark);
+        Assert.DoesNotContain(new[] { "docs", @"docs\sub", @"docs\sub\deep", @"docs\new", @"docs\moved" }.Select(At), HasOwnMark);
+        Assert.True(HasOwnMark(file));
         Assert.Equal("file", File.ReadAllText(file));
 
         await MarkAndWaitAsync("docs", Free);
