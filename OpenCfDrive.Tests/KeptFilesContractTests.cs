@@ -312,6 +312,49 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Equal("version three, longer", File.ReadAllText(file));
     }
 
+    /// <summary>
+    /// The server's version can be here before the run is done with the edit
+    /// that found it: it is put in place right after, not at the folder's next
+    /// turn, which can be half an hour later.
+    /// </summary>
+    [SkippableFact]
+    public async Task AVersionThatIsHereBeforeTheEditsOwnStepIsOver_IsPutInPlaceRightAfter()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var file = await KeepAsync(drive);
+
+        var downloading = false;
+        using var isHere = new ManualResetEventSlim();
+        drive.Engine.ActivityChanged += () =>
+        {
+            var now = drive.Engine.Activity.Downloading > 0;
+            if (downloading && !now)
+            {
+                isHere.Set();
+            }
+
+            downloading = now;
+        };
+        drive.OnLogged = message =>
+        {
+            // The edit's step goes on once its version is downloaded.
+            if (message.StartsWith("Conflict: 'docs/kept.txt'", StringComparison.Ordinal))
+            {
+                Assert.True(isHere.Wait(Timeout));
+            }
+        };
+
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/kept.txt", "the server's"u8.ToArray());
+        var applied = drive.Next("the new version is on this PC");
+        File.WriteAllText(file, "this PC's edit");
+        await applied.WaitAsync(TimeSpan.FromSeconds(20)); // sooner than the folder's next turn
+        Assert.True(isHere.IsSet);
+        Assert.Equal("the server's", File.ReadAllText(file));
+    }
+
     /// <summary>A new version that would fill the disk is not downloaded, told once, and comes once there is room.</summary>
     [SkippableFact]
     public async Task ANewVersion_ThatWouldFillTheDisk_WaitsForRoom()

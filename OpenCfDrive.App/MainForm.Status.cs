@@ -62,13 +62,13 @@ internal sealed partial class MainForm
         var (page, column) = Page();
         _statusColumn = column;
 
-        _folder.LinkClicked += (_, _) => _app.OpenFolder();
-        _openFolder.Click += (_, _) => _app.OpenFolder();
-        _syncNow.Click += async (_, _) => await _app.SyncNowAsync();
-        _start.Click += async (_, _) => await _app.StartAsync();
-        _stop.Click += async (_, _) => await _app.StopAsync();
-        _restart.Click += async (_, _) => await _app.RestartAsync();
-        _setUp.Click += (_, _) => ShowSettingsPage();
+        _folder.LinkClicked += (_, _) => Drive.OpenFolder();
+        _openFolder.Click += (_, _) => Drive.OpenFolder();
+        _syncNow.Click += async (_, _) => await Drive.SyncNowAsync();
+        _start.Click += async (_, _) => await Drive.StartAsync();
+        _stop.Click += async (_, _) => await Drive.StopAsync();
+        _restart.Click += async (_, _) => await Drive.RestartAsync();
+        _setUp.Click += (_, _) => (_setUp.Text == OpenGeneral ? _generalNav : _settingsNav).Checked = true;
         _troubleshoot.Click += (_, _) => ShowTroubleshootingPage();
         _updateNow.Click += async (_, _) => await _app.InstallUpdateAsync();
 
@@ -106,7 +106,7 @@ internal sealed partial class MainForm
         // click shows one in Explorer.
         foreach (var files in new[] { _notSynced, _conflicts, _files })
         {
-            files.List.Chosen += transfer => _app.ShowItem(transfer.Path);
+            files.List.Chosen += transfer => Drive.ShowItem(transfer.Path);
             files.Heading = Heading("");
             files.Heading.Visible = false;
         }
@@ -160,41 +160,47 @@ internal sealed partial class MainForm
         }
     }
 
+    /// <summary>Where rclone is chosen, when it is what keeps the drive from starting.</summary>
+    private const string OpenGeneral = "Open General";
+
     private void ShowStatus(DriveSnapshot snapshot)
     {
         var (health, headline, detail) = snapshot.Summary;
-        if (_busy is not null)
+        if (Drive.Doing is { } doing)
         {
-            (health, headline, detail) = (Health.Busy, _busy + "...", "One moment.");
+            (health, headline, detail) = (Health.Busy, doing + "...", "One moment.");
         }
 
         _headline.Text = headline;
         _headline.ForeColor = ColorOf(health);
         _headlineDetail.Text = detail;
 
-        var idle = _busy is null && !_app.Busy;
+        var idle = Drive.Idle;
         var setUp = snapshot.Settings.HasRemote;
 
-        // What can be done: choose a remote, fix what keeps it from starting, or start, stop and restart it.
-        _setUp.Visible = !snapshot.Running && (!setUp || health == Health.Problem);
-        _setUp.Text = setUp ? "Open Settings" : "Choose a remote";
+        // What can be done: choose a remote, fix what keeps it from starting
+        // (without rclone its service runs, but does nothing), or start, stop and restart it.
+        var stuck = snapshot.Running ? snapshot.Status?.Rclone is { Managed: true, State: "NotFound" } : setUp && health == Health.Problem;
+        _setUp.Visible = stuck || (snapshot.NotSetUp && !snapshot.Running);
+        _setUp.Text = snapshot.NotSetUp ? "Choose a remote" : snapshot.Entry.MayRun ? OpenGeneral : "Open Settings";
         _openFolder.Visible = setUp || snapshot.Running;
         _openFolder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
 
         // Sync now, for a running drive; while the server is checked, it says so.
         _syncNow.Visible = snapshot.Running;
-        _syncNow.Text = _app.Checking ? TrayApp.CheckingText : TrayApp.SyncNowText;
-        _syncNow.Enabled = idle && !_app.Checking && snapshot.CanSyncNow;
+        _syncNow.Text = Drive.Checking ? TrayApp.CheckingText : TrayApp.SyncNowText;
+        _syncNow.Enabled = idle && !Drive.Checking && snapshot.CanSyncNow;
         _start.Visible = setUp && !snapshot.Running;
-        _start.Enabled = idle && snapshot.SettingsProblem is null;
+        _start.Enabled = idle && snapshot.Entry.MayRun;
         _stop.Visible = _restart.Visible = snapshot.Running;
-        _stop.Enabled = _restart.Enabled = idle;
-        _troubleshoot.Visible = setUp && health == Health.Problem;
+        _stop.Enabled = idle;
+        _restart.Enabled = idle && snapshot.Entry.MayRun;
+        _troubleshoot.Visible = !snapshot.NotSetUp && health == Health.Problem;
 
         var root = snapshot.Status?.SyncRoot ?? snapshot.Settings.SyncRoot.Value;
         _folder.Text = root;
         _folder.LinkArea = Directory.Exists(root) ? new LinkArea(0, root.Length) : new LinkArea(0, 0);
-        _remote.Text = setUp || snapshot.Status is not null ? snapshot.Remote : "None chosen yet";
+        _remote.Text = setUp || snapshot.Status is not null ? snapshot.Remote : snapshot.NotSetUp ? "None chosen yet" : "-";
         (_storage.Text, _space.Text) = snapshot.RemoteInfo is { } info
             ? (info.Kind ?? info.Problem ?? "-", info.Problem is null ? SpaceText(info) : "-")
             : snapshot.Rclone is { Usable: true } && (setUp || snapshot.Status is not null)
@@ -225,7 +231,7 @@ internal sealed partial class MainForm
     private void ShowFiles()
     {
         // One that could not be synced is listed above, not twice.
-        var files = _transfers?.Without(_snapshot?.Status?.NotSynced ?? []) ?? TransferList.Empty;
+        var files = _transfers?.Without(Drive.Latest?.Status?.NotSynced ?? []) ?? TransferList.Empty;
         _files.Show(files.Active.Count + files.Recent.Count, "Files", list => list.ShowTransfers(files));
     }
 
@@ -312,7 +318,7 @@ internal sealed partial class MainForm
             _updateText.Text = $"OpenCfDrive {GitHubReleases.Format(status.Available!)} is ready to install. " +
                                "Installing it restarts OpenCfDrive; syncing stops for the moment it takes.";
             _updateNow.Text = "Restart and update";
-            _updateNow.Enabled = _busy is null && !_app.Busy;
+            _updateNow.Enabled = AllIdle;
         }
     }
 

@@ -4,7 +4,7 @@ using System.Text;
 namespace OpenCfDrive.Tests.TestSupport;
 
 /// <summary>
-/// Deletes as Explorer does: with the shell's own file operation, for good
+/// Deletes and moves as Explorer does: with the shell's own file operation, for good
 /// or to the Recycle Bin (which is what the Delete key does), and from another
 /// process, since the provider's own
 /// deletes raise no callbacks. Not the same as <c>rd /s</c> or
@@ -37,9 +37,21 @@ internal static class ShellDelete
                 var result = SHFileOperationW(ref operation);
                 return result != 0 ? result : operation.Aborted;
             }
+
+            public static int Move(string path, string to)
+            {
+                // FO_MOVE, with the same flags.
+                var operation = new Operation { What = 1, From = path + "\0\0", To = to + "\0\0", Flags = (ushort)(0x4 | 0x10 | 0x400) };
+                var result = SHFileOperationW(ref operation);
+                return result != 0 ? result : operation.Aborted;
+            }
         }
         "@
         $paths = $env:SHELL_DELETE -split '\|'
+        if ($env:SHELL_MOVE_TO) {
+            foreach ($path in $paths) { "$([Shell]::Move($path, $env:SHELL_MOVE_TO))" }
+            exit
+        }
         foreach ($path in $paths) { "$([Shell]::Delete($path, $env:SHELL_DELETE_TO -eq 'bin'))" }
         if ($env:SHELL_DELETE_TO -eq 'bin') {
             # What the test put there, and nothing else, is taken out of the bin again.
@@ -59,7 +71,12 @@ internal static class ShellDelete
 
     /// <param name="paths">In the drive of a test.</param>
     /// <param name="toRecycleBin">As the Delete key does. The bin is left without them.</param>
-    public static IReadOnlyList<int> Run(IReadOnlyCollection<string> paths, bool toRecycleBin)
+    public static IReadOnlyList<int> Run(IReadOnlyCollection<string> paths, bool toRecycleBin) => Run(paths, toRecycleBin, moveTo: null);
+
+    /// <summary>Into another folder, as by cut and paste, over what has the name there.</summary>
+    public static IReadOnlyList<int> Move(IReadOnlyCollection<string> paths, string to) => Run(paths, toRecycleBin: false, to);
+
+    private static IReadOnlyList<int> Run(IReadOnlyCollection<string> paths, bool toRecycleBin, string? moveTo)
     {
         var start = new ProcessStartInfo("powershell.exe")
         {
@@ -75,13 +92,14 @@ internal static class ShellDelete
 
         start.Environment["SHELL_DELETE"] = string.Join('|', paths);
         start.Environment["SHELL_DELETE_TO"] = toRecycleBin ? "bin" : string.Empty;
+        start.Environment["SHELL_MOVE_TO"] = moveTo ?? string.Empty;
         using var process = Process.Start(start)!;
         var error = process.StandardError.ReadToEndAsync();
         var text = process.StandardOutput.ReadToEndAsync();
         if (!process.WaitForExit(TimeSpan.FromSeconds(90)))
         {
             process.Kill(entireProcessTree: true);
-            Assert.Fail("The shell's delete did not finish.");
+            Assert.Fail("The shell did not finish.");
         }
 
         Assert.True(process.ExitCode == 0, error.Result);

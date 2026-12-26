@@ -1,5 +1,6 @@
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Tests.TestSupport;
 
 namespace OpenCfDrive.Tests;
 
@@ -40,7 +41,7 @@ public class LocalChangePlannerTests
 
         public bool Has(long fileId) => _items.Values.Any(item => item.FileId == fileId);
 
-        public bool IsHydrating(string localPath) => Hydrating.Contains(localPath);
+        public bool IsBeingRead(string localPath) => Hydrating.Contains(localPath);
 
         public bool IsOwnWrite(string localPath) => OwnWrites.Contains(localPath);
     }
@@ -591,6 +592,36 @@ public class LocalChangePlannerTests
         Assert.Contains("never left the drive", Assert.Single(plan.Dropped).Reason);
     }
 
+    /// <summary>
+    /// A folder on its way out of the drive: Windows says so first, then lists
+    /// its subfolders and downloads its files. However long that takes, the
+    /// delete is kept until nothing was read in it for a while.
+    /// </summary>
+    [Fact]
+    public void AFolderLeavingTheDrive_IsWaitedFor_AsLongAsItIsRead()
+    {
+        using var temp = new TempDatabase();
+        var time = new ManualTime();
+        var changes = new LocalChanges(temp.Store, time);
+        changes.Deleted(Local("docs"), "docs/", 5, isDirectory: true);
+        changes.Deleted(Local("other"), "other/", 6, isDirectory: true);
+        var drive = new Drive().Folder("docs", fileId: 5).Folder("other", fileId: 6);
+        IEnumerable<string> Waiting() => LocalChangePlanner.Plan(changes.Pending(), drive, time.GetUtcNow()).Later.Select(c => c.RemotePath!);
+
+        for (var file = 0; file < 5; file++)
+        {
+            time.Pass(LocalChangePlanner.LeaveTimeout - TimeSpan.FromSeconds(1));
+            changes.WasRead(Local($"docs/sub/{file}.txt"));
+        }
+
+        time.Pass(TimeSpan.FromSeconds(1));
+        Assert.Equal(["docs/"], Waiting());
+        Assert.Contains("'other/' never left the drive", Assert.Single(LocalChangePlanner.Plan(changes.Pending(), drive, time.GetUtcNow()).Dropped).Reason);
+
+        time.Pass(LocalChangePlanner.LeaveTimeout);
+        Assert.Empty(Waiting());
+    }
+
     [Fact]
     public void ARenameOfARename_IsOneMove()
     {
@@ -766,7 +797,8 @@ public class LocalChangePlannerTests
     /// <summary>
     /// A new folder that is moved on takes along what was moved into it, and
     /// what Windows refused (with a "!"), which is reported before, was not done.
-    /// The watcher tells of a delete at once, or ("late") when all was done.
+    /// The watcher tells of a delete at once, or ("late") when all was done;
+    /// a run can come before that ("early").
     /// </summary>
     [Theory]
     [InlineData("mv x/f N/f; mv N c/N")]
@@ -803,6 +835,19 @@ public class LocalChangePlannerTests
     [InlineData("late; mv b c/b; mv c/b/g N/g; rd c/b; mv N M")]
     [InlineData("late; mv x b/x; mv b/x/f N/f; rd b/x; mv N M")]
     [InlineData("late; mv b b2; mv b2/g N/g; rd b2; mv N c/N")]
+    [InlineData("late; mv x/f N/f; mv N c/N; md N; mk N/f; early")]
+    [InlineData("late; mv x/f N/f; mv N c/N; md N; mk N/f; mv b/g x/f; early")]
+    [InlineData("late; mv x/f N/f; mv N c/N; md N; mv b/g N/f; early; rd x")]
+    [InlineData("late; mv x/f N/f; mv N c/N; early; mk x/f; early")]
+    [InlineData("mv x/f N/f; mk x/f; late; mv N c/N; early")]
+    [InlineData("mv x/f k; mv k N/k; mk k; late; mv N c/N; early")]
+    [InlineData("mv x/f k; mv k N/k; late; mv N c/N; md N; mk N/k; early")]
+    [InlineData("!rd x/f; mv x N/x; late; mv N c/N; early")]
+    [InlineData("!rd x/f; mv x N/x; late; mv N c/N; md N; mk N/x; early")]
+    [InlineData("rd b; md b; mv x/f b/f; late; mv b c/b; md b; mk b/f; early")]
+    [InlineData("mv x/f N/f; !mv N/f b/g; early")]
+    [InlineData("mv x M; mv b x; md M/N; mv M/f M/N/f; late; mv M/N c/N; rd x")]
+    [InlineData("mv x/f N/f; late; mv N c/N; mv c/N N; early")]
     [InlineData("mv b b2; md b; mv x/f b/f; mv b c/b")]
     [InlineData("rd b; md b; mv x/f b/f; mv b c/b")]
     public void WhatWentAlongWithANewFolder_IsMoved_AndWhatWindowsRefusedIsNot(string script)
@@ -850,7 +895,7 @@ public class LocalChangePlannerTests
 
         public bool Has(long fileId) => _drive.Values.Any(node => node.Id == fileId);
 
-        public bool IsHydrating(string localPath) => false;
+        public bool IsBeingRead(string localPath) => false;
 
         public bool IsOwnWrite(string localPath) => false;
 
@@ -889,7 +934,7 @@ public class LocalChangePlannerTests
                 {
                     case "md" or "mk":
                         _drive[path] = new Node(++_ids, words[0] == "md", 1);
-                        Report(new LocalChange(0, LocalChangeKind.Changed, path));
+                        Watch(() => Report(new LocalChange(0, LocalChangeKind.Changed, path)));
                         break;
                     case "mv":
                         Move(path, At(words[2]));
@@ -911,6 +956,9 @@ public class LocalChangePlannerTests
                         break;
                     case "late":
                         _late = new Queue<Action>();
+                        break;
+                    case "early":
+                        Run(failures: 0, isEarly: true);
                         break;
                     default:
                         throw new ArgumentException(words[0]);
@@ -1139,8 +1187,10 @@ public class LocalChangePlannerTests
                 _changes,
                 folder,
                 isNameOfAnother ? null : at => _server.Where(e => LocalChanges.IsUnder(e.Key, at)).Select(e => new FileRecord { LocalPath = e.Key, RemotePath = "sent" + (e.Value.IsFolder ? "/" : ""), FileId = e.Value.Id }),
-                id => _drive.FirstOrDefault(e => e.Value.Id == id).Key,
+                WhereIs,
                 IsInNewFolder).ForEach(ReportMoved);
+
+        private string? WhereIs(long fileId) => _drive.FirstOrDefault(e => e.Value.Id == fileId).Key;
 
         private bool IsInNewFolder(string path) => _drive.TryGetValue(Path.GetDirectoryName(path)!, out var folder) && IsWatched(folder);
 
@@ -1203,11 +1253,17 @@ public class LocalChangePlannerTests
             }
         }
 
-        private void Run(double failures)
+        /// <param name="isEarly">The watcher has not told of everything yet.</param>
+        private void Run(double failures, bool isEarly = false)
         {
-            var late = _late;
-            _late = null;
-            late?.ToList().ForEach(report => report());
+            if (!isEarly)
+            {
+                var late = _late;
+                _late = null;
+                late?.ToList().ForEach(report => report());
+            }
+
+            LocalChanges.MovedWithFolders(_changes, WhereIs, IsInNewFolder).ForEach(ReportMoved);
             var plan = LocalChangePlanner.Plan(_changes.ToList(), this, Now);
             _done.Add($"run: {string.Join(", ", Steps(plan))}; uploads {string.Join(", ", plan.Uploads.Select(u => Path.GetRelativePath(Root, u.LocalPath)))}");
             plan.Dropped.ToList().ForEach(d => Complete(d.Changes));

@@ -32,6 +32,10 @@ reason, when it's missing.
 in front of it still answers with an error: folders, uploads, deletes and
 downloads that fail then put the drive offline once, with no problem per item.
 
+`ServiceStartTests` starts the built service with settings it must not make a
+drive with (another remote's folder, a file that can't be read). It stops
+before it registers the folder.
+
 The contract tests register throwaway drives under
 `%TEMP%\opencfdrive-<test>\<id>` and remove them at the end. A test run that
 crashed leaves its drives registered, and Windows now and then keeps one it was
@@ -43,15 +47,19 @@ touched.
 
 `MainFormLayoutTests` opens the app's window, unseen, for each state the drive
 can be in (not set up, up to date, syncing, offline, rclone missing, your own
-`rclone rcd`, an update ready, long names). It does so on each screen scale the
+`rclone rcd`, an update ready, long names), and with two and five drives. It does
+so on each screen scale the
 PC has, with normal and larger text, light and dark, at the size the window
 opens at and at its smallest. On every page it checks that no text is cut off, every button
 fits its words, nothing overlaps or sticks out, inputs keep room to type, cards
 have no empty rows, and the activity list keeps some lines. It also checks that
 the spacing follows the screen's scale, that text reads on its background in
 both modes, that an open window switches when Windows does, keeping what
-is typed, and that a theme chosen in Settings is saved and stays when Windows
-changes. To look at the pages yourself, set
+is typed, that a theme chosen is saved and stays when Windows
+changes, that with several drives each button is about the drive chosen, and
+that a drive is added and removed only as the user asked. A
+question to the user is answered by the test; one it does not expect fails it,
+so no dialog opens on your screen. To look at the pages yourself, set
 `OPENCFDRIVE_UI_PICTURES` to a folder before `dotnet test`. The tests then save
 a picture of each page there.
 
@@ -150,7 +158,27 @@ While it runs, a drive of yours on that remote shows the folder too.
 .\scripts\tests\E2E-Run.ps1 -Backend remote -Remote "myremote:"
 ```
 
+### Two drives at once
+
+```powershell
+.\scripts\tests\E2E-TwoDrives.ps1
+```
+
+A run of its own, with two drives in one settings file: a service for each, as
+the app starts them, each with its own rclone, and each on a server of its own
+(`rclone serve webdav`). It checks what only two drives can show:
+
+- each shows its own server's files and sends to its own server;
+- a file moved from one drive to the other changes servers;
+- while one drive's server is down, or its service was killed, the other goes on
+  as before, and the first catches up afterwards;
+- the uninstaller's command stops and unregisters both, and nothing is lost.
+
+`Test-Installer.ps1` does the last with the real installer.
+
 ## What every run does
+
+`E2E-Run.ps1`, on any server:
 
 1. Builds the solution, then starts a disposable server process and a private
    `rclone rcd --rc-serve` (the client's rclone).

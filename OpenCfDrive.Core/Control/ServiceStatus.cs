@@ -58,7 +58,18 @@ public sealed record ServiceStatus(
 /// <param name="Waiting">Local changes kept while the server cannot be reached.</param>
 /// <param name="Failing">Files whose last sync failed, and that have not synced since (Explorer marks them).</param>
 /// <param name="Conflicts">Conflict copies neither renamed nor deleted yet (Explorer marks them too).</param>
-public sealed record SyncActivity(int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0)
+/// <param name="HeldOpen">Changed files that wait for another program to close them.</param>
+/// <param name="Looking">
+/// It has just started: what was changed while it was stopped, or not sent
+/// before, is still looked for, so the numbers don't have it yet.
+/// </param>
+/// <param name="Unsent">
+/// Deletes or renames made here wait to be sent; the numbers don't have those
+/// made since the current run began.
+/// </param>
+public sealed record SyncActivity(
+    int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false,
+    bool Unsent = false)
 {
     public static SyncActivity None { get; } = new();
 

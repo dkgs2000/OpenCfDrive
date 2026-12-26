@@ -9,6 +9,7 @@ namespace OpenCfDrive.Service;
 
 public sealed class SyncWorker(
     ILogger<SyncWorker> logger,
+    EffectiveSettings settings,
     ActivityLog activity,
     IHostApplicationLifetime lifetime) : BackgroundService
 {
@@ -17,7 +18,6 @@ public sealed class SyncWorker(
     private CloudSyncEngine? _engine;
     private SqliteMetadataStore? _store;
     private ServiceControlServer? _control;
-    private EffectiveSettings? _settings;
     private SyncRootStatus? _initialized;
     private RcloneDaemon? _daemon;
     private RcloneStatus? _rcloneStatus;
@@ -30,20 +30,6 @@ public sealed class SyncWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        DriveSettings saved;
-        try
-        {
-            saved = DriveSettingsFile.Load();
-        }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
-        {
-            logger.LogWarning("Ignoring the settings file: {Message}", ex.Message);
-            saved = new DriveSettings();
-        }
-
-        // Explicit environment values win, which keeps scripted runs deterministic.
-        var settings = DriveSettingsFile.Resolve(saved);
-        _settings = settings;
         var syncRoot = settings.SyncRoot.Value;
         var remote = settings.Remote.Value;
         var rcUrl = settings.RcUrl.Value;
@@ -71,13 +57,8 @@ public sealed class SyncWorker(
         var dbPath = SyncStatePaths.DatabasePath(syncRoot);
         try
         {
-            var store = SqliteMetadataStore.Open(dbPath, SyncRootRegistrar.IsSyncRoot(syncRoot));
+            _store = SqliteMetadataStore.Open(dbPath, SyncRootRegistrar.IsSyncRoot(syncRoot), remote);
             logger.LogInformation("Using SQLite state at '{DbPath}'", dbPath);
-
-            // Which remote this folder's state belongs to (the app checks it
-            // before pointing the folder at another remote).
-            store.SetConfig("RcloneFs", remote);
-            _store = store;
         }
         catch (InvalidDataException ex)
         {
@@ -88,7 +69,7 @@ public sealed class SyncWorker(
             return;
         }
 
-        var endpoint = await ConnectRcloneAsync(settings, stoppingToken).ConfigureAwait(false);
+        var endpoint = await ConnectRcloneAsync(stoppingToken).ConfigureAwait(false);
         if (endpoint is null)
         {
             // Nothing to sync with; stay up so the app can say why.
@@ -156,15 +137,14 @@ public sealed class SyncWorker(
         }
     }
 
-    /// <summary>rclone's own log, next to the service's: %LOCALAPPDATA%\OpenCfDrive\logs\rclone.log.</summary>
-    private static string RcloneLogPath => Path.Combine(Path.GetDirectoryName(ConsoleOutput.LogPath)!, "rclone.log");
+    private string RcloneLogPath => SyncStatePaths.RcloneLogPath(settings.SyncRoot.Value);
 
     /// <summary>
     /// The rclone remote control to sync through: one the service starts and
     /// owns (the default), or the one the user runs at the configured
     /// address. Null when there is none; the status then says why.
     /// </summary>
-    private async Task<RcloneEndpoint?> ConnectRcloneAsync(EffectiveSettings settings, CancellationToken stoppingToken)
+    private async Task<RcloneEndpoint?> ConnectRcloneAsync(CancellationToken stoppingToken)
     {
         if (!settings.ManageRclone)
         {
@@ -177,7 +157,7 @@ public sealed class SyncWorker(
         if (program is null)
         {
             var why = settings.RclonePath is null
-                ? "rclone was not found: it is not on PATH and was not downloaded. Choose rclone.exe, or download it, in OpenCfDrive's Settings."
+                ? "rclone was not found: it is not on PATH and was not downloaded. Choose rclone.exe, or download it, on OpenCfDrive's General page."
                 : $"rclone was not found at '{settings.RclonePath}'.";
             logger.LogError("{Why}", why);
             _rcloneStatus = new RcloneStatus(true, "", settings.RclonePath, null, null, null, "NotFound", why, null);
@@ -255,7 +235,6 @@ public sealed class SyncWorker(
     private ServiceStatus BuildStatus()
     {
         var revision = Interlocked.Read(ref _revision);
-        var settings = _settings!;
         var items = 0;
         try
         {

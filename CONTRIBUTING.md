@@ -12,9 +12,8 @@ Open an issue with the **Bug report** form. It asks for:
   between OpenCfDrive and the server, such as a reverse proxy, a CDN or a load
   balancer;
 - what you did, what happened, and what you expected;
-- the lines of the sync service log around the problem, from
-  `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log`. Remove any names you
-  don't want public.
+- the lines of the sync service log around the problem (the app's
+  Troubleshooting page opens it). Remove any names you don't want public.
 
 Most sync problems depend on the server, so the server details matter most.
 

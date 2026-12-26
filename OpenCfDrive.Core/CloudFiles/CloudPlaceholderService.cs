@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Text;
 using OpenCfDrive.Core.Interop;
@@ -632,6 +633,21 @@ public sealed class CloudPlaceholderService
         GetAttributes(localPath, out var attributes, out var reparseTag);
         return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (reparseTag == 0 || (reparseTag & IO_REPARSE_TAG_NAME_SURROGATE) != 0);
     }
+
+    /// <summary>
+    /// The paths in a folder, at any depth, that <paramref name="include"/>
+    /// picks. Not beyond a link: what it leads to is not in the folder.
+    /// </summary>
+    internal static IEnumerable<string> ItemsIn(string folder, FileSystemEnumerable<string>.FindPredicate include) =>
+        new FileSystemEnumerable<string>(
+            folder,
+            (ref FileSystemEntry entry) => entry.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 })
+        {
+            ShouldIncludePredicate = include,
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                !entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || !IsLink(entry.ToFullPath()),
+        };
 
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
     public PlaceholderState QueryState(string localPath)

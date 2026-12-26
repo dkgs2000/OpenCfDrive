@@ -57,15 +57,18 @@ falls back to downloading the remote into a plain folder.
 
 The service is a Windows app without a console window. Its log goes to the
 console it was started from, or to redirected output, or, with neither (as
-from the Start Menu), to `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log`.
+when the app starts it), to `opencfdrive-<hash>.log` in
+`%LOCALAPPDATA%\OpenCfDrive\logs`, where the hash is that of the drive folder.
+What it has to say before it knows the drive goes to `OpenCfDrive.log` there.
 One copy runs per drive.
 
 Command-line options, used by the installer and the tests:
 
 | Program | Option | What it does |
 | --- | --- | --- |
-| `OpenCfDrive.Service.exe` | `--stop` | Ends a running copy of the same exe. |
-| `OpenCfDrive.Service.exe` | `--unregister` | Unregisters the drive, leaving a normal folder. |
+| `OpenCfDrive.Service.exe` | `--drive <folder>` | The drive to run, one of those in the settings. Not needed when there is only one. |
+| `OpenCfDrive.Service.exe` | `--stop` | Ends every running copy of the same exe. |
+| `OpenCfDrive.Service.exe` | `--unregister` | Unregisters every drive, or the one `--drive` names, leaving normal folders. |
 | `OpenCfDrive.exe` | `--background` | Starts the app without showing its window. |
 | `OpenCfDrive.exe` | `--quit` | Closes a running copy of the app. |
 | `OpenCfDrive.exe` | `--uninstall` | `--quit`, then removes the sign-in start and the downloaded rclone. |
@@ -94,6 +97,28 @@ set.
 
 The two in seconds give at most 30 days: a larger number counts as that.
 
+**Several drives.** Each has its own service, started with `--drive`, and its
+own rclone. The first is the one in the table. The others are in `MoreDrives`, a
+list with the same three settings for each; everything else counts for all of
+them. The app writes them when you add or remove a drive:
+
+```json
+"MoreDrives": [
+  { "SyncRoot": "D:\\Work", "DriveName": "Work", "Remote": "work:projects" }
+]
+```
+
+With `OPENCFDRIVE_ROOT` or `OPENCFDRIVE_REMOTE` set there is one drive, the
+first, and `MoreDrives` is ignored. A drive whose folder or remote is that of
+one before it, inside it or around it is not run (`DriveOverlap`), and stopped if
+it runs: what is moved from one to the other could be deleted. The app follows
+the file: a drive added there shows at once, stopped until you press **Start
+syncing** or start the app again, and one taken out of it is stopped. That is
+all: its folder stays registered, its database stays, and put back it goes on
+where it was. If the app isn't running, stop the service first
+(`OpenCfDrive.Service.exe --stop`): it no longer knows of the drive after that.
+**Remove drive** in the window does the rest too.
+
 `OPENCFDRIVE_SETTINGS` points both the app and the service at another
 settings file.
 
@@ -116,7 +141,7 @@ With **OpenCfDrive runs it** (the default), the service starts
   of.
 - If rclone stops on its own, the service starts it again, after 1 s, then 5,
   15 and 60 s, on the same port and with the same login.
-- Its log is `%LOCALAPPDATA%\OpenCfDrive\logs\rclone.log`.
+- Its log is `opencfdrive-<hash>-rclone.log`, next to the service's.
 
 With **I run rclone rcd myself**, the service uses the remote control at
 `RcUrl` with the login it was started with (`--rc-user`, `--rc-pass`). The app
@@ -176,10 +201,11 @@ $sw.ElapsedMilliseconds   # must be milliseconds, never ~60000
 ```
 
 To remove a drive run from source, stop the service and run it once with
-`--unregister`. That removes its Explorer entry and any online-only
-placeholders and leaves a normal folder; the folder itself, which is user
-data, is never deleted. Sign out or restart Explorer afterwards, so the drive
-disappears from the navigation pane.
+`--unregister` (and `--drive`, or it does every drive in the settings; one that
+is still running is left alone). That
+removes its Explorer entry and any online-only placeholders and leaves a normal
+folder; the folder itself, which is user data, is never deleted. Sign out or
+restart Explorer afterwards, so the drive disappears from the navigation pane.
 
 A sync root registered by an older build is upgraded in place the next time the
 service starts: registering an existing id updates its policies without

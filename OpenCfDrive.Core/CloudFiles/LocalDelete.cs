@@ -65,17 +65,8 @@ internal static class LocalDelete
 
     /// <summary>
     /// What is read-only in a folder, at any depth. Not beyond a link, which
-    /// <see cref="Directory.Delete(string, bool)"/> does not go through either:
-    /// what it leads to is not in the folder.
+    /// <see cref="Directory.Delete(string, bool)"/> does not go through either.
     /// </summary>
     private static IEnumerable<string> ReadOnlyIn(string folder) =>
-        new FileSystemEnumerable<string>(
-            folder,
-            (ref FileSystemEntry entry) => entry.ToFullPath(),
-            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 })
-        {
-            ShouldIncludePredicate = (ref FileSystemEntry entry) => entry.Attributes.HasFlag(FileAttributes.ReadOnly),
-            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-                !entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || !CloudPlaceholderService.IsLink(entry.ToFullPath()),
-        };
+        CloudPlaceholderService.ItemsIn(folder, (ref FileSystemEntry entry) => entry.Attributes.HasFlag(FileAttributes.ReadOnly));
 }

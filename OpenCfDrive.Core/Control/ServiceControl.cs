@@ -53,8 +53,7 @@ public static class ServiceControl
     };
 
     /// <summary>The drive's pipe: "opencfdrive-&lt;hash of the folder&gt;", like its state database.</summary>
-    public static string PipeName(string syncRoot) =>
-        Path.GetFileNameWithoutExtension(SyncStatePaths.DatabasePath(syncRoot));
+    public static string PipeName(string syncRoot) => SyncStatePaths.NameOf(syncRoot);
 
     /// <summary>The single-instance mutex the service holds for this drive while it runs.</summary>
     public static string InstanceMutexName(string syncRoot) => "Local\\" + PipeName(syncRoot);

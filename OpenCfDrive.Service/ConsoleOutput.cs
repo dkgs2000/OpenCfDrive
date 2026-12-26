@@ -14,14 +14,11 @@ internal static class ConsoleOutput
     private const int AttachParentProcess = -1;
     private const long MaxLogBytes = 5 * 1024 * 1024;
 
-    /// <summary>%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log</summary>
-    public static string LogPath =>
-        Path.Combine(Path.GetDirectoryName(SyncStatePaths.StateRoot)!, "logs", "OpenCfDrive.log");
-
     /// <summary>The log file the output goes to, or null when it goes to a console or stream.</summary>
     public static string? ActiveLogPath { get; private set; }
 
-    public static void Connect()
+    /// <param name="syncRoot">The drive whose log it is; null for what is said before one is known, or of all of them (OpenCfDrive.log).</param>
+    public static void Connect(string? syncRoot = null)
     {
         // Not Console.IsOutputRedirected: a Windows app started without any
         // output handle reports that as redirected, and its output is lost.
@@ -41,21 +38,22 @@ internal static class ConsoleOutput
             return;
         }
 
+        var path = syncRoot is null ? Path.Combine(SyncStatePaths.LogFolder, "OpenCfDrive.log") : SyncStatePaths.LogPath(syncRoot);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
-            if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
+            Directory.CreateDirectory(SyncStatePaths.LogFolder);
+            if (File.Exists(path) && new FileInfo(path).Length > MaxLogBytes)
             {
-                File.Delete(LogPath);
+                File.Delete(path);
             }
 
-            var writer = new StreamWriter(new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            var writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
             {
                 AutoFlush = true,
             };
             Console.SetOut(writer);
             Console.SetError(writer);
-            ActiveLogPath = LogPath;
+            ActiveLogPath = path;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
