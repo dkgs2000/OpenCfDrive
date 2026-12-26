@@ -123,6 +123,15 @@ public sealed class ItemStates : IDisposable
         }
     }
 
+    /// <summary>Whether a file is marked as not synced.</summary>
+    public bool IsFailing(string localPath)
+    {
+        lock (_gate)
+        {
+            return _failing.ContainsKey(localPath);
+        }
+    }
+
     /// <summary>A file marked as not synced: what went wrong, and when.</summary>
     public sealed record FailingItem(string LocalPath, string Problem, DateTimeOffset Time);
 

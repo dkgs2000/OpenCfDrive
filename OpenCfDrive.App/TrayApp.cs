@@ -243,16 +243,6 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
 
     public void Warn(Drive? drive, string title, string text) => ShowBalloon(title, text, ToolTipIcon.Warning, () => ShowWindow(drive, WindowPage.Status));
 
-    /// <summary>
-    /// One notification for all drives that are offline, in the place of the
-    /// last: a lost network takes them all, one after the other.
-    /// </summary>
-    public void WentOffline(Drive drive, string why)
-    {
-        var (title, text) = DriveTexts.Offline(drive, Called(drive), why, _drives.All);
-        ShowBalloon(title, text, ToolTipIcon.Warning, () => ShowWindow(drive, WindowPage.Status), tag: "offline");
-    }
-
     public void Log(string message) => CrashLog.Write(message);
 
     /// <summary>
@@ -573,8 +563,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     /// runs <paramref name="clicked"/>, or opens the window. Where Windows
     /// refuses one, the tray icon's balloon.
     /// </summary>
-    /// <param name="tag">It takes the place of the last one with this tag.</param>
-    private void ShowBalloon(string title, string text, ToolTipIcon icon, Action? clicked = null, string? tag = null)
+    private void ShowBalloon(string title, string text, ToolTipIcon icon, Action? clicked = null)
     {
         if (_exiting)
         {
@@ -582,7 +571,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
         }
 
         var onClick = clicked ?? ShowWindowOrSetUp;
-        if (_notifications.Show(title, text, () => _ui.Post(_ => onClick(), null), tag))
+        if (_notifications.Show(title, text, () => _ui.Post(_ => onClick(), null)))
         {
             return;
         }

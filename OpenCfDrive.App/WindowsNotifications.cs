@@ -61,8 +61,7 @@ internal sealed class WindowsNotifications
     }
 
     /// <summary>Shows a notification; false if Windows notifications are unavailable.</summary>
-    /// <param name="tag">It takes the place of the last one with this tag, on the screen and in the notification centre.</param>
-    public bool Show(string title, string text, Action? clicked, string? tag = null)
+    public bool Show(string title, string text, Action? clicked)
     {
         if (_notifier is null)
         {
@@ -77,11 +76,6 @@ internal sealed class WindowsNotifications
                 $"<text>{Escape(title)}</text><text>{Escape(text)}</text>" +
                 "</binding></visual></toast>");
             var toast = new ToastNotification(xml);
-            if (tag is not null)
-            {
-                toast.Tag = tag;
-            }
-
             if (clicked is not null)
             {
                 toast.Activated += (_, _) => clicked();

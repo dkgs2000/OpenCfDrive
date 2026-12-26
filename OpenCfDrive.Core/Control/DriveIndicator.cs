@@ -75,7 +75,7 @@ public static class DriveIndicators
             ServiceState.Offline => DriveIndicator.Offline,
             ServiceState.Unavailable or ServiceState.Failed => DriveIndicator.Problem,
             _ when activity.Busy => DriveIndicator.Syncing,
-            _ when activity.Failing > 0 || activity.Conflicts > 0 => DriveIndicator.Warning,
+            _ when activity.NotSynced > 0 || activity.Conflicts > 0 => DriveIndicator.Warning,
             _ => DriveIndicator.UpToDate,
         };
     }

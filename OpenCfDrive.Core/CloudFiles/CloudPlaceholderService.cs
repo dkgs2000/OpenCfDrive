@@ -6,7 +6,8 @@ using OpenCfDrive.Core.Models;
 
 namespace OpenCfDrive.Core.CloudFiles;
 
-public sealed record PlaceholderCreationResult(int Created, int Failed, IReadOnlyList<string> Errors);
+/// <param name="NotCreated">The server path of each that failed, and why.</param>
+public sealed record PlaceholderCreationResult(int Created, int Failed, IReadOnlyList<string> Errors, IReadOnlyList<(string Path, string Why)> NotCreated);
 
 /// <summary>
 /// One entry passed to CfCreatePlaceholders. <see cref="RelativeName"/> must be a
@@ -69,12 +70,13 @@ public sealed class CloudPlaceholderService
     {
         if (!CloudFilesCapability.Current.IsSupported)
         {
-            return new PlaceholderCreationResult(0, items.Count, [CloudFilesCapability.Current.Reason]);
+            return new PlaceholderCreationResult(0, items.Count, [CloudFilesCapability.Current.Reason], []);
         }
 
         var created = 0;
         var failed = 0;
         var errors = new List<string>();
+        var notCreated = new List<(string Path, string Why)>();
 
         foreach (var batch in PlanBatches(items))
         {
@@ -102,11 +104,12 @@ public sealed class CloudPlaceholderService
                 {
                     failed++;
                     errors.Add(error);
+                    notCreated.Add((entry.FileIdentity, error));
                 }
             }
         }
 
-        return new PlaceholderCreationResult(created, failed, errors);
+        return new PlaceholderCreationResult(created, failed, errors, notCreated);
     }
 
     /// <summary>

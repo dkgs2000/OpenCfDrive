@@ -180,7 +180,7 @@ internal sealed partial class MainForm
 
         // What can be done: choose a remote, fix what keeps it from starting
         // (without rclone its service runs, but does nothing), or start, stop and restart it.
-        var stuck = snapshot.Running ? snapshot.Status?.Rclone is { Managed: true, State: "NotFound" } : setUp && health == Health.Problem;
+        var stuck = snapshot.Running ? snapshot.LacksRclone : setUp && health == Health.Problem;
         _setUp.Visible = stuck || (snapshot.NotSetUp && !snapshot.Running);
         _setUp.Text = snapshot.NotSetUp ? "Choose a remote" : snapshot.Entry.MayRun ? OpenGeneral : "Open Settings";
         _openFolder.Visible = setUp || snapshot.Running;
