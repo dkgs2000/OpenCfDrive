@@ -128,7 +128,7 @@ public static partial class ProblemText
     /// <summary>Only why: what the server said, else the message itself.</summary>
     public static string Reason(string message)
     {
-        var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">");
+        var text = RequestId().Replace(message, "").Replace("\\u003c", "<").Replace("\\u003e", ">");
         var said = HtmlTitle().Match(text) is { Success: true } title
             ? title.Groups[1].Value.Trim()
             : RcloneError().Match(text) is { Success: true } error ? error.Groups[1].Value.Trim() : null;
@@ -137,7 +137,7 @@ public static partial class ProblemText
 
     public static string Summarize(string message)
     {
-        var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">").Replace("\\n", "\n").Replace("\\r", "\r");
+        var text = RequestId().Replace(message, "").Replace("\\u003c", "<").Replace("\\u003e", ">").Replace("\\n", "\n").Replace("\\r", "\r");
 
         // The part before rclone's raw answer: what failed, and for which file.
         var cut = text.IndexOfAny(['{', '\n']);
@@ -165,6 +165,11 @@ public static partial class ProblemText
     // rclone's remote control wrapping the server's answer: ": operations/copyfile failed (500)".
     [GeneratedRegex(@":\s*[a-z]+/[a-z]+ failed \(\d{3}\)")]
     private static partial Regex RcWrapper();
+
+    // What the server calls the request (S3: ", RequestID: 4442587FB7D0A2F9, HostID: vPnk…"):
+    // another at each try, which would make the same failure a new one each time.
+    [GeneratedRegex(@",?\s*\b(request|host)[ -]?id:\s*[^,""\\\s<]*", RegexOptions.IgnoreCase)]
+    private static partial Regex RequestId();
 
     // A quoted Windows path: shown by its last part, the file or folder name.
     [GeneratedRegex(@"'([A-Za-z]:\\[^']+)'")]

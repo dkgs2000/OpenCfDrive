@@ -140,6 +140,9 @@ internal sealed record DriveSnapshot(
                                  Status is { State: ServiceState.Unavailable or ServiceState.Failed } or
                                      { Rclone: { Managed: true, State: nameof(RcloneDaemonState.NotStarting) } });
 
+    /// <summary>It has no rclone that can be started: with a new one it is to be started again.</summary>
+    public bool LacksRclone => Running && Status?.Rclone is { Managed: true, State: "NotFound" or nameof(RcloneDaemonState.NotStarting) };
+
     /// <summary>What the notification area icon shows.</summary>
     public DriveIndicator Indicator =>
         DriveIndicators.Of(Summary.Health == Health.Problem, Running, Settings.HasRemote, Status);

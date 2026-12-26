@@ -34,6 +34,9 @@ public sealed class ProblemsTests
     [Theory]
     [InlineData(TooLarge, "The server answered 413 Payload Too Large.")]
     [InlineData("The file is open in another program.", "The file is open in another program.")]
+    [InlineData(
+        """operations/copyfile failed (500): {"error": "operation error S3: PutObject, https response error StatusCode: 403, RequestID: 4442587FB7D0A2F9, HostID: vPnk/0a+Bc==, api error AccessDenied: Access Denied", "status": 500}""",
+        "The server answered operation error S3: PutObject, https response error StatusCode: 403, api error AccessDenied: Access Denied.")]
     public void Reason_IsWhyAlone(string message, string expected) => Assert.Equal(expected, ProblemText.Reason(message));
 
     [Fact]
