@@ -8,6 +8,7 @@ when something goes wrong. The [README](../README.md) has the short version.
 - [Connecting your remote](#connecting-your-remote)
 - [The app](#the-app)
 - [Settings](#settings)
+- [Several drives](#several-drives)
 - [How syncing works](#how-syncing-works)
 - [Offline](#offline)
 - [Conflicts](#conflicts)
@@ -54,10 +55,10 @@ running them. Choose **More info → Run anyway**.
 
 OpenCfDrive looks for rclone in this order and uses the first one it finds:
 
-1. the `rclone.exe` chosen in Settings;
+1. the `rclone.exe` chosen on the General page;
 2. the one on `PATH`, for example after `winget install Rclone.Rclone`;
 3. a copy it downloaded from rclone.org when you pressed **Download rclone
-   from rclone.org** in Settings. The download is checked against the
+   from rclone.org** on the General page. The download is checked against the
    release's published SHA-256 checksums and saved in
    `%LOCALAPPDATA%\OpenCfDrive\rclone`.
 
@@ -87,6 +88,9 @@ the app, press **Refresh list**.
 Press **Save**. The sync service starts rclone, then the drive. The drive
 appears in Explorer's navigation pane, at `%USERPROFILE%\OpenCfDrive` unless you
 chose another folder.
+
+For a second remote, or another folder of this one, add another drive: see
+[Several drives](#several-drives).
 
 ### Using an rclone you run yourself
 
@@ -142,7 +146,7 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 - **Closing the window** only hides it. **Exit** in the icon's menu closes the
   app, and syncing carries on in the background.
 - The installed app **starts when you sign in** to Windows. You can turn that
-  off in Settings.
+  off on the General page.
 - **If the sync service crashes,** the app starts it again at once and tells
   you. After three such restarts within an hour it leaves the service stopped
   and tells you; start it again from the menu. A service you stop, or that
@@ -158,22 +162,23 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   Click the notification to open the app, whose Recent activity has the
   details.
 
-The window has four pages, listed on its left. The drive's state icon and
-remote sit at the top of the list. The window opens as big as its pages need
+The window's pages are listed on its left. The drive's state icon, name and
+remote sit at the top of the list, above **Add a drive** (see
+[Several drives](#several-drives)). The window opens as big as its pages need
 on the screen where you clicked the icon. You can make it smaller: text wraps
 and pages scroll. The window, the icon's menu and its flyout are light or dark as
 Windows' app mode is (**Settings → Personalization → Colors**, on Windows 11),
 and switch as soon as you change it. To keep them always light or always dark,
-choose **Theme** in Settings. Windows 10 has no dark mode for them.
+choose **Theme** on the General page. Windows 10 has no dark mode for them.
 
 **Status** shows:
 
 - **How the drive is doing,** with the icon's picture, a sentence on what
   it's doing, and buttons to open the drive folder, to check the server at
   once (**Sync now**, described below), and to start, stop or
-  restart syncing. Before a remote is chosen, or when rclone can't be found,
-  a button takes you to Settings; when something is wrong, another takes you
-  to Troubleshooting. An update ready to install shows above it.
+  restart syncing. Before a remote is chosen, a button takes you to Settings,
+  and when rclone can't be found, to General; when something is wrong, another
+  takes you to Troubleshooting. An update ready to install shows above it.
 - **Not synced,** while there are any: the files and folders that couldn't be
   synced, what went wrong, and when each is tried again.
 - **Conflicts,** while there are any: the [conflict copies](#conflicts) you
@@ -204,8 +209,9 @@ drive goes offline and a notification says why, also when it was offline
 already: pressing **Sync now** then tries the server again at once. If the
 check itself couldn't finish, a message says so.
 
-**Settings** holds the settings below. Changes take effect when you press
-**Save**; **Discard changes** puts back what's saved.
+**Settings** holds the drive's remote, folder and name. Changes take effect when
+you press **Save**; **Discard changes** puts back what's saved. Below them you
+can [remove the drive](#several-drives).
 
 **Troubleshooting** shows:
 
@@ -217,6 +223,10 @@ check itself couldn't finish, a message says so.
 - **Logs and settings:** where the service's log, rclone's log and the
   settings file are, with buttons to open them.
 - **Report a problem,** which opens a new issue on GitHub.
+
+**General** holds the app's own settings, and how rclone runs. The app's own
+(starting at sign-in, new versions, the theme) take effect as you choose them.
+How rclone runs takes effect when you press **Save**, which restarts syncing.
 
 **About** shows:
 
@@ -230,11 +240,18 @@ check itself couldn't finish, a message says so.
 
 ## Settings
 
+On the **Settings** page:
+
 | Setting | What it does |
 | --- | --- |
 | Drive folder | Where the drive lives: a normal folder, not one inside OneDrive or another synced folder. Default: `%USERPROFILE%\OpenCfDrive`. |
 | Name | The drive's name in Explorer's navigation pane. Leave it empty for the default: **OpenCfDrive**, or **OpenCfDrive - *folder name*** for a folder with another name. Changing it restarts the sync service, which renames the drive in place. A name can't start with `@`, because Windows refuses it. |
 | rclone remote | The remote to show, such as `myremote:` or `myremote:backup`. |
+
+On the **General** page:
+
+| Setting | What it does |
+| --- | --- |
 | rclone | **OpenCfDrive runs it** (the default), or **I run rclone rcd myself** at the address you give. |
 | rclone program | A specific `rclone.exe`. Leave it empty to use the one on `PATH`, or else the downloaded copy. |
 | rclone config file | A specific `rclone.conf`. Leave it empty for rclone's own default (`rclone config file` tells you where that is). |
@@ -249,10 +266,80 @@ set.
 
 **Changing the drive folder or the remote.** A drive folder belongs to one
 remote, because its placeholders describe that remote's files. So the app only
-moves the drive to a folder that is new or empty, or that was this remote's
-drive before. To switch to another remote you also need such a folder. The old
-folder is unregistered and stays as a normal folder with the files you'd
-already downloaded.
+moves the drive to a folder that is new or empty, and to switch to another
+remote you also need such a folder. The old folder is unregistered and stays as
+a normal folder with the files you'd already downloaded. The app asks first, and
+says how many changes there aren't synced yet: edited and new files stay in the
+old folder, but a delete or rename that wasn't sent yet is dropped. To use the
+old folder for a drive again, empty it first.
+
+If the settings name another remote than the one the folder belongs to (after
+editing them by hand, for example), nothing is synced and the app says so: files
+that the other remote doesn't have would be deleted here. Choose the folder's
+own remote again, or a new, empty folder. A remote has to keep its name in
+rclone's config while a drive uses it.
+
+**If the settings can't be read,** no drive is started, and the app doesn't
+save over the file. Correct it and choose **Start syncing**, or delete it and
+set up each drive again with the same remote and folder, the first on the
+Settings page and the others with **Add a drive**: it then goes on where it was.
+
+## Several drives
+
+You can have a drive for each of your remotes, or for several folders of one.
+Each has its own folder and entry in Explorer, and syncs on its own: if one
+server is down, the other drives go on. How rclone runs, updates, the theme and
+starting at sign-in are the same for all of them.
+
+**To add one,** choose **Add a drive** on the left of the window, and a remote.
+A folder and a name are suggested; change them if you like, and press **Add
+drive**. The drives you have aren't touched. Before that nothing is saved, and
+what you typed stays there while you look at another page. The first drive keeps
+its name, **OpenCfDrive**, until you give it another on its Settings page.
+
+**Two drives can't share files.** What you move from one drive to another is
+uploaded to the second and deleted from the first; if both show the same files,
+it's deleted where it was just put. So a drive is refused if its folder or its
+remote is another drive's, or inside it or around it: `nas:` and `nas:work`, for
+example. OpenCfDrive can't tell that **two rclone remotes with different names**
+lead to the same place, such as two for one server, or a `crypt` or `alias`
+remote over another. Take care not to use those for two drives. Two drives can't
+have the same name either.
+
+**Sign in once for each drive** where the service allows only one use of a
+sign-in at a time, as Box and Jottacloud do: make an rclone remote for each, with
+`rclone config`, rather than two drives on folders of one remote. Otherwise the
+drives can sign each other out.
+
+With several drives:
+
+- **The window** lists them on its left, each with its state and remote. Status,
+  Settings and Troubleshooting are about the one you choose there; General and
+  About are about the app.
+- **The icon** shows the worst state of any. Point at it to see how each drive is
+  doing, the worst first, as many as fit; a click on it lists them all.
+- **A click on the icon** shows the files of the drive that needs you first, or
+  else the first one. Choose another at the top.
+- **The icon's menu** has a line for each drive, which leads to what you can do
+  with it.
+- **Notifications** say which drive they are about.
+
+**Moving files between two drives** works as between two disks: online-only
+files are downloaded first, then everything is uploaded to the other drive. The
+first server deletes the files right away, so until they are uploaded this PC
+has the only copy. For big or important files, copy them instead, and delete the
+originals once the other drive shows them as synced.
+
+**To remove a drive,** press **Remove drive** on its Settings page. The app
+first says what becomes of its files, and how many changes aren't synced yet, or
+that it can't tell because the drive is stopped. Then the drive stops and
+disappears from Explorer. Nothing is deleted on the server or in rclone's
+config. The folder stays as a normal folder with the files you'd downloaded and
+those not uploaded yet; the online-only ones are only on the server then. Empty
+the folder to use it for a drive again. If the drive is on a disk that isn't
+plugged in, plug it in first: its online-only files can't be removed otherwise,
+and can't be opened later. If the disk is gone for good, remove the drive all
+the same.
 
 ## How syncing works
 
@@ -402,9 +489,9 @@ Uninstall from **Settings → Apps**. That:
 
 - closes the app and stops the sync service and rclone;
 - removes the sign-in start and the rclone that OpenCfDrive downloaded;
-- unregisters the drive, which removes it from Explorer.
+- unregisters every drive, which removes it from Explorer.
 
-The drive folder stays as a normal folder with everything you'd downloaded.
+A drive's folder stays as a normal folder with everything you'd downloaded.
 Your settings and the sync state in `%LOCALAPPDATA%\OpenCfDrive` stay too.
 Sign out or restart Explorer if the drive's entry stays in the navigation pane.
 
@@ -414,12 +501,12 @@ Upgrading keeps the drive's registration and your settings.
 
 | What | Where |
 | --- | --- |
-| The drive | `%USERPROFILE%\OpenCfDrive`, or the folder you chose |
+| A drive | `%USERPROFILE%\OpenCfDrive`, or the folder you chose |
 | The app | `%LOCALAPPDATA%\Programs\OpenCfDrive` |
-| Settings | `%LOCALAPPDATA%\OpenCfDrive\settings.json` |
+| Settings, with every drive's | `%LOCALAPPDATA%\OpenCfDrive\settings.json` |
 | Sync state (one database per drive) | `%LOCALAPPDATA%\OpenCfDrive\state\opencfdrive-<hash>.db` |
-| Sync service log | `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.log` |
-| rclone's log | `%LOCALAPPDATA%\OpenCfDrive\logs\rclone.log` |
+| Sync service log | `%LOCALAPPDATA%\OpenCfDrive\logs\opencfdrive-<hash>.log` (**Troubleshooting** opens it) |
+| rclone's log | `%LOCALAPPDATA%\OpenCfDrive\logs\opencfdrive-<hash>-rclone.log` |
 | App error log | `%LOCALAPPDATA%\OpenCfDrive\logs\OpenCfDrive.App.log` |
 | Downloaded rclone | `%LOCALAPPDATA%\OpenCfDrive\rclone` |
 | Downloaded updates | `%LOCALAPPDATA%\OpenCfDrive\updates` |

@@ -33,6 +33,15 @@ internal static class CfApi
         uint infoBufferLength,
         out uint returnedLength);
 
+    /// <summary>The same with infoClass 2 = CF_SYNC_ROOT_INFO_PROVIDER.</summary>
+    [DllImport("cldapi.dll", EntryPoint = "CfGetSyncRootInfoByPath", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    internal static extern int CfGetSyncRootProviderInfoByPath(
+        string filePath,
+        uint infoClass,
+        out CF_SYNC_ROOT_PROVIDER_INFO infoBuffer,
+        uint infoBufferLength,
+        out uint returnedLength);
+
     [DllImport("cldapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     internal static extern int CfConnectSyncRoot(
         string syncRootPath,
@@ -178,6 +187,18 @@ internal struct CF_PLATFORM_INFO
 internal struct CF_CONNECTION_KEY
 {
     public long Internal;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal struct CF_SYNC_ROOT_PROVIDER_INFO
+{
+    public uint ProviderStatus;
+
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+    public string ProviderName;
+
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+    public string ProviderVersion;
 }
 
 [StructLayout(LayoutKind.Sequential)]

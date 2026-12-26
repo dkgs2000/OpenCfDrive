@@ -4,7 +4,7 @@ using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.App;
 
-/// <summary>Starts and stops the sync service (OpenCfDrive.Service.exe) for the configured drive.</summary>
+/// <summary>Starts and stops a drive's sync service (OpenCfDrive.Service.exe).</summary>
 internal static class SyncService
 {
     private const string ExeName = "OpenCfDrive.Service.exe";
@@ -60,7 +60,7 @@ internal static class SyncService
         Process process;
         try
         {
-            process = Process.Start(new ProcessStartInfo(exe)
+            process = Process.Start(new ProcessStartInfo(exe, ["--drive", syncRoot])
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,

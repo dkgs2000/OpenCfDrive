@@ -27,6 +27,8 @@
   <ItemGroup>
     <ProjectReference Include="..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
     <ProjectReference Include="..\OpenCfDrive.App\OpenCfDrive.App.csproj" />
+    <!-- Only built, for the tests that start it (ServiceStartTests). -->
+    <ProjectReference Include="..\OpenCfDrive.Service\OpenCfDrive.Service.csproj" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
 </Project>

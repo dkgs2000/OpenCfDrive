@@ -69,7 +69,8 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
     private int _seen;
 
     /// <summary>The notification to show for this status, or null.</summary>
-    public ProblemNotice? Next(ServiceStatus? status)
+    /// <param name="who">What its title calls the drive.</param>
+    public ProblemNotice? Next(ServiceStatus? status, string who = "OpenCfDrive")
     {
         if (status is null)
         {
@@ -109,11 +110,11 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
         return fresh.Count switch
         {
             0 => null,
-            1 => new ProblemNotice(conflicts == 1 ? "OpenCfDrive found a conflict" : "OpenCfDrive couldn't sync", fresh[0]),
+            1 => new ProblemNotice(conflicts == 1 ? $"{who} found a conflict" : $"{who} couldn't sync", fresh[0]),
             _ => new ProblemNotice(
-                conflicts == fresh.Count ? $"OpenCfDrive found {conflicts} conflicts"
-                    : conflicts > 0 ? $"OpenCfDrive had {fresh.Count} problems"
-                    : $"OpenCfDrive couldn't sync {fresh.Count} items",
+                conflicts == fresh.Count ? $"{who} found {conflicts} conflicts"
+                    : conflicts > 0 ? $"{who} had {fresh.Count} problems"
+                    : $"{who} couldn't sync {fresh.Count} items",
                 $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
         };
     }

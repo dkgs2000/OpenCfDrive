@@ -270,6 +270,8 @@ internal static class Theme
     public const string InfoGlyph = "";
     public const string RepairGlyph = "";
 
+    public const string GeneralGlyph = "\uE771";
+    public const string AddGlyph = "\uE710";
     public const string FolderGlyph = "\uE838";
     public const string PlayGlyph = "\uE768";
     public const string StopGlyph = "\uE71A";
@@ -308,6 +310,22 @@ internal static class Theme
         ForeColor = Subtle,
         Margin = new Padding(0, 2, 0, 8),
         UseMnemonic = false,
+    };
+
+    /// <summary>A note with nothing to say takes no room.</summary>
+    public static void ShowOnlyWithText(Label label)
+    {
+        label.Visible = label.Text.Length > 0;
+        label.TextChanged += (_, _) => label.Visible = label.Text.Length > 0;
+    }
+
+    /// <summary>A field to type in, as wide as its column.</summary>
+    public static TextBox Input(string name, string? placeholder = null) => new()
+    {
+        Anchor = AnchorStyles.Left | AnchorStyles.Right,
+        AccessibleName = name,
+        PlaceholderText = placeholder ?? "",
+        Margin = new Padding(0, 4, 8, 4),
     };
 
     /// <summary>A field's caption, in the first column of a card.</summary>

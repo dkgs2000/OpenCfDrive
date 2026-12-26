@@ -1121,7 +1121,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await settled.Task.WaitAsync(Timeout);
         Assert.Empty(drive.Engine.Conflicts());
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
-        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
+        Assert.Equal(new SyncActivity(), drive.Engine.Activity with { Unsent = false }); // the watcher may tell of the delete only now
     }
 
     /// <summary>
@@ -1465,6 +1465,30 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// What was changed before the start counts as soon as it is known, not
+    /// only once it is sent, which may take hours.
+    /// </summary>
+    [SkippableFact]
+    public async Task AChangeFromBeforeTheStart_IsCounted_WhileItIsSent()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+
+        var held = server.HoldUploadOf("before.txt");
+        var started = drive.StartAsync(connected: () => File.WriteAllText(drive.PathOf("before.txt"), "from before the start"));
+        await held.WaitAsync(Timeout);
+        Assert.Equal((1, false), (drive.Engine.Activity.Sending, drive.Engine.Activity.Looking));
+
+        server.ReleaseUploadOf("before.txt");
+        await started;
+        Assert.Equal((0, false), (drive.Engine.Activity.Sending, drive.Engine.Activity.Looking));
+    }
+
+    /// <summary>
     /// A file that another program holds open waits for it: no problem is
     /// told, nothing is asked of the server meanwhile, and it is sent once it
     /// is closed, even if nothing is written to it then.
@@ -1478,7 +1502,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         using var server = new TamperingServer(env.WebDavUrl);
         await AddRemoteAsync(env.RcUrl, "probe", server.Url);
         await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
-        await drive.StartAsync();
+        await drive.StartAsync(connected: () => Assert.True(drive.Engine.Activity.Looking)); // nothing is counted yet
+        Assert.False(drive.Engine.Activity.Looking);
 
         var waits = drive.Next("'open.txt' is open in another program");
         using (var held = new FileStream(drive.PathOf("open.txt"), FileMode.Create, FileAccess.ReadWrite, FileShare.Read))
@@ -1487,6 +1512,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             held.Flush(flushToDisk: true);
             await waits.WaitAsync(Timeout);
             Assert.Equal(TransferState.Waiting, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
+            Assert.Equal(1, drive.Engine.Activity.HeldOpen);
 
             var lookups = server.Lookups("/open.txt");
             await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
@@ -1499,6 +1525,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
         await sent.WaitAsync(Timeout);
         Assert.Equal("held open", RcloneTestEnvironment.GetFile(env.WebDavUrl, "open.txt"));
+        Assert.Equal(0, drive.Engine.Activity.HeldOpen);
         Assert.Empty(drive.Problems);
         Assert.Equal(TransferState.Done, Assert.Single((await drive.Engine.GetTransfersAsync()).Recent).State);
     }

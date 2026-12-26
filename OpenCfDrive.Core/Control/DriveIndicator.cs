@@ -30,6 +30,23 @@ public enum DriveIndicator
 
 public static class DriveIndicators
 {
+    /// <summary>The worst first.</summary>
+    private static readonly DriveIndicator[] ByWeight =
+    [
+        DriveIndicator.Problem, DriveIndicator.Warning, DriveIndicator.Offline, DriveIndicator.Syncing,
+        DriveIndicator.Paused, DriveIndicator.UpToDate, DriveIndicator.NotSetUp,
+    ];
+
+    /// <summary>
+    /// How bad it is, 0 the worst: of several drives, the one icon shows the
+    /// worst state, so that the plain one still says that everything is synced.
+    /// </summary>
+    public static int Rank(DriveIndicator indicator) => Array.IndexOf(ByWeight, indicator);
+
+    /// <summary>The user should look at the drive.</summary>
+    public static bool NeedsAttention(DriveIndicator indicator) =>
+        indicator is DriveIndicator.Problem or DriveIndicator.Warning or DriveIndicator.Offline;
+
     /// <param name="problem">The app sees a problem that stops the drive syncing.</param>
     /// <param name="running">The sync service runs.</param>
     /// <param name="setUp">A remote is chosen.</param>

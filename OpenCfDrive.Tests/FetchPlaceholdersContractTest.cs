@@ -38,19 +38,22 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         void Add(string directory, PlaceholderEntry entry) =>
             pending.AddOrUpdate(directory, _ => [entry], (_, list) => { lock (list) { list.Add(entry); } return list; });
 
-        Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
+        // Explorer may list the drive by itself as soon as it is there: it waits
+        // for what the server has, too.
+        var filled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<SyncRootConnection.DirectoryListing?> ListDirectory(string directory, string localDirectory, CancellationToken cancellationToken)
         {
+            await filled.Task.WaitAsync(cancellationToken);
             calls.Enqueue(directory);
             if (!pending.TryRemove(directory, out var list))
             {
-                return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing([]));
+                return new SyncRootConnection.DirectoryListing([]);
             }
 
             lock (list)
             {
-                return Task.FromResult<SyncRootConnection.DirectoryListing?>(
-                    new SyncRootConnection.DirectoryListing(list.ToList()));
+                return new SyncRootConnection.DirectoryListing(list.ToList());
             }
         }
 
@@ -75,6 +78,7 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             var now = DateTimeOffset.UtcNow;
             Add("", new PlaceholderEntry("first.txt", false, 5, now, "first.txt"));
             Add("", new PlaceholderEntry("docs", true, 0, now, "docs/"));
+            filled.SetResult();
 
             var first = Enumerate(syncRoot);
             Assert.Contains("first.txt", first);
@@ -365,10 +369,22 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
             $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
         using var folder = new SlowFolder(this);
 
+        var above = Path.GetDirectoryName(folder.SyncRoot)!;
+        var ending = new ConcurrentQueue<(string Path, bool Counts)>();
+        folder.Connection.ReadEnding += path => ending.Enqueue((path, folder.Connection.IsBeingRead(above)));
+
+        // While Windows waits, the folder and those above it are being read.
+        // Not checked before: Explorer may open a new drive's folder at once.
         var opened = await folder.OpenAndCheckAsync();
         await folder.ListingGetsFiveMinutesAsync();
+        Assert.True(folder.Connection.IsBeingRead(folder.SyncRoot));
+        Assert.True(folder.Connection.IsBeingRead(above));
+        Assert.False(folder.Connection.IsBeingRead(folder.SyncRoot + "2"));
+        Assert.Empty(ending);
         folder.Answer("photo-1.jpg", "photo-2.jpg");
         var names = await opened.WaitAsync(Wait);
+        Assert.NotEmpty(ending);
+        Assert.All(ending, end => Assert.Equal((folder.SyncRoot, true), end));
 
         Assert.NotNull(names);
         Assert.Contains("photo-1.jpg", names);

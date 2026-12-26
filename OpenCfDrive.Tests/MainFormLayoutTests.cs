@@ -20,7 +20,7 @@ namespace OpenCfDrive.Tests;
 /// OPENCFDRIVE_UI_PICTURES set to a folder, it also saves a picture of each
 /// page, for a person to look at.
 /// </summary>
-public sealed class MainFormLayoutTests
+public sealed partial class MainFormLayoutTests
 {
     private static readonly string? Pictures = Environment.GetEnvironmentVariable("OPENCFDRIVE_UI_PICTURES");
 
@@ -65,7 +65,7 @@ public sealed class MainFormLayoutTests
                 form.Font = new Font(form.Font.FontFamily, form.Font.SizeInPoints * 4 / 3);
             }
 
-            form.ShowSnapshot(app.Latest!);
+            form.ShowDrive(app.Drives[0]);
             form.ShowUpdate(app.UpdateStatus);
             form.ShowTransfers(state is "not set up" or "rclone not found" ? null : state == "offline" ? TransferList.Empty : Samples.Transfers());
             form.Show();
@@ -135,7 +135,7 @@ public sealed class MainFormLayoutTests
             var app = Samples.App("up to date");
             using var form = new MainForm(app) { Opacity = 0 };
             form.PlaceOn(screen);
-            form.ShowSnapshot(app.Latest!);
+            form.ShowDrive(app.Drives[0]);
             form.Show();
             Application.DoEvents();
 
@@ -165,7 +165,7 @@ public sealed class MainFormLayoutTests
             var app = Samples.App("up to date");
             using var form = new MainForm(app) { Opacity = 0 };
             form.PlaceOn(screen);
-            form.ShowSnapshot(app.Latest!);
+            form.ShowDrive(app.Drives[0]);
             form.Show();
             Application.DoEvents();
 
@@ -190,7 +190,7 @@ public sealed class MainFormLayoutTests
         {
             using var form = new MainForm(app) { Opacity = 0 };
             form.PlaceOn(Screen.PrimaryScreen!);
-            form.ShowSnapshot(app.Latest!);
+            form.ShowDrive(app.Drives[0]);
             form.Show();
             Application.DoEvents();
             var button = Descendants(form).OfType<Button>().Single(b => b.Text is "Sync now" or "Checking the server...");
@@ -206,7 +206,7 @@ public sealed class MainFormLayoutTests
         // Still starting: it looks at the server by itself as soon as it has.
         var running = Samples.App("up to date");
         var starting = running.Latest! with { Status = running.Latest!.Status! with { State = ServiceState.Starting } };
-        Assert.Equal((true, false, "Sync now"), SyncNow(new FakeApp(starting, running.UpdateStatus)));
+        Assert.Equal((true, false, "Sync now"), SyncNow(new FakeApp(starting)));
     });
 
     /// <summary>
@@ -219,7 +219,7 @@ public sealed class MainFormLayoutTests
         var app = Samples.App("rclone stopped");
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(app.Latest!);
+        form.ShowDrive(app.Drives[0]);
         form.Show();
         Application.DoEvents();
 
@@ -248,8 +248,8 @@ public sealed class MainFormLayoutTests
         foreach (var screen in Scales())
         {
             var app = Samples.App(state);
-            using var menu = new TrayMenu { Opacity = 0, AutoClose = false };
-            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            using var menu = new TrayMenu(app) { Opacity = 0, AutoClose = false };
+            menu.Follow();
             menu.Show(new Point(screen.WorkingArea.Left + 50, screen.WorkingArea.Top + 50));
             Application.DoEvents();
 
@@ -313,7 +313,7 @@ public sealed class MainFormLayoutTests
         {
             var app = Samples.App(state);
             using var flyout = new TrayFlyout(app) { Opacity = 0 };
-            flyout.ShowSnapshot(app.Latest!);
+            flyout.ShowDrive(app.Drives[0]);
             flyout.ShowTransfers(state == "not set up" ? null : state == "offline" ? TransferList.Empty : Samples.Transfers());
             flyout.PlaceNear(new Point(screen.WorkingArea.Right - 100, screen.WorkingArea.Top + 5));
             flyout.Show();
@@ -450,7 +450,7 @@ public sealed class MainFormLayoutTests
     {
         var app = Samples.App("files not synced");
         using var flyout = new TrayFlyout(app) { Opacity = 0 };
-        flyout.ShowSnapshot(app.Latest!);
+        flyout.ShowDrive(app.Drives[0]);
         flyout.ShowTransfers(Samples.Transfers());
         flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
         flyout.Show();
@@ -476,13 +476,13 @@ public sealed class MainFormLayoutTests
         Assert.Equal(2, flyout.List.DescriptionLines(row.Transfer));
 
         // A service from before does not say which: the header does not send below.
-        flyout.ShowSnapshot(app.Latest! with { Status = app.Latest!.Status! with { NotSynced = null } });
+        app.Now(app.Latest! with { Status = app.Latest!.Status! with { NotSynced = null } }, flyout.ShowDrive);
         Assert.DoesNotContain(TrayFlyout.SeeBelow, flyout.AccessibleName, StringComparison.Ordinal);
         Assert.DoesNotContain(flyout.List.Rows, r => r.Heading == "Not synced");
 
         // Once they sync, they are no longer listed.
         var synced = app.Latest! with { Status = app.Latest!.Status! with { Activity = SyncActivity.None, NotSynced = [] } };
-        flyout.ShowSnapshot(synced);
+        app.Now(synced, flyout.ShowDrive);
         Assert.Equal(["In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
     });
 
@@ -500,7 +500,7 @@ public sealed class MainFormLayoutTests
             var app = Samples.App(state);
             using var form = new MainForm(app) { Opacity = 0 };
             form.PlaceOn(Screen.PrimaryScreen!);
-            form.ShowSnapshot(app.Latest!);
+            form.ShowDrive(app.Drives[0]);
             form.Show();
             Application.DoEvents();
             var list = Descendants(form).OfType<TransferListBox>().Single(l => l.AccessibleName == "Files not synced");
@@ -533,7 +533,7 @@ public sealed class MainFormLayoutTests
         var app = Samples.App("syncing");
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(app.Latest!);
+        form.ShowDrive(app.Drives[0]);
         Assert.False(form.ShowsFiles);
         form.Show();
         Application.DoEvents();
@@ -562,7 +562,7 @@ public sealed class MainFormLayoutTests
         Assert.Equal(height, list.Height);
         form.ShowTransfers(transfers);
 
-        form.ShowSnapshot(Samples.App("files not synced").Latest!);
+        app.Now(Samples.App("files not synced").Latest!, form.ShowDrive);
         Assert.DoesNotContain(list.Rows, r => r.Transfer.Path == "Backups/backup.zip");
         Assert.Equal(before - 1, list.Rows.Count());
 
@@ -596,7 +596,8 @@ public sealed class MainFormLayoutTests
         Assert.Equal((Health.Busy, "1 conflict", "1 conflict to settle. See below what to do."), one.Summary);
 
         using var flyout = new TrayFlyout(app) { Opacity = 0 };
-        flyout.ShowSnapshot(app.Latest);
+        var latest = app.Latest;
+        flyout.ShowDrive(app.Drives[0]);
         flyout.ShowTransfers(Samples.Transfers());
         flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
         flyout.Show();
@@ -611,14 +612,14 @@ public sealed class MainFormLayoutTests
         // With files not synced, after those; settled, no more.
         var both = Samples.App("files not synced and conflicts").Latest!;
         Assert.Equal("7 files not synced, 4 conflicts", both.Summary.Headline);
-        flyout.ShowSnapshot(both);
+        app.Now(both, flyout.ShowDrive);
         Assert.Equal(["Not synced", "Conflicts", "In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
-        flyout.ShowSnapshot(app.Latest with { Status = app.Latest.Status with { Activity = SyncActivity.None, Conflicts = [] } });
+        app.Now(latest with { Status = latest.Status! with { Activity = SyncActivity.None, Conflicts = [] } }, flyout.ShowDrive);
         Assert.Equal(["In progress", "Recent"], flyout.List.Rows.Select(r => r.Heading).OfType<string>());
 
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(both);
+        app.Now(both, form.ShowDrive);
         form.Show();
         Application.DoEvents();
         TransferListBox List(string name) => Descendants(form).OfType<TransferListBox>().Single(l => l.AccessibleName == name);
@@ -628,7 +629,7 @@ public sealed class MainFormLayoutTests
         Assert.All(List("Conflicts").Rows, r => Assert.Null(r.Heading));
         Assert.Equal(List("Conflicts").HeightOfLines(3), List("Conflicts").Height);
 
-        form.ShowSnapshot(app.Latest);
+        app.Now(latest, form.ShowDrive);
         Application.DoEvents();
         Assert.True(Shown(List("Conflicts")));
         Assert.False(Shown(List("Files not synced")));
@@ -693,9 +694,10 @@ public sealed class MainFormLayoutTests
         static (string Header, string Enabled) Menu(string state)
         {
             var app = Samples.App(state);
-            using var menu = new TrayMenu();
-            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
-            var offered = new[] { menu.SyncNow, menu.Start, menu.Stop, menu.Restart, menu.InstallUpdate }
+            using var menu = new TrayMenu(app);
+            menu.Follow();
+            string[] about = [TrayApp.SyncNowText, "Start syncing", "Stop syncing", "Restart syncing"];
+            var offered = menu.Items.Cast<ToolStripItem>().Where(i => i == menu.InstallUpdate || about.Contains(i.Text))
                 .Where(i => i.Enabled && i.Available).Select(i => i.Text);
             return (menu.Items[0].Text!, string.Join(", ", offered));
         }
@@ -714,9 +716,9 @@ public sealed class MainFormLayoutTests
     {
         static (string Header, string[] Problems) Menu(DriveSnapshot snapshot)
         {
-            using var menu = new TrayMenu();
-            menu.Show(snapshot, new UpdateStatus(UpdateStage.UpToDate, ""), busy: false, checking: false);
-            return (menu.Items[0].Text!, new[] { menu.NotSynced, menu.Conflicts }.Where(i => i.Available).Select(i => i.Text!).ToArray());
+            using var menu = new TrayMenu(new FakeApp(snapshot));
+            menu.Follow();
+            return (menu.Items[0].Text!, LeadsTo(menu.Items));
         }
 
         var two = Samples.App("conflicts").Latest!;
@@ -737,9 +739,9 @@ public sealed class MainFormLayoutTests
         static (string Header, string? NotSynced) Menu(string state)
         {
             var app = Samples.App(state);
-            using var menu = new TrayMenu();
-            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
-            return (menu.Items[0].Text!, menu.NotSynced.Available ? menu.NotSynced.Text : null);
+            using var menu = new TrayMenu(app);
+            menu.Follow();
+            return (menu.Items[0].Text!, LeadsTo(menu.Items).SingleOrDefault());
         }
 
         Assert.Equal(("7 files not synced, box:", "See the 7 files not synced, and why"), Menu("files not synced"));
@@ -747,11 +749,15 @@ public sealed class MainFormLayoutTests
         Assert.Equal(("Up to date, box:", null), Menu("up to date"));
 
         // A service from before does not say which: nothing to lead to.
-        var older = Samples.App("files not synced");
-        using var menu = new TrayMenu();
-        menu.Show(older.Latest! with { Status = older.Latest!.Status! with { NotSynced = null } }, older.UpdateStatus, older.Busy, older.Checking);
-        Assert.False(menu.NotSynced.Available);
+        var older = Samples.App("files not synced").Latest!;
+        using var menu = new TrayMenu(new FakeApp(older with { Status = older.Status! with { NotSynced = null } }));
+        menu.Follow();
+        Assert.Empty(LeadsTo(menu.Items));
     });
+
+    /// <summary>The lines of a menu that lead to what is wrong.</summary>
+    private static string[] LeadsTo(ToolStripItemCollection items) =>
+        items.Cast<ToolStripItem>().Where(i => i.Available && i.Text!.StartsWith("See the ", StringComparison.Ordinal)).Select(i => i.Text!).ToArray();
 
     /// <summary>
     /// The text reads on the pages and the cards, light and dark: at least
@@ -824,14 +830,14 @@ public sealed class MainFormLayoutTests
         var app = Samples.App("syncing");
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(app.Latest!);
+        form.ShowDrive(app.Drives[0]);
         form.Show();
         form.ShowSettingsPage();
         Application.DoEvents();
 
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
-        var remote = Descendants(form).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote");
-        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        var folder = Field<TextBox>(form, "Drive folder");
+        var remote = Field<ComboBox>(form, "rclone remote");
+        var save = ShownButton(form, "Save");
         folder.Text = @"D:\Elsewhere";
         remote.Text = "other:backup";
         Application.DoEvents();
@@ -882,12 +888,12 @@ public sealed class MainFormLayoutTests
             using (var fresh = new MainForm(app) { Opacity = 0 })
             {
                 fresh.PlaceOn(Screen.PrimaryScreen!);
-                fresh.ShowSnapshot(app.Latest!);
+                fresh.ShowDrive(app.Drives[0]);
                 fresh.Show();
                 fresh.ShowSettingsPage();
                 fresh.Bounds = form.Bounds;
-                Descendants(fresh).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder").Text = folder.Text;
-                Descendants(fresh).OfType<ComboBox>().Single(c => c.AccessibleName == "rclone remote").Text = remote.Text;
+                Field<TextBox>(fresh, "Drive folder").Text = folder.Text;
+                Field<ComboBox>(fresh, "rclone remote").Text = remote.Text;
                 Application.DoEvents();
 
                 // Each page, the Settings page last, where the window was.
@@ -936,7 +942,7 @@ public sealed class MainFormLayoutTests
         var app = Samples.App("files not synced");
         Bitmap Drawn(TrayMenu menu)
         {
-            menu.Show(app.Latest, app.UpdateStatus, app.Busy, app.Checking);
+            menu.Follow();
             menu.Show(new Point(50, 50));
             Application.DoEvents();
             var picture = new Bitmap(menu.Width, menu.Height);
@@ -945,12 +951,12 @@ public sealed class MainFormLayoutTests
             return picture;
         }
 
-        using var kept = new TrayMenu { Opacity = 0, AutoClose = false };
+        using var kept = new TrayMenu(app) { Opacity = 0, AutoClose = false };
         Drawn(kept).Dispose();
         Theme.UseColorMode(startDark ? SystemColorMode.Classic : SystemColorMode.Dark);
         Assert.Equal(!startDark, Theme.Dark);
 
-        using var made = new TrayMenu { Opacity = 0, AutoClose = false };
+        using var made = new TrayMenu(app) { Opacity = 0, AutoClose = false };
         using var expected = Drawn(made);
         using var followed = Drawn(kept);
         Assert.Equal(expected.Size, followed.Size);
@@ -960,44 +966,256 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
-    /// The theme chosen in Settings: shown as it was saved, a change to it is
-    /// one to save or discard as any other, and Save keeps what was chosen.
+    /// The app's own choices, on the General page, are shown as saved and
+    /// apply at once. One that can't be saved goes back, and the page says why.
     /// </summary>
     [Fact]
-    public void TheTheme_IsShownAsSaved_AndSavedAsChosen() => Sta.Run(() =>
+    public void TheAppsOwnChoices_ApplyAtOnce() => Sta.Run(() =>
     {
-        var sample = Samples.App("syncing");
-        var app = new FakeApp(sample.Latest! with { Saved = sample.Latest!.Saved with { Theme = AppTheme.Dark } }, sample.UpdateStatus);
+        var app = Samples.App("syncing");
+        app.Saved = app.Saved with { Theme = AppTheme.Dark };
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(app.Latest!);
         form.Show();
-        form.ShowSettingsPage();
+        form.ShowGeneralPage();
         Application.DoEvents();
 
         var choices = Descendants(form).OfType<RadioButton>().Where(r => r.Text is "System" or "Light" or "Dark").ToDictionary(r => r.Text);
-        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
-        var discard = Descendants(form).OfType<Button>().Single(b => b.Text == "Discard changes");
+        var updates = Descendants(form).OfType<CheckBox>().Single(c => c.Text == "Check for new versions and download them");
+        IEnumerable<string> Chosen() => choices.Values.Where(c => c.Checked).Select(c => c.Text);
         Assert.Equal(3, choices.Count);
-        Assert.True(choices.Values.All(Shown));
-        Assert.Equal(["Dark"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
-        Assert.False(save.Enabled);
+        Assert.True(choices.Values.All(Shown) && Shown(updates));
+        Assert.Equal(["Dark"], Chosen());
+        Assert.True(updates.Checked);
 
         choices["Light"].PerformClick();
+        Assert.Equal(["Light"], Chosen());
+        choices["System"].PerformClick();
+        updates.Checked = false;
         Application.DoEvents();
-        Assert.Equal(["Light"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
+        Assert.Equal([(AppTheme.Light, null), (AppTheme.System, null), (AppTheme.System, false)], app.Applied.Select(a => (a.Theme!.Value, a.CheckForUpdates)));
+        Assert.False(ShownButton(form, "Save").Enabled); // that is for rclone's fields
+
+        app.Refuses = "The settings could not be saved: the disk is full.";
+        choices["Dark"].PerformClick();
+        Application.DoEvents();
+        Assert.Equal(["System"], Chosen());
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Refuses);
+        form.ShowDrive(app.Drives[0]); // the next look at the drive takes nothing back
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == app.Refuses);
+        app.Refuses = null;
+        choices["Dark"].PerformClick();
+        Assert.Equal(["Dark"], Chosen());
+        Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => l.Text.StartsWith("The settings could not", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// How rclone runs is the same for every drive: on the General page, with
+    /// a Save of its own. It waits while any drive is busy, and what was typed
+    /// stays when another drive is chosen.
+    /// </summary>
+    [Fact]
+    public void RclonesSettings_AreSavedForEveryDrive() => Sta.Run(() =>
+    {
+        var app = Samples.App("two drives");
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.Show();
+        form.ShowGeneralPage();
+        Application.DoEvents();
+        var save = ShownButton(form, "Save");
+        var discard = ShownButton(form, "Discard changes");
+        TextBox Field(string name) => Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == name);
+        Assert.False(Shown(Field("rclone remote control user")));
+
+        Descendants(form).OfType<RadioButton>().Single(r => r.Text == "I run rclone rcd myself").PerformClick();
+        Field("rclone remote control").Text = "http://127.0.0.1:5599";
+        Field("rclone remote control user").Text = "someone";
+        Application.DoEvents();
+        Assert.True(Shown(Field("rclone remote control user")));
+        Assert.True(save.Enabled && discard.Enabled);
+
+        form.Go(app.Drives[1], null);
+        Assert.Equal((app.Drives[1], "someone"), (form.Drive, Field("rclone remote control user").Text));
+
+        app.Fakes[0].Doing = "Stopping";
+        form.ShowDrive(app.Drives[0]);
+        Assert.False(save.Enabled);
+        app.Fakes[0].Doing = null;
+        form.ShowDrive(app.Drives[0]);
         Assert.True(save.Enabled);
 
-        discard.PerformClick();
-        Application.DoEvents();
-        Assert.Equal(["Dark"], choices.Values.Where(c => c.Checked).Select(c => c.Text));
-
-        choices["System"].PerformClick();
-        Application.DoEvents();
         save.PerformClick();
         Application.DoEvents();
-        Assert.Equal(AppTheme.System, Assert.Single(app.Applied).Theme);
+        Assert.Empty(app.Applied);
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text.StartsWith("Enter the user and password", StringComparison.Ordinal));
+
+        Field("rclone remote control password").Text = "secret";
+        save.PerformClick();
+        Application.DoEvents();
+        var saved = Assert.Single(app.Applied);
+        Assert.Equal((false, "http://127.0.0.1:5599", "someone"), (saved.ManageRclone, saved.RcUrl, saved.RcUser));
+        Assert.Equal("secret", UserSecret.Unprotect(saved.RcPasswordProtected));
+        Assert.Empty(app.SavedDrives);
+        Assert.False(save.Enabled);
+
+        Field("rclone remote control user").Text = "another";
+        discard.PerformClick();
+        Assert.Equal("someone", Field("rclone remote control user").Text);
+        Assert.False(save.Enabled);
     });
+
+    /// <summary>
+    /// Settings that can't be read: the page shows none of what the file
+    /// holds, so Save says what is wrong and leaves the file alone.
+    /// </summary>
+    [Fact]
+    public void Save_NeverGoesOverSettingsThatCantBeRead() => Sta.Run(() =>
+    {
+        const string problem = "'settings.json' is not a valid settings file.";
+        var app = Samples.App("not set up");
+        var sample = app.Latest!;
+        void Read(string? wrong, DriveSettings? saved = null)
+        {
+            app.SettingsProblem = wrong;
+            app.Saved = saved ?? app.Saved;
+            app.Latest = sample with { Entry = sample.Entry with { Saved = app.Saved.Drives[0], SettingsProblem = wrong } };
+        }
+
+        Read(problem);
+        Assert.False(app.Latest!.NotSetUp);
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowDrive(app.Drives[0]);
+        form.Show();
+        form.ShowSettingsPage();
+        Field<ComboBox>(form, "rclone remote").Text = "box:";
+        Application.DoEvents();
+
+        var save = ShownButton(form, "Save");
+        Assert.True(save.Enabled);
+        save.PerformClick();
+        Application.DoEvents();
+
+        Assert.Empty(app.SavedDrives);
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == problem);
+
+        // Corrected meanwhile: the page shows what is in the file, not what
+        // was typed over nothing.
+        Read(null, new DriveSettings { Remote = "nas:", DriveName = "Nas", RcloneConfig = @"C:\my.conf" });
+        form.ShowDrive(app.Drives[0]);
+        Application.DoEvents();
+        Assert.Equal("nas:", Field<ComboBox>(form, "rclone remote").Text);
+        Assert.Contains(Descendants(form).OfType<TextBox>(), t => t.Text == @"C:\my.conf");
+        Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == problem);
+        Assert.False(ShownButton(form, "Discard changes").Enabled);
+
+        // Broken while the page was edited: what was typed stays, not what
+        // Save said meanwhile.
+        var name = Field<TextBox>(form, "Drive name");
+        name.Text = "Photos";
+        Read(problem);
+        form.ShowDrive(app.Drives[0]);
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Contains(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == problem);
+
+        // Nor do the choices of the General page go over it.
+        form.ShowGeneralPage();
+        Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "rclone config file").Text = "";
+        ShownButton(form, "Save").PerformClick();
+        Application.DoEvents();
+        Assert.Empty(app.Applied);
+        form.ShowSettingsPage();
+
+        Read(null);
+        form.ShowDrive(app.Drives[0]);
+        Assert.DoesNotContain(Descendants(form).OfType<Label>(), l => Shown(l) && l.Text == problem);
+        Assert.Equal("Photos", name.Text);
+        Assert.Empty(app.SavedDrives);
+    });
+
+    /// <summary>
+    /// What moving the drive says of the changes that are not synced: how many
+    /// there are, nothing when there are none, and that it can't tell while the
+    /// drive is stopped.
+    /// </summary>
+    [Fact]
+    public void AMove_SaysWhatIsNotSyncedYet()
+    {
+        Assert.Equal("", Samples.App("up to date").Latest!.UnsentChanges);
+        Assert.Equal("", Samples.App("conflicts").Latest!.UnsentChanges); // both versions are on the server or on their way
+        Assert.StartsWith("2 changes there are not synced yet.", Samples.App("offline").Latest!.UnsentChanges);
+        Assert.StartsWith("7 changes there are not synced yet.", Samples.App("files not synced").Latest!.UnsentChanges);
+        Assert.StartsWith("The drive is stopped, so OpenCfDrive can't tell", Samples.App("rclone not found").Latest!.UnsentChanges);
+
+        var running = Samples.App("up to date").Latest!;
+        Assert.StartsWith("The sync service does not answer, so OpenCfDrive can't tell", (running with { Status = null }).UnsentChanges);
+
+        // Saved by a program that still has it open.
+        Assert.StartsWith("1 change there is not synced yet.", (running with { Status = running.Status! with { Activity = new SyncActivity(HeldOpen: 1) } }).UnsentChanges);
+
+        // Made while a run lists folders: the next one sends it.
+        Assert.StartsWith(
+            "What was just deleted or renamed there is not synced yet.",
+            (running with { Status = running.Status! with { Activity = new SyncActivity(Unsent: true) } }).UnsentChanges);
+        Assert.StartsWith("2 changes there", (running with { Status = running.Status! with { Activity = new SyncActivity(Sending: 2, Unsent: true) } }).UnsentChanges);
+
+        // Just started: what the last session left unsent is not counted yet.
+        Assert.StartsWith(
+            "The drive has just started and is still looked through, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { Activity = new SyncActivity(Looking: true) } }).UnsentChanges);
+
+        // It runs, to say what is wrong, and does not know the drive's changes.
+        Assert.StartsWith(
+            "The drive is not syncing, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = SyncActivity.None } }).UnsentChanges);
+        Assert.StartsWith(
+            "The drive is not syncing, so OpenCfDrive can't tell",
+            (running with { Status = running.Status! with { State = ServiceState.Failed, Activity = new SyncActivity(Looking: true) } }).UnsentChanges);
+    }
+
+    /// <summary>
+    /// A drive whose remote was changed by hand in the settings file goes on
+    /// with the one before until it is restarted: no other gets that one.
+    /// </summary>
+    [Fact]
+    public void ARemoteADriveStillRunsWith_IsNotFree()
+    {
+        var app = Samples.App("up to date");
+        var latest = app.Latest!;
+        var added = new SavedDrive(Path.Combine(Path.GetTempPath(), "opencfdrive-not-there"), "Another", latest.Status!.Remote);
+        app.Latest = latest with
+        {
+            Entry = latest.Entry with { Settings = latest.Settings with { Remote = new EffectiveSetting("elsewhere:", SettingSource.SettingsFile, "") } },
+        };
+
+        Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added).Problem);
+        Assert.Contains("is the remote of the drive", DriveList.Check(app.Drives, added with { Remote = "elsewhere:" }).Problem);
+
+        // One that failed is no drive: its service runs only to say why.
+        app.Latest = app.Latest with { Status = latest.Status with { State = ServiceState.Failed } };
+        Assert.Null(DriveList.Check(app.Drives, added).Problem);
+        app.Latest = app.Latest with { Status = null, Running = false };
+        Assert.Null(DriveList.Check(app.Drives, added).Problem);
+    }
+
+    /// <summary>
+    /// A drive that still runs after its settings were lost is one to move away
+    /// from, and to ask about; without a remote and a running drive there is none.
+    /// </summary>
+    [Fact]
+    public void ADriveThatStillRuns_IsTheDrive_WithoutSettingsToo()
+    {
+        var running = Samples.App("up to date").Latest!;
+        var folder = running.Settings.SyncRoot.Value;
+        var lost = running with { Entry = Samples.App("not set up").Latest!.Entry };
+        Assert.Equal(folder, running.DriveFolder);
+        Assert.Equal(folder, (running with { Running = false, Status = null }).DriveFolder);
+        Assert.Equal(folder, lost.DriveFolder);
+        Assert.Null((lost with { Running = false, Status = null }).DriveFolder);
+        Assert.Null((lost with { Status = lost.Status! with { State = ServiceState.Failed } }).DriveFolder);
+    }
 
     /// <summary>
     /// The drive's name in Settings: empty shows the default for the folder
@@ -1007,18 +1225,19 @@ public sealed class MainFormLayoutTests
     [Fact]
     public void TheDriveName_IsOptional_AndSavedAsChosen() => Sta.Run(() =>
     {
-        var sample = Samples.App("syncing");
-        var app = new FakeApp(sample.Latest! with { Saved = sample.Latest!.Saved with { DriveName = "Work" } }, sample.UpdateStatus);
+        var app = Samples.App("syncing");
+        var root = app.Latest!.Settings.SyncRoot.Value;
+        app.Latest = app.Latest with { Entry = app.Latest.Entry with { Saved = app.Latest.Entry.Saved with { DriveName = "Work" } } };
         using var form = new MainForm(app) { Opacity = 0 };
         form.PlaceOn(Screen.PrimaryScreen!);
-        form.ShowSnapshot(app.Latest!);
+        form.ShowDrive(app.Drives[0]);
         form.Show();
         form.ShowSettingsPage();
         Application.DoEvents();
 
-        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
-        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
-        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        var name = Field<TextBox>(form, "Drive name");
+        var folder = Field<TextBox>(form, "Drive folder");
+        var save = ShownButton(form, "Save");
         Assert.True(Shown(name));
         Assert.Equal("Work", name.Text);
         Assert.Equal("OpenCfDrive", name.PlaceholderText);
@@ -1026,25 +1245,25 @@ public sealed class MainFormLayoutTests
 
         folder.Text = @"D:\Photos";
         Assert.Equal("OpenCfDrive - Photos", name.PlaceholderText);
-        folder.Text = sample.Latest.Settings.SyncRoot.Value;
+        folder.Text = root;
 
         name.Text = "@work";
         Application.DoEvents();
         Assert.True(save.Enabled);
         save.PerformClick();
         Application.DoEvents();
-        Assert.Empty(app.Applied);
+        Assert.Empty(app.SavedDrives);
         Assert.Contains(Descendants(form).OfType<Label>(), l => l.Text.Contains("can't start with @", StringComparison.Ordinal));
 
         name.Text = "  Photos and work  ";
         save.PerformClick();
         Application.DoEvents();
-        Assert.Equal("Photos and work", Assert.Single(app.Applied).DriveName);
+        Assert.Equal((app.Drives[0], "Photos and work"), (Assert.Single(app.SavedDrives).Drive, app.SavedDrives[0].Saved.DriveName));
 
         name.Text = " ";
         save.PerformClick();
         Application.DoEvents();
-        Assert.Null(app.Applied[^1].DriveName);
+        Assert.Null(app.SavedDrives[^1].Saved.DriveName);
     });
 
     /// <summary>
@@ -1218,6 +1437,11 @@ public sealed class MainFormLayoutTests
             if (control is Label or ButtonBase && control.Text.Length > 0)
             {
                 var needs = control.GetPreferredSize(new Size(control.Width, 0));
+                if (control is ButtonBase)
+                {
+                    needs = control.GetPreferredSize(new Size(short.MaxValue, short.MaxValue)); // on one line
+                }
+
                 if (needs.Height > control.Height + 1 || (control is ButtonBase && needs.Width > control.Width + 1))
                 {
                     yield return $"{name} is {control.Width}x{control.Height} but its text needs {needs.Width}x{needs.Height}";
@@ -1286,6 +1510,9 @@ public sealed class MainFormLayoutTests
     private static string Describe(Control control) =>
         $"{control.GetType().Name}{(control.Text is { Length: > 0 } text ? $" \"{(text.Length > 40 ? text[..40] + "..." : text)}\"" : "")}";
 
+    /// <summary>The one of the page shown: each page that has fields has its own.</summary>
+    private static Button ShownButton(Control root, string text) => Descendants(root).OfType<Button>().Single(b => b.Text == text && Shown(b));
+
     private static IEnumerable<Control> Descendants(Control root)
     {
         foreach (Control child in root.Controls)
@@ -1316,11 +1543,53 @@ public sealed class MainFormLayoutTests
         [
             "not set up", "up to date", "syncing", "offline", "rclone not found", "own rclone", "update ready", "long names",
             "checking the server", "rclone stopped", "files not synced", "conflicts", "files not synced and conflicts",
+            "two drives", "five drives",
         ];
 
         private const string Root = @"C:\Users\someone\OpenCfDrive";
 
-        public static FakeApp App(string state)
+        public static FakeApp App(string state) => state switch
+        {
+            "two drives" => Several(("up to date", "Work"), ("syncing", "Photos")),
+            "five drives" => Several(
+                ("up to date", "Work"), ("syncing", "Photos"), ("offline", "Backup of the old computer in the attic, from before the move"),
+                ("rclone stopped", "Music"), ("files not synced", "Archive")),
+            _ => One(state),
+        };
+
+        /// <summary>One drive in each of these states, with these names.</summary>
+        public static FakeApp Several(params (string State, string Name)[] drives)
+        {
+            var root = Path.GetDirectoryName(Root)!;
+            var fakes = drives.Select(drive => Drive(
+                drive.State,
+                new SavedDrive(Path.Combine(root, drive.Name.Split(' ')[0]), drive.Name, drive.State == "not set up" ? null : $"box:{drive.Name}")));
+            return new FakeApp([.. fakes]);
+        }
+
+        /// <summary>One with these settings, in this state.</summary>
+        public static FakeDrive Drive(string state, SavedDrive saved)
+        {
+            var latest = One(state).Latest!;
+            var (folder, remote) = (saved.SyncRoot!, saved.Remote);
+            return new FakeDrive(latest with
+            {
+                Entry = latest.Entry with
+                {
+                    Saved = saved,
+                    Settings = latest.Settings with
+                    {
+                        SyncRoot = latest.Settings.SyncRoot with { Value = folder },
+                        Remote = remote is null ? latest.Settings.Remote : latest.Settings.Remote with { Value = remote },
+                        DriveName = saved.DriveName,
+                    },
+                },
+                Status = latest.Status is { } status ? status with { SyncRoot = folder, Remote = remote! } : null,
+                RemoteInfo = latest.RemoteInfo is { } info ? info with { Remote = SyncStatePaths.NormalizeRemote(remote!) } : null,
+            });
+        }
+
+        private static FakeApp One(string state)
         {
             var remote = state == "long names" ? "a-remote-with-a-long-name:photos/2026/holidays/the-summer-trip/edited" : "box:";
             var root = state == "long names" ? @"C:\Users\someone.with.a.long.name\Documents\Cloud drives\OpenCfDrive for the photos" : Root;
@@ -1411,10 +1680,13 @@ public sealed class MainFormLayoutTests
                     "https://github.com/owner/name/releases/tag/v1.4.0", DateTimeOffset.Now)
                 : new UpdateStatus(UpdateStage.UpToDate, "You have the latest version.", CheckedAt: DateTimeOffset.Now);
 
-            return new FakeApp(new DriveSnapshot(saved, null, settings, running, status, rclone, info), update)
+            var app = new FakeApp(new DriveSnapshot(new DriveEntry(saved.Drives[0], settings), running, status, rclone, info))
             {
-                Checking = state == "checking the server", // a "Sync now" under way
+                Saved = saved,
+                UpdateStatus = update,
             };
+            app.Fakes[0].Checking = state == "checking the server"; // a "Sync now" under way
+            return app;
         }
 
         public static TransferList Transfers()
@@ -1473,60 +1745,186 @@ public sealed class MainFormLayoutTests
             .ToList();
     }
 
-    private sealed class FakeApp(DriveSnapshot latest, UpdateStatus update) : IDriveApp
+    private sealed class FakeDrive(DriveSnapshot latest) : IDrive
     {
-        public DriveSnapshot? Latest { get; } = latest;
+        public string Name => Settings.DisplayName;
 
-        public bool Busy => false;
+        public EffectiveSettings Settings => Latest!.Settings;
 
-        public bool Checking { get; init; }
+        public DriveSnapshot? Latest { get; set; } = latest;
+
+        public bool Busy { get; set; }
+
+        public string? Doing { get; set; }
+
+        public bool Checking { get; set; }
+
+        /// <summary>What was asked of it, in order.</summary>
+        public List<string> Asked { get; } = [];
+
+        public Task StartAsync() => Ask("start");
+
+        public Task StopAsync() => Ask("stop");
+
+        public Task RestartAsync() => Ask("restart");
+
+        public Task SyncNowAsync() => Ask("sync now");
+
+        public void OpenFolder() => Asked.Add("open folder");
+
+        public void ShowItem(string path) => Asked.Add($"show {path}");
+
+        public void OpenLog() => Asked.Add("open log");
+
+        public void OpenRcloneLog() => Asked.Add("open rclone log");
+
+        private Task Ask(string what)
+        {
+            Asked.Add(what);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FakeApp(params List<FakeDrive> drives) : IDriveApp
+    {
+        public FakeApp(DriveSnapshot latest)
+            : this(new FakeDrive(latest))
+        {
+        }
+
+        public List<FakeDrive> Fakes { get; } = drives;
+
+        public IReadOnlyList<IDrive> Drives => Fakes;
+
+        /// <summary>What is known of the first drive, the only one in most tests.</summary>
+        public DriveSnapshot? Latest
+        {
+            get => Fakes[0].Latest;
+            set => Fakes[0].Latest = value;
+        }
+
+        /// <summary>The first drive is so from now on, and a window hears of it.</summary>
+        public void Now(DriveSnapshot latest, Action<IDrive> show)
+        {
+            Latest = latest;
+            show(Fakes[0]);
+        }
+
+        public DriveSettings Saved { get; set; } = new();
+
+        public string? SettingsProblem { get; set; }
 
         public Version CurrentVersion { get; } = new(1, 3, 0);
 
-        public UpdateStatus UpdateStatus { get; } = update;
+        public UpdateStatus UpdateStatus { get; init; } = new(UpdateStage.UpToDate, "");
 
         public Task CheckForUpdatesAsync() => Task.CompletedTask;
 
         public Task InstallUpdateAsync(bool ask = false) => Task.CompletedTask;
 
-        public Task StartAsync() => Task.CompletedTask;
-
-        public Task StopAsync() => Task.CompletedTask;
-
-        public Task RestartAsync() => Task.CompletedTask;
-
-        public Task SyncNowAsync() => Task.CompletedTask;
-
-        /// <summary>The settings saved, in order.</summary>
+        /// <summary>The settings all drives share, as saved, in order.</summary>
         public List<DriveSettings> Applied { get; } = [];
 
-        public Task<string?> ApplySettingsAsync(DriveSettings settings, DriveChange change)
+        /// <summary>The drives saved, in order.</summary>
+        public List<(IDrive Drive, SavedDrive Saved)> SavedDrives { get; } = [];
+
+        /// <summary>Why nothing can be saved, if so.</summary>
+        public string? Refuses { get; set; }
+
+        /// <summary>Until it is done, a save of a drive is under way, when set.</summary>
+        public TaskCompletionSource? SavingDrive { get; set; }
+
+        public async Task<string?> SaveDriveAsync(IDrive drive, SavedDrive saved)
         {
-            Applied.Add(settings);
-            return Task.FromResult<string?>(null);
+            SavedDrives.Add((drive, saved));
+            await (SavingDrive?.Task ?? Task.CompletedTask);
+            return Refuses;
         }
+
+        /// <summary>The drives to add, in order.</summary>
+        public List<SavedDrive> Added { get; } = [];
+
+        /// <summary>Adds it, up to date, unless that is refused; and tells the window, if there is one, as the app does.</summary>
+        public async Task<(IDrive? Added, string? Problem)> AddDriveAsync(SavedDrive saved)
+        {
+            Added.Add(saved);
+            await (SavingDrive?.Task ?? Task.CompletedTask);
+            if (Refuses is not null)
+            {
+                return (null, Refuses);
+            }
+
+            Fakes.Add(Samples.Drive("up to date", saved));
+            Window?.ShowDrives();
+            return (Fakes[^1], null);
+        }
+
+        /// <summary>The drives to remove, in order.</summary>
+        public List<IDrive> Removed { get; } = [];
+
+        /// <summary>Takes it away unless that is refused; the last one leaves a drive to set up.</summary>
+        public async Task<string?> RemoveDriveAsync(IDrive drive)
+        {
+            Removed.Add(drive);
+            await (SavingDrive?.Task ?? Task.CompletedTask);
+            if (Refuses is null)
+            {
+                Fakes.Remove((FakeDrive)drive);
+                if (Fakes.Count == 0)
+                {
+                    Fakes.Add(Samples.App("not set up").Fakes[0]);
+                }
+
+                Window?.ShowDrives();
+            }
+
+            return Refuses;
+        }
+
+        /// <summary>The window to tell when there are other drives.</summary>
+        public MainForm? Window { get; set; }
+
+        /// <summary>How often rclone was to be asked again.</summary>
+        public int RcloneChecks { get; private set; }
+
+        public Task CheckRcloneAsync()
+        {
+            RcloneChecks++;
+            return Task.CompletedTask;
+        }
+
+        public Task<string?> SaveRcloneAsync(Func<DriveSettings, DriveSettings> change) => Task.FromResult(SaveGeneral(change));
+
+        public string? SaveGeneral(Func<DriveSettings, DriveSettings> change)
+        {
+            if (Refuses is null)
+            {
+                Saved = change(Saved);
+                Applied.Add(Saved);
+            }
+
+            return Refuses;
+        }
+
+        public string? SetSignInStart(bool start) => Refuses;
 
         public Task<string?> DownloadRcloneAsync(IProgress<string> progress) => Task.FromResult<string?>(null);
 
-        public void OpenFolder()
-        {
-        }
+        /// <summary>The user's answer to a question. A test that expects none fails on one, and no dialog waits on the screen.</summary>
+        public Func<string, bool> Answer { get; set; } = question => throw new InvalidOperationException($"Not expected to ask: {question}");
 
-        public void ShowItem(string path)
-        {
-        }
+        public bool Ask(string title, string question) => Answer(question);
 
-        public void ShowWindow(bool settings = false)
-        {
-        }
+        /// <summary>What was told in a message; null where none is expected.</summary>
+        public List<string>? Told { get; set; }
 
-        public void OpenLog()
-        {
-        }
+        public void Tell(string problem, string title = "OpenCfDrive") =>
+            (Told ?? throw new InvalidOperationException($"Not expected to tell: {problem}")).Add($"{title}: {problem}");
 
-        public void OpenRcloneLog()
-        {
-        }
+        /// <summary>The windows asked for, in order.</summary>
+        public List<(IDrive? Drive, WindowPage? Page)> Windows { get; } = [];
+
+        public void ShowWindow(IDrive? drive = null, WindowPage? page = null) => Windows.Add((drive, page));
 
         public void Open(string target)
         {
@@ -1554,6 +1952,12 @@ public sealed class MainFormLayoutTests
                     // What a window's code throws fails the test, instead of
                     // a dialog on the screen that waits for someone.
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
+
+                    // What a window waits for goes on on its thread, as in the
+                    // app, also between two calls of DoEvents, which else leave
+                    // the thread without a context.
+                    SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                    WindowsFormsSynchronizationContext.AutoInstall = false;
                     action();
                 }
                 catch (Exception ex)

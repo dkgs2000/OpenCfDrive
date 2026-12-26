@@ -49,6 +49,42 @@ SQLite state in %LOCALAPPDATA%\OpenCfDrive\state
 - **`OpenCfDrive.Core`** holds everything shared: the interop, the sync
   engine, the rclone clients, the store and the settings.
 
+A drive is its folder. Each one in the settings has a service of its own
+(`--drive <folder>`), with its own rclone, so one that fails or waits for its
+server does not hold up another. What belongs to a drive goes by a hash of its
+folder (`SyncStatePaths.NameOf`): the database, the logs, the pipe, the mutex
+that keeps a second service away, and the name rclone gives its uploads, since
+drives can share an rclone that the user runs. Two drives never have the same
+folder or remote, nor one inside the other's (`DriveOverlap`): a file moved from
+one to the other would be deleted by the first where the second has just put it.
+The service refuses such a drive too, as the settings can be edited by hand.
+In the app, `Drive` has what belongs to one: what is known of it, its start and
+stop, its start again after a crash, and the user told of its failures. One
+start, stop or save of a drive runs at a time, whatever the others are at.
+`DriveList` has them all. It reads the settings file again at every look and
+before every change, as it can be edited by hand: a drive whose folder is still
+in it goes on as it is, saving one writes nothing of another, and one that is
+not in it any more is stopped, as nobody would see that it runs. While the file
+can't be read, the drives known stay, and nothing is started or saved. How
+rclone runs is the same for all of them, so a change of that stops every drive
+first, as an update does; if one does not stop, nothing changes and the others
+start again. `TrayApp` shows them: one icon with the worst state of any
+(`DriveIndicators.Rank`), and one window, about the drive chosen in it.
+
+One added in the window goes to the end of the file and starts; no other is
+touched. It gets a new database, unless its folder is still registered as this
+remote's drive (`DriveChange`), as after the settings were lost. Removing one
+stops it, unregisters its folder, takes it out of the file, and last deletes its
+database, in that order: if a step fails, the drive is still in the settings and
+is started again. A database left behind does no harm, since a drive added or
+moved in the window to a folder that isn't registered starts with a new one. A
+drive on a disk that isn't there can be removed too, as the disk may never come
+back: its database stays, because the folder on that disk is this drive's still.
+One whose folder a later drive in the file shares (edited by hand) is neither
+removed nor moved: the other would run there next, and upload what is left. One
+change of the drives runs at a time (`DriveList.AloneAsync`), because each is
+checked against the others as they are.
+
 The provider behaviour is modelled on Microsoft's
 [CloudMirror sample](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/CloudMirror),
 the reference cfapi provider. Syncing behaves like Nextcloud's and OneDrive's
@@ -83,6 +119,16 @@ The invariants below spell out how.
 
 ## Invariants
 
+- **A drive folder belongs to one remote.** The state database says which
+  (`SqliteMetadataStore.Remote`), and the service opens it only for that remote:
+  with another, everything that remote doesn't have would be deleted here, and
+  deletes still to be sent would go to the wrong server. The service doesn't
+  start either when the settings can't be read; it never falls back to the
+  default folder. A folder that Windows no longer has registered as a drive has
+  to be empty, and starts with a new database (`DriveChange`): an old one would
+  delete the files that stayed there and are gone from the server, and send
+  deletes from back then. So moving the drive deletes the old folder's database,
+  as Nextcloud does when a folder is removed.
 - **The remote is the source of truth, read one folder at a time.** Nothing is
   crawled. The first enumeration of a folder by another process (Explorer,
   `dir`, file dialogs) raises `FETCH_PLACEHOLDERS` (population policy `FULL`),
@@ -467,12 +513,17 @@ The invariants below spell out how.
   system's own number of the item, which stays with it wherever it is moved on
   the drive. If something is there again when the watcher's delete is handled,
   no delete is recorded: the server never had the folder, only what was moved
-  into it.
+  into it. A run looks for such items too, before it plans: the watcher tells of
+  the folder a moment after it was moved, and to a plan made in between, an item
+  that is at neither of its names looks like one Windows refused to rename.
 - **A delete is read from the drive when the run plans it.** It is reported
   before it happens, and it may not end in a delete:
-  - A move out of the drive (Recycle Bin) is announced before Windows downloads
-    the file to take it along. Deleting the server copy at once made that
-    download fail and the move with it.
+  - A move out of the drive (Recycle Bin, another drive) is announced before
+    Windows downloads the file to take it along. Deleting the server copy at once
+    made that download fail and the move with it. `move` in a command prompt
+    does the same with a whole folder: it is announced, then its subfolders are
+    listed and its files downloaded, one by one. (Explorer reads a folder first,
+    and moves it then.)
   - Replacing a file (an editor saving through a temp file, or delete then
     rename into place) reports a delete of the original.
 
@@ -480,8 +531,9 @@ The invariants below spell out how.
   file (another NTFS file id) is there, it was replaced: its upload (or the
   rename that put it there) updates the server copy, with no delete. If the
   same file is still there, the delete waits for a later run (the next
-  download that completes starts one), and 30 s after it was reported the
-  operation counts as failed and the server copy is kept.
+  download that completes starts one), and once nothing at or below it was
+  listed or downloaded for 30 s the operation counts as failed and the server
+  copy is kept.
 - **Explorer leaves an empty folder where one with subfolders was,** in a cloud
   drive (seen on Windows 11 build 26300, with both of the shell's file
   operations, and with no delete callback registered too). It deletes the files
@@ -565,6 +617,14 @@ The invariants below spell out how.
   deleted one is the same file moved, and becomes one server move instead of a
   delete and an upload. A renamed item the server never had is sent under its
   new name.
+- **A file moved into another sync folder is moved out of the drive.** Windows
+  says "target in scope" of a rename when the target is in any sync root:
+  another drive, or OneDrive's folder. Only a target in this drive is a rename;
+  the rest is a delete here. Taken for a rename, the first drive went on to
+  send the file from the other one, to a path outside its remote's folder.
+  Windows downloads what is only online before such a move and leaves ordinary
+  files in the other drive, which sends them as new. With this drive's service
+  stopped, it refuses to move what is only online.
 - **In-sync alone does not prove a file unchanged.** The platform clears
   in-sync on most writes, but not all: an append that starts on a page boundary
   (to a downloaded 4 KiB file, say) leaves it set. So, like other sync clients
@@ -810,15 +870,21 @@ The invariants below spell out how.
   - The shell's `Unregister` now and then returns, or throws "Element not
     found", while the entry stays: about one in fifty times with several roots
     registered and removed side by side. So the registrar checks the entry is
-    gone and asks again, up to three times, and says so in its message if it
-    stays.
+    gone and asks again, up to three times, and fails if it stays.
+  - Only our own folders are unregistered (`IsRegistered`): those whose sync
+    root Windows says is OpenCfDrive's (`CF_SYNC_ROOT_INFO_PROVIDER`; it says so
+    whatever the drive's name is), or that are none and have our Explorer entry
+    left. The settings can be edited by hand and name OneDrive's folder, and
+    what goes from there, OneDrive deletes on its server.
   - Unregistering must leave an ordinary folder. Neither `CfUnregisterSyncRoot`
     nor the shell's `Unregister` reliably removes placeholders that only exist
     on the server, and orphaned ones can no longer be opened or even deleted
     ("The cloud file provider exited unexpectedly"). So the registrar
     re-registers the folder for a moment, connects a throwaway provider that
     only acknowledges deletes (not the sync engine, so nothing reaches a
-    server), deletes those online-only placeholders, and unregisters again.
+    server), deletes those online-only placeholders, and unregisters again. It
+    does not go beyond a link: that may lead to another drive, whose service
+    would delete those files on its server.
     Running `--unregister` on a folder left behind by an earlier version cleans
     it the same way.
   - Never unregister to "reset" policies: unregistering permanently deletes

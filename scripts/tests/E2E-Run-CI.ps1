@@ -5,6 +5,8 @@
 #   remote         the remote as it is
 #   remote-path    with -RemoteAsPath: the drive's remote has a path
 #   remote-chunks  with -ChunkSize: through rclone's chunker
+#
+# Or two-drives: E2E-TwoDrives.ps1, a run of its own.
 
 param(
     [Parameter(Mandatory = $true)][string]$Backend,
@@ -15,6 +17,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($Backend -eq "two-drives") {
+    & (Join-Path $PSScriptRoot "E2E-TwoDrives.ps1") -TempRoot $TempRoot -Coverage:$Coverage
+    exit $LASTEXITCODE
+}
 
 $run = Join-Path $PSScriptRoot "E2E-Run.ps1"
 $arguments = @{ Backend = $Backend; TempRoot = $TempRoot; Only = $Only; Coverage = $Coverage }

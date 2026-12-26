@@ -45,9 +45,41 @@ public class SqliteMetadataStoreTests
     public void Open_MakesOneForANewDrive_AndOpensItAgain()
     {
         var path = TempDbPath();
-        SqliteMetadataStore.Open(path, isDrive: false).SetConfig("RcloneFs", "box:");
+        Assert.Equal("box:", SqliteMetadataStore.Open(path, isDrive: false, "box:").Remote);
 
-        Assert.Equal("box:", SqliteMetadataStore.Open(path, isDrive: true).GetConfig("RcloneFs"));
+        Assert.Equal("box:", SqliteMetadataStore.Open(path, isDrive: true, "box:").Remote);
+    }
+
+    /// <summary>
+    /// A database is about one remote's files. With another remote, the drive
+    /// would delete here what that one does not have, so it is not opened, and
+    /// still says whose it is. The message names both, for the user to choose.
+    /// </summary>
+    [Theory]
+    [InlineData("nas:")]
+    [InlineData("box:photos")]
+    [InlineData("Box:")]
+    public void Open_WithAnotherRemote_IsAnError_AndChangesNothing(string other)
+    {
+        var path = TempDbPath();
+        SqliteMetadataStore.Open(path, isDrive: false, "box:");
+
+        var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true, other));
+
+        Assert.Contains("belongs to box:", error.Message);
+        Assert.Contains($"not to {other}", error.Message);
+        Assert.Equal("box:", SqliteMetadataStore.Open(path, isDrive: true, "box:").Remote);
+    }
+
+    /// <summary>One made for a folder that starts anew does not say whose it is until the drive starts.</summary>
+    [Fact]
+    public void Open_OfOneWithoutARemote_TakesTheDrives()
+    {
+        var path = TempDbPath();
+        new SqliteMetadataStore(path).Initialize();
+        Assert.Null(new SqliteMetadataStore(path).Remote);
+
+        Assert.Equal("nas:", SqliteMetadataStore.Open(path, isDrive: true, "nas:").Remote);
     }
 
     /// <summary>
@@ -67,7 +99,7 @@ public class SqliteMetadataStoreTests
             File.WriteAllText(path, content);
         }
 
-        var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true));
+        var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true, "box:"));
 
         Assert.Contains(says, error.Message);
         Assert.Contains(path, error.Message);
@@ -80,22 +112,22 @@ public class SqliteMetadataStoreTests
     public void Open_OfADatabaseInUse_IsAnError()
     {
         var path = TempDbPath();
-        SqliteMetadataStore.Open(path, isDrive: false);
+        SqliteMetadataStore.Open(path, isDrive: false, "box:");
         SqliteConnection.ClearAllPools();
         using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true));
+            var error = Assert.Throws<InvalidDataException>(() => SqliteMetadataStore.Open(path, isDrive: true, "box:"));
             Assert.Contains("could not be opened", error.Message);
         }
 
-        SqliteMetadataStore.Open(path, isDrive: true);
+        SqliteMetadataStore.Open(path, isDrive: true, "box:");
     }
 
     /// <summary>What is in the folder, at any depth, but not in one whose name begins the same.</summary>
     [Fact]
     public void GetWithFileIdIn_IsWhatIsInTheFolder_WithAnId()
     {
-        var store = SqliteMetadataStore.Open(TempDbPath(), isDrive: false);
+        var store = SqliteMetadataStore.Open(TempDbPath(), isDrive: false, "box:");
         foreach (var path in new[] { "a/new/", "a/new/1.txt", "a/new/sub/2.txt", "a/new/no id.txt", "a/new 2/3.txt", "a/new.txt", "a/new0" })
         {
             store.UpsertFile(path, @"C:\drive\" + path, path, fileId: 0, isPlaceholder: true, isDirectory: path.EndsWith('/'), size: 1, modifiedUtc: null);
@@ -114,13 +146,18 @@ public class SqliteMetadataStoreTests
         var path = TempDbPath();
         var store = new SqliteMetadataStore(path);
         store.Initialize();
-        store.SetConfig("RcloneFs", "box:");
-        Assert.Equal("box:", store.GetConfig("RcloneFs"));
+        store.Remote = "box:";
+        Assert.Equal("box:", store.Remote);
         Assert.Equal(0, store.Count());
+
+        // And what was downloaded for that drive and not put in place yet.
+        var downloads = Directory.CreateDirectory(SqliteMetadataStore.DownloadsFolder(path));
+        File.WriteAllText(Path.Combine(downloads.FullName, "part"), "x");
 
         SqliteMetadataStore.Delete(path);
 
         Assert.False(File.Exists(path));
+        Assert.False(Directory.Exists(downloads.FullName));
     }
 
     [Fact]

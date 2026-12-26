@@ -300,9 +300,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rclone = rclone;
         _store = new SqliteMetadataStore(dbPath);
         _log = log;
-        _keptVersions = new KeptVersions(dbPath + "-new");
+        _keptVersions = new KeptVersions(SqliteMetadataStore.DownloadsFolder(dbPath));
         _changes = new LocalChanges(_store);
-        _changes.Recorded += () => _scheduler?.RequestLocalRun();
+        _changes.Recorded += () =>
+        {
+            LookForUnsent();
+            _scheduler?.RequestLocalRun();
+        };
         _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
         _itemStates.FailingChanged += OnActivityChanged;
 
@@ -342,7 +346,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
         Failing: _itemStates.Failing,
-        Conflicts: _conflicts.Count);
+        Conflicts: _conflicts.Count,
+        HeldOpen: _retries.HeldOpen,
+        Looking: !_changesCounted,
+        Unsent: _changes.HasMoveOrDelete);
+
+    // Whether that was so when it was last told.
+    private int _unsent;
 
     // The steps of the run's plan not yet done, and the changes the last
     // plan kept while offline.
@@ -511,7 +521,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return ex is IOException && (ex.HResult & 0xFFFF) is SharingViolation or LockViolation;
     }
 
-    private static string UploadGroup(long transfer) => $"opencfdrive/{transfer}";
+    /// <summary>What rclone names an upload in its progress. Drives can share an rclone that the user runs.</summary>
+    private string UploadGroup(long transfer) => $"{SyncStatePaths.NameOf(_syncRootPath)}/{transfer}";
 
     private void KeepTransfer(Transfer ended)
     {
@@ -578,6 +589,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         Interlocked.Add(ref _sending, steps);
         OnActivityChanged();
+    }
+
+    /// <summary>Tells when the first delete or rename waits, and when the last one is over: thousands can be made at once.</summary>
+    private void LookForUnsent()
+    {
+        var unsent = _changes.HasMoveOrDelete ? 1 : 0;
+        if (Interlocked.Exchange(ref _unsent, unsent) != unsent)
+        {
+            OnActivityChanged();
+        }
     }
 
     private void SetWaiting(int changes)
@@ -686,6 +707,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
                 _connection.DirectoryListed += _ => _scheduler.RequestLocalRun();
+                _connection.ReadEnding += _changes.WasRead;
                 _connection.DownloadStarted += path =>
                 {
                     _downloads[path] = _transfers.Begin(TransferKind.Download, RelativeOf(path), SizeOf(path));
@@ -1366,9 +1388,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_changes.IsEmpty)
         {
             SetWaiting(0);
+            ChangesCounted();
             return;
         }
 
+        RecordMovedWithFolders();
         var pending = _changes.Pending();
         FinishFolderDeletes(pending);
         var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow);
@@ -1385,6 +1409,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _changes.Complete(dropped.Changes);
         }
 
+        LookForUnsent();
+
         // Where something was really changed here (not the client's own
         // writes, which the plan dropped), the folder is in use. Asked of the
         // disk once per file: the same uploads are marked as waiting below.
@@ -1399,6 +1425,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_server is { IsOnline: false })
         {
             ReportKeptOffline(plan);
+            ChangesCounted();
             _server.CheckNow();
             return;
         }
@@ -1479,6 +1506,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         SetSending(steps);
+        ChangesCounted();
         IDisposable? noListing = null;
         try
         {
@@ -1603,6 +1631,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             noListing?.Dispose();
             _beingSent.Clear(); // those that did not get their turn
             SetSending(0);
+            LookForUnsent();
         }
     }
 
@@ -1950,7 +1979,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     bool ILocalSide.Has(long fileId) => LocalFileVersion.FindIn(_syncRootPath, fileId) is not null;
 
-    bool ILocalSide.IsHydrating(string localPath) => _connection?.IsHydratingUnder(localPath) == true;
+    bool ILocalSide.IsBeingRead(string localPath) => _connection?.IsBeingRead(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);
 
@@ -1982,6 +2011,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         LocalChanges.MovedWithFolders(
             _changes.Pending(), localFolder, isNameOfAnother ? null : folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
             .ForEach(RecordMoved);
+
+    /// <summary>Before a plan, which looks at the drive as it is now: that a new folder was moved is told only after it was.</summary>
+    private void RecordMovedWithFolders()
+    {
+        lock (_reporting)
+        {
+            LocalChanges.MovedWithFolders(_changes.Pending(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
+        }
+    }
 
     private void RecordMoved(MovedItem? item)
     {
@@ -3087,7 +3125,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (!IsOwnChangeInFlight(localPath, remotePath, listedAt))
+                if (IsOwnChangeInFlight(localPath, remotePath, listedAt))
+                {
+                    // Such as the step of an edit that found this version, and
+                    // is not over yet: the next run puts it in place.
+                    LookAgainAtFolderOf(remotePath);
+                }
+                else
                 {
                     await ApplyServerVersionAsync(localPath, remotePath, version.Size, version.ModifiedUtc, version.Hash).ConfigureAwait(false);
                 }
@@ -4826,6 +4870,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>The look at the whole drive when the service starts is over.</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // The first run knows how many local changes there are from before the
+    // start: it sends them now, or they wait for the server (Activity).
+    private volatile bool _changesCounted;
+
+    private void ChangesCounted()
+    {
+        if (!_changesCounted)
+        {
+            _changesCounted = true;
+            OnActivityChanged();
+        }
+    }
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);

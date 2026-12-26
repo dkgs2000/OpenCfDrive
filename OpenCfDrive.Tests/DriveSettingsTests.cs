@@ -33,6 +33,84 @@ public sealed class DriveSettingsTests : IDisposable
         Assert.False(File.Exists(SettingsPath + ".tmp"));
     }
 
+    /// <summary>
+    /// The first drive is kept where the only one always was, the others in a
+    /// list, which a file with one drive does not have. When the first goes,
+    /// the next one takes its place. The other settings stay.
+    /// </summary>
+    [Fact]
+    public void SeveralDrives_AreKept_TheFirstWhereTheOnlyOneWas()
+    {
+        SavedDrive photos = new(@"D:\Photos", "Photos", "photos:"), work = new(@"D:\Work", null, "work:projects"), nas = new(@"E:\Nas", "Nas", "nas:");
+        var one = new DriveSettings { SyncRoot = photos.SyncRoot, DriveName = photos.DriveName, Remote = photos.Remote, Theme = AppTheme.Dark };
+        Assert.Equal([photos], one.Drives);
+        DriveSettingsFile.Save(one, SettingsPath);
+        Assert.DoesNotContain("Drives", File.ReadAllText(SettingsPath));
+
+        DriveSettingsFile.Save(one with { Drives = [.. one.Drives, work, nas] }, SettingsPath);
+        var three = DriveSettingsFile.Load(SettingsPath);
+        Assert.Equal((photos.SyncRoot, "photos:", AppTheme.Dark), (three.SyncRoot, three.Remote, three.Theme));
+        Assert.Equal([photos, work, nas], three.Drives);
+
+        var two = three with { Drives = [work, nas] };
+        Assert.Equal((work.SyncRoot, work.Remote, null, AppTheme.Dark), (two.SyncRoot, two.Remote, two.DriveName, two.Theme));
+        Assert.Equal([work, nas], two.Drives);
+        Assert.Equal([new SavedDrive(null, null, null)], (two with { Drives = [] }).Drives);
+    }
+
+    /// <summary>
+    /// Every drive runs with its own folder, name and remote and the settings
+    /// they share. One set in the environment is the only one.
+    /// </summary>
+    [Fact]
+    public void ResolveDrives_GivesEachItsOwn_AndOneForTheEnvironment()
+    {
+        var saved = new DriveSettings
+        {
+            RcloneConfig = @"C:\my.conf",
+            Drives = [new SavedDrive(@"D:\Photos", "Photos", "photos:"), new SavedDrive(@"D:\Work", null, "work")],
+        };
+
+        var drives = DriveSettingsFile.ResolveDrives(saved, _ => null);
+        Assert.Equal([(@"D:\Photos", "Photos", "photos:"), (@"D:\Work", "OpenCfDrive - Work", "work:")],
+            drives.Select(d => (d.SyncRoot.Value, d.DisplayName, d.Remote.Value)));
+        Assert.All(drives, d => Assert.Equal(@"C:\my.conf", d.RcloneConfig));
+
+        foreach (var variable in new[] { DriveSettingsFile.SyncRootVariable, DriveSettingsFile.RemoteVariable })
+        {
+            string? Environment(string name) => name == variable ? "env:" : null;
+            Assert.Equal([DriveSettingsFile.Resolve(saved, Environment)], DriveSettingsFile.ResolveDrives(saved, Environment));
+        }
+    }
+
+    [Fact]
+    public void FindDrive_TakesTheOneNamed_OrTheOnlyOne()
+    {
+        var two = DriveSettingsFile.ResolveDrives(
+            new DriveSettings { Drives = [new SavedDrive(@"D:\Photos", null, "photos:"), new SavedDrive(@"D:\Work", null, "work:")] }, _ => null);
+
+        Assert.Same(two[1], DriveSettingsFile.FindDrive(two, @"d:\work\"));
+        Assert.Same(two[0], DriveSettingsFile.FindDrive([two[0]], null));
+
+        foreach (var (folder, says) in new[] { (null, "There are 2 drives."), ("", "''"), (@"D:\", @"'D:\' is not the folder of a drive") })
+        {
+            var error = Assert.Throws<InvalidDataException>(() => DriveSettingsFile.FindDrive(two, folder));
+            Assert.StartsWith(says, error.Message);
+            Assert.EndsWith(@"'D:\Photos', 'D:\Work'.", error.Message);
+        }
+    }
+
+    /// <summary>What belongs to a drive goes by its folder, however that is written; two drives never write to one file.</summary>
+    [Fact]
+    public void EachDrive_HasItsOwnFiles()
+    {
+        static string[] Of(string folder) =>
+            [SyncStatePaths.DatabasePath(folder), SyncStatePaths.LogPath(folder), SyncStatePaths.RcloneLogPath(folder)];
+
+        Assert.Equal(Of(@"D:\Photos"), Of(@"d:\photos\"));
+        Assert.Equal(6, Of(@"D:\Photos").Concat(Of(@"D:\Work")).Distinct().Count());
+    }
+
     /// <summary>The theme is kept by its name, which reads back, and a file from before it has none.</summary>
     [Fact]
     public void TheTheme_IsKeptByName()
@@ -57,6 +135,7 @@ public sealed class DriveSettingsTests : IDisposable
 
         var error = Assert.Throws<InvalidDataException>(() => DriveSettingsFile.Load(SettingsPath));
         Assert.Contains(SettingsPath, error.Message);
+        Assert.Contains("Correct it and choose Start syncing, or delete it", error.Message); // the way out, as nothing is synced until then
     }
 
     [Fact]

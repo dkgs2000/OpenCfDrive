@@ -37,9 +37,9 @@ internal sealed partial class MainForm
         rclone.AddRow(Theme.Caption("Remote"), _rcloneRemote);
 
         var openLog = Theme.Button("Open");
-        openLog.Click += (_, _) => _app.OpenLog();
+        openLog.Click += (_, _) => Drive.OpenLog();
         var openRcloneLog = Theme.Button("Open");
-        openRcloneLog.Click += (_, _) => _app.OpenRcloneLog();
+        openRcloneLog.Click += (_, _) => Drive.OpenRcloneLog();
         var openSettings = Theme.Button("Show");
         openSettings.Click += (_, _) => _app.Open(Path.GetDirectoryName(DriveSettingsFile.Path)!);
         var files = new Card(3);
@@ -78,8 +78,8 @@ internal sealed partial class MainForm
     {
         ShowService(snapshot);
         ShowRclone(snapshot);
-        _logFile.Text = TrayApp.LogPath(snapshot);
-        _rcloneLogFile.Text = TrayApp.RcloneLogPath(snapshot);
+        _logFile.Text = snapshot.LogPath;
+        _rcloneLogFile.Text = snapshot.RcloneLogPath;
         _settingsFile.Text = DriveSettingsFile.Path;
     }
 
@@ -151,7 +151,7 @@ internal sealed partial class MainForm
         (_rcloneRemote.Text, _rcloneRemote.ForeColor) = rclone is null
             ? ("-", SystemColors.ControlText)
             : !snapshot.Settings.HasRemote && snapshot.Status is null
-                ? ("None chosen yet", SystemColors.ControlText)
+                ? (snapshot.NotSetUp ? "None chosen yet" : "-", SystemColors.ControlText)
                 : rclone.Remotes is null || name is null
                     ? (remote, SystemColors.ControlText)
                     : rclone.Remotes.Contains(name)
