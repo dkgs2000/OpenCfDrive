@@ -822,6 +822,8 @@ public sealed partial class MainFormLayoutTests
         var snapshot = running with { Status = running.Status with { State = state, Rclone = rclone } };
 
         Assert.True(snapshot.NeedsTheUser);
+        Assert.True(snapshot.LacksRclone); // one that is downloaded then starts it
+        Assert.False(running.LacksRclone);
         Assert.Equal(DriveIndicator.Problem, snapshot.Indicator);
         Assert.Equal(("rclone can't be started", rclone.Detail), (snapshot.Summary.Headline, snapshot.Summary.Detail));
     }

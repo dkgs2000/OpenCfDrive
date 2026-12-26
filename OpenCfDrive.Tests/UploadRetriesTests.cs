@@ -128,6 +128,19 @@ public sealed class UploadRetriesTests
         Assert.InRange(Assert.Single(told), TimeSpan.FromHours(24), TimeSpan.FromHours(25));
     }
 
+    /// <summary>S3 gives each request an id of its own, which is no new reason to tell of.</summary>
+    [Fact]
+    public void TheSameFailure_WithAnotherRequestId_IsToldOnce()
+    {
+        var retries = New();
+        var changed = _clock.GetUtcNow() - TimeSpan.FromHours(25);
+
+        Assert.Equal(
+            [false, false, true, false, false, false],
+            Enumerable.Range(0, 6).Select(i => retries.Failed(
+                File, $$"""{"error": "operation error S3: PutObject, https response error StatusCode: 403, RequestID: {{i}}A2F9, HostID: vPnk{{i}}/a=, api error AccessDenied: Access Denied"}""", changed).GivenUp));
+    }
+
     /// <summary>
     /// The PC is off every night, and each start begins with short waits: how
     /// long the file has waited tells. Not at its first failure: one moved
