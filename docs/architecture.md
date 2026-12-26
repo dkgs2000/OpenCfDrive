@@ -312,7 +312,7 @@ The invariants below spell out how.
       folders, for seeing whether one that is not listed there is empty here;
     - one with all below it (`LetGoUnder`) for removing a folder the server
       deleted, with the one it is in, where .NET looks it up; and for finding
-      the files in a folder that was set to "Always keep" or "Free up space".
+      the files in a folder that was set to "Always keep".
       Not for as long as those are downloaded.
 
     Letting go of a folder changes the times that the one above it keeps of it,
@@ -413,8 +413,9 @@ The invariants below spell out how.
   a delete.
 - **Free up space never drops the only copy of a change.** It removes the local
   copies of what the server has. A file with local changes it does not have yet
-  stays, and can be freed once it is uploaded; the platform's own refusal covers
-  only what in-sync tells.
+  stays, and is freed once it is uploaded; the platform's own refusal covers
+  only what in-sync tells. A file is checked and freed through one handle that
+  shares nothing, so no write comes in between, and one a program has open stays.
 - **A placeholder's size is the platform's record, not the file's.** A save
   in place leaves the platform's record at the old size. A file it made
   bigger, once freed, downloads back only that much and zeros after it. The
@@ -894,25 +895,28 @@ The invariants below spell out how.
   Explorer and Storage Sense only set the unpinned / pinned attribute (the same
   as `attrib +U` / `attrib +P`). The engine's watcher includes attribute changes
   and frees the file (`CfUpdatePlaceholder` with `DEHYDRATE` and the file's
-  size) or downloads it (`CfHydratePlaceholder`). On a folder, it applies to
-  the local files inside.
-  A file with local edits that have not been uploaded stays.
-  - "Free up space" is done once, and nothing is remembered of it. Windows takes
-    the mark off a file that is opened again. A folder's is taken off by the
-    engine before its files are freed: Windows reports any change in a folder as
-    a change of the folder, and not that it is the mark that changed, so with
-    the mark still on, each file saved in it would have what was opened since
-    freed again. Windows would also give the mark to every folder made in it or
-    moved to it. Windows does not report the top folder's own mark: each run
-    looks for it. (So a mark that an earlier version left on is acted on once
-    more after the update.) What is kept in the folder, by a mark of its own or
-    by a kept folder in it, stays. Only if the freed folder is itself in a kept
-    one do its files get the mark themselves, as Explorer gives it to them:
-    else they would be downloaded again.
+  size) or downloads it (`CfHydratePlaceholder`).
+  - "Free up space" goes by the mark of each file itself, and no mark is ever
+    taken off by the engine: that is Windows' part, and it does so when it
+    downloads the file. Nextcloud's client does the same (`statTypeVirtualFile`
+    in its `vfs_cfapi.cpp`). On a file that is on this PC the mark says that it is
+    still to be freed. On an online-only one it says no more than that, and stays.
+  - A file saved over without a download (truncated, or replaced by another one)
+    keeps its mark, so its new version is freed once it is uploaded. An empty
+    file that is on this PC keeps it too, and is freed after it is written to.
+  - Each full run looks for marked files, by the attributes it looks up anyway for
+    every file the store knows, and frees them. So it finds those Windows did not
+    report: many marked at once (the watcher can lose some), or while the service
+    was not running. It also tries again a file that could not be freed: one in
+    use, or with changes that are not on the server yet. That is logged once, and
+    the user is not told.
+  - A folder's own mark frees nothing. Explorer marks everything in the folder
+    with it, and `attrib +U` does with `/s /d`. Windows never takes it off, so if
+    it counted for the files inside, each one opened later would be freed again
+    and again. Windows gives it to the folders made in it, but not to files.
+    In a kept folder it still says that what comes to it later is not kept.
   - "Always keep" stays on. The folders seen with it are known in memory only, so
     that a kept folder is not gone through at each change in it.
-  - A file that is in use while its folder is freed stays on this PC: it is not
-    tried again.
   - A file that comes to a kept folder later, from the server or moved in
     online-only, is downloaded by the next full run.
 
@@ -1318,8 +1322,8 @@ move exist on only some remotes, so they aren't used either.
   raised as `CloudSyncEngine.GivenUp` too: an upload the server will not take
   (413 and 415 at once), or that still fails a day after the file was changed, a
   rename or delete the server refused, what was renamed while the service was
-  not running and could not be renamed on the server, "Free up space" that
-  failed, a file that is not kept any more, and a watcher that stopped. The
+  not running and could not be renamed on the server, a file that is not kept
+  any more, and a watcher that stopped. The
   service counts them in its status (`ProblemsReported`, `RecentProblems`), and
   the app shows a Windows notification for each new one (`ProblemNotifier`):
   several at once in one, the same problem again after 30 minutes. It also

@@ -158,7 +158,7 @@ the state and what it's doing, for example "Sending 3 changes and downloading
     server that refuses big uploads), or one that still fails a day after you
     changed the file. You're told once, and again only if it fails for another
     reason or after a restart;
-  - a rename, move or delete the server refused, or "Free up space" that failed;
+  - a rename, move or delete the server refused;
   - a drive that doesn't sync until you do something, such as one with a
     problem in its settings, or whose rclone is gone.
 
@@ -385,8 +385,10 @@ the same.
   is room, and until then the app lists it as not synced. On a folder, both
   apply to everything inside, and keeping a folder also downloads what is added
   to it on the server. Freeing up space is done once: a file you open later stays
-  on this PC again. A file with an edit that hasn't been uploaded yet, or that is
-  in use, isn't freed.
+  on this PC again. (One that a program saves over without opening it first is
+  freed again after its upload.) A file with an edit that hasn't been uploaded
+  yet, or that is in use, stays until it's uploaded and closed; the next sync
+  frees it then.
 
 ## Offline
 

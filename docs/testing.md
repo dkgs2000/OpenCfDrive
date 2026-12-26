@@ -393,8 +393,8 @@ first (`Get-Budget -TimeLookups`, `-HashesLocal`).
   plain read downloads it and the bytes stay
 - a lookup for a missing name returns immediately
 - the root has an Explorer (`SyncRootManager`) entry
-- `attrib +U` (Free up space) on a file and on a folder removes the local
-  copies; `attrib +P` (Always keep on this device) downloads without opening
+- `attrib +U` (Free up space) on a file, and on a folder with all that is in it
+  as Explorer does, removes the local copies; `attrib +P` (Always keep on this device) downloads without opening
 - an Explorer window can be opened at the sync root
 
 Whether a file is downloaded is checked by waiting on Windows' attribute change
