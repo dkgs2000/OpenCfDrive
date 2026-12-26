@@ -46,8 +46,8 @@ public sealed class SyncRootRegistrar
     /// does the Cloud Files driver registration (what CfRegisterSyncRoot does)
     /// and also registers the root with Explorer: a navigation pane entry with
     /// name and icon, the "Always keep on this device" / "Free up space" menu,
-    /// sync status, and Storage Sense. If the shell registration is not
-    /// available, it falls back to CfRegisterSyncRoot so syncing still works.
+    /// sync status, and Storage Sense. There is no other way: if Windows
+    /// refuses three times, the folder is no drive, and the message says why.
     /// </summary>
     /// <param name="name">The drive's name in Explorer, or null for the default (see <see cref="DisplayName"/>).</param>
     public RegistrationResult Register(
@@ -84,9 +84,8 @@ public sealed class SyncRootRegistrar
             catch (Exception ex)
             {
                 // Seen once on a fresh machine, where the first registrations
-                // also attach the Cloud Files filter to the volume. A failure
-                // here costs the drive its Explorer integration, so it is
-                // worth another try before falling back.
+                // also attach the Cloud Files filter to the volume, and now
+                // and then where several drives are registered at once.
                 failures.Add(ex.Message.Trim());
                 if (attempt < ShellRegisterAttempts)
                 {
@@ -95,12 +94,7 @@ public sealed class SyncRootRegistrar
             }
         }
 
-        var fallback = RegisterWithDriverOnly(syncRootPath, syncRootId, providerId);
-        return fallback with
-        {
-            Message = $"{fallback.Message} Explorer integration unavailable " +
-                      $"(StorageProviderSyncRootManager.Register: {string.Join("; ", failures.Distinct())}).",
-        };
+        return new RegistrationResult(false, $"Windows refused to register '{syncRootPath}' as a drive: {string.Join("; ", failures.Distinct())}.");
     }
 
     private const int ShellRegisterAttempts = 3;
@@ -132,8 +126,8 @@ public sealed class SyncRootRegistrar
             // The provider's own executable icon; set ApplicationIcon in the
             // service project to brand it.
             IconResource = $"{Environment.ProcessPath ?? "%SystemRoot%\\system32\\imageres.dll"},0",
-            // Same policies as the CfRegisterSyncRoot fallback below; see the
-            // comments there for why each one is set this way.
+            // Same policies as RegisterWithDriverOnly below; see the comments
+            // there for why each one is set this way.
             HydrationPolicy = StorageProviderHydrationPolicy.Full,
             HydrationPolicyModifier = StorageProviderHydrationPolicyModifier.None,
             PopulationPolicy = StorageProviderPopulationPolicy.Full,
@@ -271,6 +265,10 @@ public sealed class SyncRootRegistrar
     public static string? NameProblem(string name) =>
         name.TrimStart().StartsWith('@') ? "The drive's name can't start with @: Windows refuses such a name." : null;
 
+    /// <summary>
+    /// Registers a folder with the Cloud Files driver but not with Explorer:
+    /// for a moment, to clean up one that is a drive no more (<see cref="Unregister"/>).
+    /// </summary>
     /// <param name="providerName">Another program's, in the tests.</param>
     internal RegistrationResult RegisterWithDriverOnly(
         string syncRootPath,

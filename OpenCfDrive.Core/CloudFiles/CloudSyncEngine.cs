@@ -658,7 +658,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
-
             if (registered)
             {
                 _rc = new RcloneRcClient(_rclone);
@@ -754,6 +753,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     UnreadableItemsCleanup.Run(_store.GetAll().Select(row => row.LocalPath), _log, ReportProblem);
                 }
+            }
+            else
+            {
+                // The folder is no drive: nothing in it is watched, sent or changed.
+                throw new InvalidOperationException($"{registration.Message} Nothing is synced. Restart the drive, or Windows, to try again.");
             }
         }
         else

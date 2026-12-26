@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.Win32;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Interop;
+using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
 using Xunit.Abstractions;
 
@@ -158,6 +159,47 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
         finally
         {
             registrar.Unregister(syncRoot);
+            TryDelete(root);
+        }
+    }
+
+    /// <summary>
+    /// Windows refuses a drive (one inside another, here): the start fails and
+    /// says why, and the folder and what is in it stay as they are.
+    /// </summary>
+    [SkippableFact]
+    public async Task ADriveWindowsRefuses_FailsToStart_AndItsFolderIsLeftAlone()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-shell", Guid.NewGuid().ToString("N"));
+        var outer = Path.Combine(root, "drive");
+        var inner = Path.Combine(outer, "inner");
+        Directory.CreateDirectory(inner);
+        File.WriteAllText(Path.Combine(inner, "f.txt"), "mine");
+        var registrar = new SyncRootRegistrar();
+        try
+        {
+            Assert.True(registrar.Register(outer, Guid.NewGuid(), Guid.NewGuid()).Success);
+
+            var engine = new CloudSyncEngine(inner, "none:", new RcloneEndpoint("http://127.0.0.1:1"), Path.Combine(root, "state.db"), output.WriteLine);
+            await using (engine)
+            {
+                var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.InitializeAsync());
+                output.WriteLine(refused.Message);
+                Assert.Contains("Windows refused to register", refused.Message);
+            }
+
+            Assert.False(SyncRootRegistrar.IsShellRegistered(SyncRootRegistrar.ShellSyncRootId(inner)));
+            Assert.Equal("mine", File.ReadAllText(Path.Combine(inner, "f.txt")));
+            Assert.False(new CloudPlaceholderService().QueryState(Path.Combine(inner, "f.txt")).IsPlaceholder);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            registrar.Unregister(outer);
             TryDelete(root);
         }
     }

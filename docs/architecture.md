@@ -861,9 +861,13 @@ The invariants below spell out how.
     starts with `@` (it reads it as a resource reference, `E_FAIL`), so such a
     name is never used.
   - A failed registration is tried twice more (it failed once on a fresh
-    machine) before falling back to `CfRegisterSyncRoot` alone, with
-    `CF_REGISTER_FLAG_UPDATE` retries: the drive then syncs, but has no
-    Explorer entry until the next start. The log says which one happened.
+    machine, and does now and then where several drives are registered at once).
+    If Windows refuses all three, the drive fails: nothing is watched, sent or
+    changed, its state is "Problem" and a notification gives Windows' reason.
+    There is no second way to register that would leave a drive without its
+    Explorer entry. A refused call can take the online-only files of a drive
+    that was registered off the disk (they come back from the server when it is
+    next registered).
   - Unregistering goes by that id: `GetSyncRootInformationForFolder` throws and
     `GetCurrentSyncRoots` does not list these roots. Registration state is read
     from `HKLM\...\Explorer\SyncRootManager\<id>`.
