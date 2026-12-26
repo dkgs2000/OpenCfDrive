@@ -756,8 +756,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             else
             {
-                // The folder is no drive: nothing in it is watched, sent or changed.
-                throw new InvalidOperationException($"{registration.Message} Nothing is synced. Restart the drive, or Windows, to try again.");
+                // The folder is no drive: nothing in it is watched, sent or
+                // changed. Refusing may have taken what is online-only off it.
+                throw new InvalidOperationException(
+                    $"{registration.Message} Nothing is synced. Restart the drive, or Windows, to try again. " +
+                    "Until then files that were only online may be missing here; they are safe on the server.");
             }
         }
         else

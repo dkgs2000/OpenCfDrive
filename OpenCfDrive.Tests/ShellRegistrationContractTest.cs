@@ -164,8 +164,9 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Windows refuses a drive (one inside another, here): the start fails and
-    /// says why, and the folder and what is in it stay as they are.
+    /// Windows refuses a drive (here one inside another that nothing is
+    /// connected to): the start fails and says why, and the folder and what is
+    /// in it stay as they are.
     /// </summary>
     [SkippableFact]
     public async Task ADriveWindowsRefuses_FailsToStart_AndItsFolderIsLeftAlone()
@@ -199,6 +200,7 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
         finally
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            registrar.Unregister(inner); // should a Windows take it after all
             registrar.Unregister(outer);
             TryDelete(root);
         }
