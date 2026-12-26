@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
@@ -180,6 +182,10 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await failed.WaitAsync(Timeout);
         Assert.Equal("old", File.ReadAllText(file));
         Assert.Single(drive.Problems);
+        Assert.Equal((0, 1), (drive.Engine.Activity.Failing, drive.Engine.Activity.NotReceived));
+        var notSynced = Assert.Single(drive.Engine.NotSynced());
+        Assert.Equal("docs/kept.txt", notSynced.Path);
+        Assert.NotNull(notSynced.RetryAt);
 
         server.Refuses = null;
         var applied = drive.Next("the new version is on this PC");
@@ -187,6 +193,9 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await applied.WaitAsync(Timeout);
         Assert.Equal("new version", File.ReadAllText(file));
         Assert.Single(drive.Problems);
+        Assert.Empty(drive.Engine.NotSynced());
+        Assert.Equal(0, drive.Engine.Activity.NotReceived);
+        Assert.Empty(drive.GivenUp); // the icon showed it: no notification
     }
 
     /// <summary>
@@ -412,11 +421,13 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
             await inUse.WaitAsync(Timeout);
         }
 
+        Assert.Equal("docs/kept.txt", Assert.Single(drive.Engine.NotSynced()).Path);
         Assert.Equal("old", File.ReadAllText(file));
         var applied = drive.Next("the new version is on this PC");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await applied.WaitAsync(Timeout);
         Assert.Equal("new version", File.ReadAllText(file));
+        Assert.Empty(drive.Engine.NotSynced());
         Assert.Equal(2, server.Downloads.Count); // the old version, and the new one once
     }
 
@@ -472,6 +483,39 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         Assert.False(File.Exists(Path.Combine(drive.PathOf("docs"), "passing.tmp")), "It is still here.");
         Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A kept folder whose files could not be found: the next sync downloads them, so there is no notification.</summary>
+    [SkippableFact]
+    public async Task AFolderThatCouldNotBeReadToKeepIt_IsDownloadedByTheNextSync()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var kept = drive.Next("Always keep on this device: downloaded 'docs/kept.txt'");
+
+        // No program may list what is in the folder.
+        var docs = new DirectoryInfo(drive.PathOf("docs"));
+        var noListing = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.ListDirectory, AccessControlType.Deny);
+        var access = docs.GetAccessControl();
+        access.AddAccessRule(noListing);
+        docs.SetAccessControl(access);
+        try
+        {
+            var failed = drive.Next("\"Always keep on this device\" failed for 'docs'");
+            Mark(docs.FullName, Pinned);
+            await failed.WaitAsync(Timeout);
+        }
+        finally
+        {
+            access.RemoveAccessRule(noListing);
+            docs.SetAccessControl(access);
+        }
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await kept.WaitAsync(Timeout);
+        Assert.Empty(drive.GivenUp);
     }
 
     /// <summary>A file freed up on its own in a kept folder stays online-only, also after the server changes it.</summary>
@@ -701,6 +745,7 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
             await stays.WaitAsync(Timeout);
             Assert.Equal((true, true), (IsMarked(file), CloudPlaceholderService.HasLocalData(file)));
             Assert.DoesNotContain(drive.Problems, problem => problem.Contains("kept.txt", StringComparison.Ordinal));
+            Assert.Empty(drive.GivenUp);
         }
         finally
         {

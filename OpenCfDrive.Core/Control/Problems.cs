@@ -3,8 +3,8 @@ using System.Text.RegularExpressions;
 namespace OpenCfDrive.Core.Control;
 
 /// <summary>
-/// The sync problems a service has had since it started: a count that only
-/// grows, and the latest few. The app compares the count with what it last
+/// The sync problems a service has had since it started that nothing gets over
+/// by itself: a count that only grows, and the latest few. The app compares the count with what it last
 /// told the user about.
 /// </summary>
 public sealed class ProblemLog
@@ -52,10 +52,10 @@ public sealed class ProblemLog
 public sealed record ProblemNotice(string Title, string Text);
 
 /// <summary>
-/// Decides what the app tells the user about the service's sync problems,
-/// from the status it reads every few seconds: each new problem once, several
-/// at once in one notification, and the same problem again (a file that keeps
-/// failing at every sync run) only after <see cref="RepeatAfter"/>. When the
+/// Decides what the app notifies the user of, from the status it reads every
+/// few seconds: each new problem that nothing gets over by itself once,
+/// several at once in one notification, and the same problem again (a delete
+/// tried again and refused again) only after <see cref="RepeatAfter"/>. When the
 /// app starts while the service runs, what happened before is not told again;
 /// a service that started anew while the app runs starts from nothing.
 /// </summary>
@@ -104,18 +104,11 @@ public sealed class ProblemNotifier(TimeProvider? time = null)
             _told[text] = now;
         }
 
-        // A conflict is a problem of its own kind: both versions were synced,
-        // and the user is to choose.
-        var conflicts = fresh.Count(text => text.StartsWith(ProblemText.Conflict, StringComparison.Ordinal));
         return fresh.Count switch
         {
             0 => null,
-            1 => new ProblemNotice(conflicts == 1 ? $"{who} found a conflict" : $"{who} couldn't sync", fresh[0]),
-            _ => new ProblemNotice(
-                conflicts == fresh.Count ? $"{who} found {conflicts} conflicts"
-                    : conflicts > 0 ? $"{who} had {fresh.Count} problems"
-                    : $"{who} couldn't sync {fresh.Count} items",
-                $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
+            1 => new ProblemNotice($"{who} couldn't sync", fresh[0]),
+            _ => new ProblemNotice($"{who} couldn't sync {fresh.Count} items", $"{fresh[^1]} (and {fresh.Count - 1} more; click for details)"),
         };
     }
 }
@@ -135,7 +128,7 @@ public static partial class ProblemText
     /// <summary>Only why: what the server said, else the message itself.</summary>
     public static string Reason(string message)
     {
-        var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">");
+        var text = RequestId().Replace(message, "").Replace("\\u003c", "<").Replace("\\u003e", ">");
         var said = HtmlTitle().Match(text) is { Success: true } title
             ? title.Groups[1].Value.Trim()
             : RcloneError().Match(text) is { Success: true } error ? error.Groups[1].Value.Trim() : null;
@@ -144,7 +137,7 @@ public static partial class ProblemText
 
     public static string Summarize(string message)
     {
-        var text = message.Replace("\\u003c", "<").Replace("\\u003e", ">").Replace("\\n", "\n").Replace("\\r", "\r");
+        var text = RequestId().Replace(message, "").Replace("\\u003c", "<").Replace("\\u003e", ">").Replace("\\n", "\n").Replace("\\r", "\r");
 
         // The part before rclone's raw answer: what failed, and for which file.
         var cut = text.IndexOfAny(['{', '\n']);
@@ -172,6 +165,11 @@ public static partial class ProblemText
     // rclone's remote control wrapping the server's answer: ": operations/copyfile failed (500)".
     [GeneratedRegex(@":\s*[a-z]+/[a-z]+ failed \(\d{3}\)")]
     private static partial Regex RcWrapper();
+
+    // What the server calls the request (S3: ", RequestID: 4442587FB7D0A2F9, HostID: vPnk…"):
+    // another at each try, which would make the same failure a new one each time.
+    [GeneratedRegex(@",?\s*\b(request|host)[ -]?id:\s*[^,""\\\s<]*", RegexOptions.IgnoreCase)]
+    private static partial Regex RequestId();
 
     // A quoted Windows path: shown by its last part, the file or folder name.
     [GeneratedRegex(@"'([A-Za-z]:\\[^']+)'")]

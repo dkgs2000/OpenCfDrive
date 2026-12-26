@@ -23,12 +23,12 @@ internal interface IDriveHost
     /// <summary>There are others in the settings, or what they say of one changed.</summary>
     void DrivesChanged();
 
-    /// <summary>Tells the user of trouble, in a notification that leads to the drive's status.</summary>
+    /// <summary>
+    /// Tells the user of trouble that nothing gets over by itself, in a
+    /// notification that leads to the drive's status. All else is the icon's.
+    /// </summary>
     /// <param name="drive">Null when it is not about one of them.</param>
     void Warn(Drive? drive, string title, string text);
-
-    /// <summary>Tells the user that the drive went offline, in one notification with the others that are.</summary>
-    void WentOffline(Drive drive, string why);
 
     /// <summary>Tells the user why something they asked for did not work.</summary>
     void ShowProblem(string problem, Drive drive);
@@ -42,8 +42,8 @@ internal interface IDriveHost
 
 /// <summary>
 /// One drive as the app runs it: what is known of it, its start, stop and
-/// "Sync now", its start again after a crash, and the user told of each
-/// failure. What is shown of it is the app's (<see cref="IDriveHost"/>).
+/// "Sync now", its start again after a crash, and the user told of what
+/// nothing gets over by itself. What is shown of it is the app's (<see cref="IDriveHost"/>).
 /// </summary>
 internal sealed class Drive : IDrive, IDisposable
 {
@@ -174,7 +174,8 @@ internal sealed class Drive : IDrive, IDisposable
 
     /// <summary>
     /// The service ended. A crash (see <see cref="ServiceRestarts.IsCrash"/>)
-    /// starts it again and says so, unless it keeps crashing. A stop someone
+    /// starts it again, which only the log says, unless it keeps crashing:
+    /// then it stays stopped, and the user is told. A stop someone
     /// asked for is left alone, as is any end during the app's own start,
     /// stop or save, which starts the service again itself where it should.
     /// </summary>
@@ -200,10 +201,6 @@ internal sealed class Drive : IDrive, IDisposable
         }
 
         _host.Log($"The sync service of {Name} crashed ({crash}). Starting it again.");
-        _host.Warn(
-            this,
-            $"{_host.Called(this)}: syncing started again",
-            $"The sync service crashed ({crash}) and was started again.");
         Tell(await RunAsync("Starting again", StartServiceAsync));
     }
 
@@ -246,9 +243,9 @@ internal sealed class Drive : IDrive, IDisposable
 
     /// <summary>
     /// A change the service told: the icon follows at once. A new state, a
-    /// new sync problem, or another number of files not synced or of conflicts
-    /// also reads the whole status, which says more (which files, and why)
-    /// and notifies the user.
+    /// new problem the user is to be told of, or another number of files not
+    /// synced or of conflicts also reads the whole status, which says more
+    /// (which files, and why).
     /// </summary>
     private void OnPulse(ServicePulse pulse)
     {
@@ -261,7 +258,7 @@ internal sealed class Drive : IDrive, IDisposable
         _monitor.Apply(pulse);
         if (before is not null && before.ProcessId == pulse.ProcessId &&
             (pulse.State != before.State || pulse.ProblemsReported != before.ProblemsReported ||
-             pulse.Activity.Failing != (before.Activity?.Failing ?? 0) ||
+             pulse.Activity.NotSynced != (before.Activity?.NotSynced ?? 0) ||
              pulse.Activity.Conflicts != (before.Activity?.Conflicts ?? 0)))
         {
             _ = RefreshAsync();
@@ -269,34 +266,28 @@ internal sealed class Drive : IDrive, IDisposable
     }
 
     /// <summary>
-    /// Tells the user about every failure: the drive itself in trouble or
-    /// offline (once per new state), and each file or folder that could not
-    /// be synced or is in conflict (see <see cref="ProblemNotifier"/>).
+    /// Tells the user what nothing gets over by itself: that the drive does
+    /// not sync until they do something (<see cref="DriveSnapshot.NeedsTheUser"/>,
+    /// once per new state), and each change that was given up (see
+    /// <see cref="ProblemNotifier"/>). The icon shows everything else that is
+    /// wrong for as long as it is: a server that can't be reached, what is
+    /// tried again, conflicts.
     /// </summary>
     private void TellProblems(DriveSnapshot snapshot)
     {
-        var (health, headline, detail) = snapshot.Summary;
-        var offline = snapshot.Status?.State == ServiceState.Offline;
+        var (_, headline, detail) = snapshot.Summary;
         if (snapshot.SettingsProblem is not null)
         {
             // Every drive's: told once (DriveList). The files of one that runs are still its own.
         }
-        else if (health != Health.Problem && !offline)
+        else if (!snapshot.NeedsTheUser)
         {
             _stateTold = null;
         }
         else if (headline != _stateTold)
         {
             _stateTold = headline;
-            if (health == Health.Problem)
-            {
-                _host.Warn(this, $"{_host.Called(this)}: {headline}", detail);
-            }
-            else
-            {
-                _host.WentOffline(this, detail);
-            }
-
+            _host.Warn(this, $"{_host.Called(this)}: {headline}", detail);
             return;
         }
 
@@ -338,8 +329,8 @@ internal sealed class Drive : IDrive, IDisposable
     /// it keeps current, without waiting for each one's turn. Meanwhile the
     /// icon's tooltip, its menu and the window's button say that it is
     /// checking; syncing can still be stopped. A run that did not finish is
-    /// told. So is a drive that is offline afterwards (the server cannot be
-    /// reached), in the notification a drive going offline always gets.
+    /// told, as the user asked for it. That the server cannot be reached, the
+    /// icon shows.
     /// </summary>
     public async Task SyncNowAsync()
     {
@@ -350,7 +341,7 @@ internal sealed class Drive : IDrive, IDisposable
 
         var root = latest.Settings.SyncRoot.Value;
         var wasOffline = latest.Status?.State == ServiceState.Offline;
-        var (actions, told) = (_actions, _stateTold);
+        var actions = _actions;
         ShowChecking(true);
         bool finished;
         try
@@ -373,14 +364,6 @@ internal sealed class Drive : IDrive, IDisposable
         if (_closed)
         {
             return;
-        }
-
-        // The user asked, so a drive in trouble is told again, even one that
-        // was offline before; not twice, when this run's result was told as
-        // it came.
-        if (finished && _stateTold == told)
-        {
-            _stateTold = null;
         }
 
         await RefreshAsync();
@@ -422,7 +405,7 @@ internal sealed class Drive : IDrive, IDisposable
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
-            // Still offline, which is told next, or the app is closing.
+            // Still offline, as the icon shows, or the app is closing.
         }
         finally
         {

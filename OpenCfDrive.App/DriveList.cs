@@ -623,7 +623,7 @@ internal sealed class DriveList(IDriveHost host, SynchronizationContext ui) : ID
         await CheckRcloneAsync();
         var waiting = _drives
             .Where(drive => drive is { Busy: false, Entry.MayRun: true, Settings.ManageRclone: true } &&
-                            (!drive.IsRunning || drive.Latest?.Status?.Rclone?.State is "NotFound" or "Failed"))
+                            (!drive.IsRunning || drive.Latest is { LacksRclone: true } or { Status.Rclone.State: "Failed" }))
             .ToList();
         return await Drive.RunAsync(waiting, _rclone, "Starting", async () =>
             await TogetherAsync(waiting, drive => drive.StopServiceAsync()) ?? await StartTogetherAsync(waiting));

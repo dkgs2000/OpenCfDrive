@@ -82,10 +82,11 @@ public sealed class SyncWorker(
             windows: new ExplorerWindows(msg => logger.LogInformation("{Message}", msg)),
             reads: new FolderReads(msg => logger.LogInformation("{Message}", msg)));
 
-        // Every failed sync step, for the app to tell the user about.
-        _engine.ProblemReported += message =>
+        // Every failed sync step is logged; only what nothing tries again is
+        // for the app to notify the user of.
+        _engine.ProblemReported += message => logger.LogWarning("{Message}", message);
+        _engine.GivenUp += message =>
         {
-            logger.LogWarning("{Message}", message);
             _problems.Report(message);
             Changed();
         };
