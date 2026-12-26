@@ -503,9 +503,9 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         Assert.Equal(["/docs/kept.txt", "/docs/next.txt"], server.Downloads);
     }
 
-    /// <summary>"Free up space" on a folder with an edit on its way in it: the edit stays, and can be freed once it is sent.</summary>
+    /// <summary>"Free up space" on a folder with an edit on its way in it: the edit stays until it is sent, and is freed by the next sync then.</summary>
     [SkippableFact]
-    public async Task AnEditInAFolderThatIsFreed_StaysOnThisPC()
+    public async Task AnEditInAFolderThatIsFreed_IsFreedOnceItIsSent()
     {
         SkipIfUnavailable();
         using var env = RcloneTestEnvironment.Start();
@@ -520,13 +520,14 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         var stays = drive.Next("Free up space: kept 'docs/edited.txt'");
         await FreeAsync(drive, "docs");
         await stays.WaitAsync(Timeout);
+        await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.True(CloudPlaceholderService.HasLocalData(file), "The edit was freed.");
+        Assert.Equal((false, true), (IsMarked(docs), IsMarked(file)));
+
+        var freed = drive.Next("Free up space: removed the local copy of 'docs/edited.txt'");
         server.Release();
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await drive.RestAsync();
-        Assert.True(CloudPlaceholderService.HasLocalData(file), "The edit was freed.");
-
-        var freed = drive.Next("Free up space: removed the local copy of 'docs/edited.txt'");
-        await FreeAsync(drive, "docs");
         await freed.WaitAsync(Timeout);
         Assert.False(CloudPlaceholderService.HasLocalData(file));
         Assert.Equal("edited", RcloneTestEnvironment.GetFile(env.WebDavUrl, "docs/edited.txt"));
@@ -558,6 +559,216 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await FreeAsync(drive, "other");
         Assert.Single(drive.Logged, message => message.Contains("'docs' was marked", StringComparison.Ordinal));
         Assert.True(CloudPlaceholderService.HasLocalData(file), "The file opened later was freed.");
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// A file another program has open stays, whatever that lets others do with
+    /// it, and keeps its mark; the first sync after it was closed frees it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, FileShare.Read)]
+    [InlineData(true, FileShare.Read)]
+    [InlineData(true, FileShare.ReadWrite | FileShare.Delete)]
+    public async Task AFileInUse_IsFreedByTheSyncAfterItWasClosed(bool byItsFolder, FileShare share)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var docs = drive.PathOf("docs");
+        var file = Path.Combine(docs, "kept.txt");
+        Run($"/c type \"{file}\" > nul");
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, share))
+        {
+            var stays = drive.Next("Free up space: kept 'docs/kept.txt'");
+            Mark(byItsFolder ? docs : file, Unpinned);
+            await stays.WaitAsync(Timeout);
+            await SyncAndFreeAsync(drive);
+            await SyncAndFreeAsync(drive);
+            Assert.True(CloudPlaceholderService.HasLocalData(file), "The file in use was freed.");
+            Assert.Equal((false, true), (IsMarked(docs), IsMarked(file)));
+        }
+
+        await SyncAndFreeAsync(drive);
+        Assert.False(CloudPlaceholderService.HasLocalData(file), "The file was not freed once it was closed.");
+        Assert.Single(drive.Logged, message => message.Contains("Free up space: kept", StringComparison.Ordinal));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// Marked while nothing told the drive of it (it was not running, or too
+    /// much was marked at once): the next sync frees the files, those of a
+    /// folder that only is marked itself too, and takes the marks off the
+    /// folders. What is opened later stays.
+    /// </summary>
+    [SkippableFact]
+    public async Task MarksSetWhileTheServiceWasStopped_AreActedOnByTheFirstSync()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        foreach (var name in new[] { "docs/sub/deep/a.txt", "other/b.txt", "never/c.txt" })
+        {
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, name, "1"u8.ToArray());
+        }
+
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        string[] files = [drive.PathOf(@"docs\kept.txt"), drive.PathOf(@"docs\sub\deep\a.txt"), drive.PathOf(@"other\b.txt")];
+        string[] folders = [drive.PathOf("docs"), drive.PathOf(@"docs\sub"), drive.PathOf(@"docs\sub\deep"), drive.PathOf("never")];
+        Run($"/c dir /s /b \"{drive.PathOf("docs")}\" \"{drive.PathOf("other")}\"");
+        Assert.All(files, file => Run($"/c type \"{file}\" > nul"));
+        await drive.RestAsync();
+        await drive.StopAsync();
+        Assert.All(folders.Append(files[2]), path => Mark(path, Unpinned));
+
+        await drive.StartAsync();
+        await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.DoesNotContain(files, CloudPlaceholderService.HasLocalData);
+        Assert.DoesNotContain(folders, IsMarked);
+        Assert.True(new CloudPlaceholderService().QueryState(folders[3]).Partial, "A folder never opened was listed for its mark.");
+
+        // Opened again, they are not marked, whoever marked them.
+        Assert.All(files, file => Run($"/c type \"{file}\" > nul"));
+        await SyncAndFreeAsync(drive);
+        Assert.All(files, file => Assert.True(CloudPlaceholderService.HasLocalData(file), "A file opened later was freed."));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// Many folders marked, and the service stopped soon after it started on
+    /// them: the next start goes on, until all is freed and no folder is marked.
+    /// </summary>
+    [SkippableFact]
+    public async Task ManyMarkedFolders_AreAllFreed_AlsoWhenTheServiceIsStoppedPartway()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        var names = Enumerable.Range(0, 60).Select(number => $"many/folder{number}/file.txt").ToList();
+        names.ForEach(name => RcloneTestEnvironment.PutFile(env.WebDavUrl, name, "1"u8.ToArray()));
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        Run($"/c dir /s /b \"{drive.PathOf("many")}\" > nul");
+        var files = names.Select(name => drive.PathOf(name.Replace('/', '\\'))).ToList();
+        Run($"/c for /r \"{drive.PathOf("many")}\" %f in (*.txt) do @type \"%f\" > nul");
+        await drive.RestAsync();
+        await drive.StopAsync();
+        Assert.All(files, file => Assert.True(CloudPlaceholderService.HasLocalData(file)));
+        var folders = files.Select(file => Path.GetDirectoryName(file)!).ToList();
+        folders.ForEach(folder => Mark(folder, Unpinned));
+
+        // Held at the first file it frees, until it was told to stop.
+        using var stopped = new ManualResetEventSlim();
+        drive.OnLogged = message =>
+        {
+            if (message.Contains("Free up space: removed the local copy of", StringComparison.Ordinal))
+            {
+                stopped.Wait(Timeout);
+            }
+        };
+        var first = drive.Next("Free up space: '"); // it began on a folder
+        await drive.StartAsync();
+        await first.WaitAsync(Timeout);
+        await drive.StopAsync();
+        stopped.Set();
+        drive.OnLogged = null;
+        await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+        Assert.Contains(files, CloudPlaceholderService.HasLocalData);
+        Assert.All(files, file => Assert.True(
+            !CloudPlaceholderService.HasLocalData(file) || IsMarked(file) || IsMarked(Path.GetDirectoryName(file)!), "A file is still here, and nothing says that it is to be freed."));
+
+        await drive.StartAsync();
+        await SyncAndFreeAsync(drive);
+        Assert.DoesNotContain(files, CloudPlaceholderService.HasLocalData);
+        Assert.DoesNotContain(folders, IsMarked);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>A marked folder that could not be read (a folder in it keeps us out) is freed by the first sync that can.</summary>
+    [SkippableFact]
+    public async Task AFolderThatCouldNotBeRead_IsFreedByALaterSync()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/sub/file.txt", "1"u8.ToArray());
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var (docs, file) = (drive.PathOf("docs"), drive.PathOf(@"docs\kept.txt"));
+        Run($"/c dir /s /b \"{docs}\" > nul & type \"{file}\" > nul");
+        await drive.RestAsync();
+
+        var user = $"*{System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value}";
+        Run($"/c icacls \"{drive.PathOf(@"docs\sub")}\" /deny {user}:(RD) > nul");
+        try
+        {
+            Mark(docs, Unpinned);
+            await SyncAndFreeAsync(drive);
+            await SyncAndFreeAsync(drive);
+            Assert.Equal((true, true), (IsMarked(docs), CloudPlaceholderService.HasLocalData(file)));
+        }
+        finally
+        {
+            Run($"/c icacls \"{drive.PathOf(@"docs\sub")}\" /remove:d {user} > nul");
+        }
+
+        await SyncAndFreeAsync(drive);
+        Assert.Equal((false, false), (IsMarked(docs), CloudPlaceholderService.HasLocalData(file)));
+        Assert.Empty(drive.Problems); // nothing to tell the user: it is tried again
+    }
+
+    /// <summary>A file whose state could not be read when its folder was freed gets the mark, and is freed later.</summary>
+    [SkippableFact]
+    public async Task AFileThatFailed_KeepsAMark_AndIsFreedByALaterSync()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var (docs, file) = (drive.PathOf("docs"), drive.PathOf(@"docs\kept.txt"));
+        Run($"/c type \"{file}\" > nul");
+        await drive.RestAsync();
+
+        drive.Sql("ALTER TABLE Files RENAME TO FilesAway");
+        try
+        {
+            await FreeAsync(drive, "docs");
+            await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+            Assert.Equal((false, true, true), (IsMarked(docs), IsMarked(file), CloudPlaceholderService.HasLocalData(file)));
+        }
+        finally
+        {
+            drive.Sql("ALTER TABLE FilesAway RENAME TO Files");
+        }
+
+        await SyncAndFreeAsync(drive);
+        Assert.False(CloudPlaceholderService.HasLocalData(file), "The file was not freed by the next sync.");
+    }
+
+    /// <summary>
+    /// A copy of an online-only file is a file made here, for which nobody
+    /// asked to free up space: Windows copies the mark with it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(3)]
+    [InlineData(20 * 1024 * 1024)]
+    public async Task ACopyOfAnOnlineOnlyFile_StaysOnThisPC(int size)
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, "docs/source.bin", new byte[size]);
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+        var (source, copy) = (drive.PathOf(@"docs\source.bin"), drive.PathOf(@"docs\copy.bin"));
+        Mark(source, Unpinned);
+
+        var uploaded = drive.Next("Uploaded 'docs/copy.bin'");
+        Run($"/c copy \"{source}\" \"{copy}\" > nul");
+        output.WriteLine($"copied: source {File.GetAttributes(source):X}, copy {File.GetAttributes(copy):X}");
+        await uploaded.WaitAsync(Timeout);
+        await drive.RestAsync();
+        await SyncAndFreeAsync(drive);
+        Assert.True(CloudPlaceholderService.HasLocalData(copy), "The copy was freed.");
+        Assert.True(CloudPlaceholderService.HasLocalData(source), "The file that was read for it was freed.");
         Assert.Empty(drive.Problems);
     }
 
@@ -835,6 +1046,17 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         File.SetAttributes(drive.PathOf(folder), File.GetAttributes(drive.PathOf(folder)) | Unpinned);
         await marked.WaitAsync(Timeout);
     }
+
+    /// <summary>A sync, and what it frees.</summary>
+    private static async Task SyncAndFreeAsync(Drive drive)
+    {
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.WhenMarksAreActedOnAsync().WaitAsync(Timeout);
+    }
+
+    private static void Mark(string path, FileAttributes mark) => File.SetAttributes(path, File.GetAttributes(path) | mark);
+
+    private static bool IsMarked(string path) => (File.GetAttributes(path) & Unpinned) != 0;
 
     /// <summary>docs\kept.txt, set to "Always keep on this device" as Explorer does, and downloaded by that.</summary>
     private static async Task<string> KeepAsync(Drive drive, bool byItsFolder = false)

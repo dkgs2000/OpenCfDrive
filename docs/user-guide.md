@@ -381,7 +381,7 @@ the same.
   apply to everything inside, and keeping a folder also downloads what is added
   to it on the server. Freeing up space is done once: a file you open later stays
   on this PC again. A file with an edit that hasn't been uploaded yet, or that is
-  in use, isn't freed.
+  in use, stays until it's uploaded and closed; the next sync frees it then.
 
 ## Offline
 
