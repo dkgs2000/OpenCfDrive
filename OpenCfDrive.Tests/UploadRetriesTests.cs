@@ -80,6 +80,42 @@ public sealed class UploadRetriesTests
         Assert.True(retries.Failed(File, "another reason").New);
     }
 
+    /// <summary>Only a file whose next try is a day away is worth a notification, and one for each reason.</summary>
+    [Fact]
+    public void WhatTheServerWillNotTake_IsGivenUpAtOnce_AndToldOnceForEachReason()
+    {
+        const string tooLarge = "413 Payload Too Large";
+        var retries = New();
+
+        Assert.True(retries.Failed(File, tooLarge).GivenUp);
+        Assert.False(retries.Failed(File, tooLarge).GivenUp);
+        retries.MakeAllDue(); // the user knows: Sync now is not a new reason
+        Assert.False(retries.Failed(File, tooLarge).GivenUp);
+
+        Assert.True(retries.Failed(File, "415 Unsupported Media Type").GivenUp);
+        retries.Forget(File);
+        Assert.True(retries.Failed(File, tooLarge).GivenUp);
+    }
+
+    [Fact]
+    public void WhatKeepsFailing_IsGivenUpAfterADay()
+    {
+        var retries = New();
+
+        Assert.Equal(
+            [false, false, false, false, false, false, true, false],
+            Enumerable.Range(0, 8).Select(_ => retries.Failed(File, "507 Insufficient Storage").GivenUp));
+    }
+
+    /// <summary>Asked again within the hour, whatever comes: often a firewall that lets it through some time.</summary>
+    [Fact]
+    public void WhatTheServerForbids_IsNeverGivenUp()
+    {
+        var retries = New();
+
+        Assert.All(Enumerable.Range(0, 20), _ => Assert.False(retries.Failed(File, "403 Forbidden").GivenUp));
+    }
+
     [Fact]
     public void AFileOpenElsewhere_IsDueAtEveryRun_AndThenWaitsFromTheStart()
     {
@@ -90,7 +126,7 @@ public sealed class UploadRetriesTests
         Assert.True(Assert.Single(retries.Due()).InUse);
         Assert.Equal(1, retries.HeldOpen);
 
-        var (retry, isNew) = retries.Failed(File, "no");
+        var (retry, isNew, _) = retries.Failed(File, "no");
         Assert.Equal((UploadRetries.First, true), (retry.Wait, isNew));
     }
 

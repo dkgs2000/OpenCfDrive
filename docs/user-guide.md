@@ -123,7 +123,7 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 |---|---|
 | The plain icon | Up to date: connected, with nothing to send or download. |
 | A blue arrow | Syncing: starting, sending your changes, or downloading. |
-| An amber "!" | Some files couldn't be synced, or are in [conflict](#conflicts). Explorer marks them **Couldn't sync** and **Conflict copy**; the app lists them, with what went wrong or what to do. |
+| An amber "!" | Something couldn't be synced, in either direction, or is in [conflict](#conflicts). The app lists each, with what went wrong or what to do, until it's over. Explorer marks files that couldn't be sent **Couldn't sync**, and conflict copies **Conflict copy**. |
 | A red cross | Nothing syncs: a problem with the settings, rclone or the sync service. |
 | Grey, with a line through | Offline: the server can't be reached. Your changes wait for it. |
 | Grey, with a pause sign | The sync service isn't running. |
@@ -147,20 +147,24 @@ the state and what it's doing, for example "Sending 3 changes and downloading
   app, and syncing carries on in the background.
 - The installed app **starts when you sign in** to Windows. You can turn that
   off on the General page.
-- **If the sync service crashes,** the app starts it again at once and tells
-  you. After three such restarts within an hour it leaves the service stopped
-  and tells you; start it again from the menu. A service you stop, or that
+- **If the sync service crashes,** the app starts it again at once. After
+  three such restarts within an hour it leaves the service stopped and tells
+  you; start it again from the menu. A service you stop, or that
   the installer stops, stays stopped. The app's error log (see
   [Where things are kept](#where-things-are-kept)) notes each crash with
   Windows' code for it. While the app is closed, nothing restarts the service.
-- **A notification tells you about every problem:** a file or folder that
-  couldn't be synced (with the server's answer, for example "413 Payload Too
-  Large" from a server that refuses big uploads), a download that failed, a
-  [conflict](#conflicts), and the drive going offline or stopping. Several at
-  once come as one. A file that keeps failing is tried again by itself, less
-  and less often, and announced again only when it fails for another reason.
-  Click the notification to open the app, whose Recent activity has the
-  details.
+- **A notification comes only for what won't get over by itself:**
+  - an upload the server won't take (for example "413 Payload Too Large" from a
+    server that refuses big uploads), or one that has failed for a day. You're
+    told once, and again only if it fails for another reason;
+  - a rename, move or delete the server refused;
+  - a drive that doesn't sync until you do something, such as one with a
+    problem in its settings.
+
+  Several at once come as one. Click it to open the app. Everything else shows
+  on the icon only, for as long as it lasts: the drive being offline, files that
+  are tried again, folders that couldn't be checked, and
+  [conflicts](#conflicts).
 
 The window's pages are listed on its left. The drive's state icon, name and
 remote sit at the top of the list, above **Add a drive** (see
@@ -205,9 +209,9 @@ runs and the drive is connected. While it works, the button and the menu say
 **Checking the server...**, and so does the icon when you point at it; you can
 still stop syncing meanwhile. When it's done, what changed on the server shows
 in the folders and under Recent activity. If the server can't be reached, the
-drive goes offline and a notification says why, also when it was offline
-already: pressing **Sync now** then tries the server again at once. If the
-check itself couldn't finish, a message says so.
+drive goes offline, and the Status page says why. Pressing **Sync now** while
+it's offline tries the server again at once. If the check itself couldn't
+finish, a message says so.
 
 **Settings** holds the drive's remote, folder and name. Changes take effect when
 you press **Save**; **Discard changes** puts back what's saved. Below them you
@@ -377,7 +381,7 @@ the same.
   keeps it local: when the file changes on the server, the new version is
   downloaded by itself, and the old one stays until it's here. These downloads
   leave 1 GB of your disk free: a file that doesn't fit is downloaded once there
-  is room, and the app tells you so. On a folder, both
+  is room, and until then the app lists it as not synced. On a folder, both
   apply to everything inside, and keeping a folder also downloads what is added
   to it on the server. Freeing up space is done once: a file you open later stays
   on this PC again. A file with an edit that hasn't been uploaded yet, or that is
@@ -386,11 +390,11 @@ the same.
 ## Offline
 
 When the server can't be reached, the drive goes offline and the app shows
-**Offline**. One notification says so, however many files and folders were
-waiting for the server. The same goes for a server that is down behind a proxy
-or a tunnel (such as Cloudflare's) that still answers with an error, and for a
-server that refuses everything, for example after its password changed. While
-it's offline:
+**Offline**, and why. There is no notification: the drive goes online again by
+itself once the server answers. The same goes for a server that is down behind a
+proxy or a tunnel (such as Cloudflare's) that still answers with an error, and
+for a server that refuses everything, for example after its password changed.
+While it's offline:
 
 - folders you opened before show what is already on this computer, and one you
   never opened gives an error, because what is in it isn't known here;
@@ -424,11 +428,11 @@ copy changed in the meantime. In that case:
 | a file | a new folder with the same name | Both are kept. Your folder takes a conflict name. |
 | unchanged | edited | Not a conflict: your edit is uploaded. |
 
-The app shows a conflict as a problem until you settle it: a notification says
-which file it is, the icon gets its amber "!", and the icon's window, its menu
-and the Status page list the copy. This holds for every conflict copy in the
-folders you have opened, also one that another device made, or that the
-Nextcloud app left there.
+The app shows a conflict as a problem until you settle it: the icon gets its
+amber "!", and the icon's window, its menu and the Status page list the copy.
+There is no notification, as both versions are kept. This holds for every
+conflict copy in the folders you have opened, also one that another device made,
+or that the Nextcloud app left there.
 
 To settle it, look at both versions, and then:
 
@@ -551,8 +555,8 @@ was not uploaded yet.
   folders.
 - **Names Windows can't use.** Other systems allow names that Windows doesn't,
   for example with a `?` or `:` in them, or a dot or space at the end. Such
-  files and folders are left out of the drive, with an error that names them,
-  and stay on the server as they are. Rename them there to see them here. If
+  files and folders are left out of the drive and stay on the server as they
+  are. The app lists them as not synced. Rename them there to see them here. If
   you delete the folder they are in, they go with it.
 - **Deleting a folder** deletes everything in it on the server, also what this
   computer never showed. If you delete it while offline, it's deleted once

@@ -28,10 +28,16 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     /// <param name="At">When it is sent again.</param>
     /// <param name="Reason">Why it failed, in one line.</param>
     /// <param name="InUse">Another program holds it open: due at every run, once it opens.</param>
-    public sealed record Retry(string LocalPath, TimeSpan Wait, DateTimeOffset At, string Reason, bool InUse);
+    /// <param name="GivenUp">The user was told that this reason keeps it from being sent.</param>
+    public sealed record Retry(string LocalPath, TimeSpan Wait, DateTimeOffset At, string Reason, bool InUse, bool GivenUp = false);
 
-    /// <summary>Its upload failed. New when it did not fail before, or for another reason: the user is told then.</summary>
-    public (Retry Retry, bool New) Failed(string localPath, string message)
+    /// <summary>
+    /// Its upload failed. New when it did not fail before, or for another
+    /// reason. As good as given up when its next try is a day away: what the
+    /// server will not take, or what has failed for a day already. The user is
+    /// notified then, once for each reason.
+    /// </summary>
+    public (Retry Retry, bool New, bool GivenUp) Failed(string localPath, string message)
     {
         var reason = ProblemText.Reason(message);
         lock (_gate)
@@ -48,9 +54,11 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
             }
 
             wait = wait < First ? First : wait > Longest ? Longest : wait;
-            var retry = new Retry(localPath, wait, _time.GetUtcNow() + wait, reason, InUse: false);
+            var isNew = before is null || before.InUse || before.Reason != reason;
+            var told = !isNew && before!.GivenUp;
+            var retry = new Retry(localPath, wait, _time.GetUtcNow() + wait, reason, InUse: false, GivenUp: told || wait == Longest);
             _retries[localPath] = retry;
-            return (retry, before is null || before.InUse || before.Reason != reason);
+            return (retry, isNew, retry.GivenUp && !told);
         }
     }
 

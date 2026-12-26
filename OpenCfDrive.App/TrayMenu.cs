@@ -94,7 +94,7 @@ internal sealed class TrayMenu : ContextMenuStrip
             var (latest, busy) = (Drive.Latest, Drive.Busy);
 
             // Only when the service says which (one from before does not).
-            var failing = Math.Max(latest?.Status?.Activity?.Failing ?? 0, latest?.Status?.NotSynced?.Count ?? 0);
+            var failing = Math.Max(latest?.Status?.Activity?.NotSynced ?? 0, latest?.Status?.NotSynced?.Count ?? 0);
             NotSynced.Visible = latest?.Status?.NotSynced is { Count: > 0 };
             NotSynced.Text = failing == 1 ? "See the file not synced, and why" : $"See the {failing:N0} files not synced, and why";
             var conflicts = Math.Max(latest?.Status?.Activity?.Conflicts ?? 0, latest?.Status?.Conflicts?.Count ?? 0);

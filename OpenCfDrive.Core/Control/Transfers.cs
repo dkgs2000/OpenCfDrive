@@ -39,7 +39,7 @@ public sealed record Transfer(
 {
     /// <summary>The file's name.</summary>
     [JsonIgnore]
-    public string Name => Path[(Path.LastIndexOf('/') + 1)..];
+    public string Name => Path.Length == 0 ? "The whole drive" : Path[(Path.LastIndexOf('/') + 1)..];
 
     /// <summary>The folder it is in, or "" at the top.</summary>
     [JsonIgnore]
@@ -51,11 +51,11 @@ public sealed record TransferList(IReadOnlyList<Transfer> Active, IReadOnlyList<
 {
     public static TransferList Empty { get; } = new([], []);
 
-    /// <summary>Without the failed uploads of files that are listed as not synced already.</summary>
+    /// <summary>Without what failed of files that are listed as not synced already.</summary>
     public TransferList Without(IReadOnlyList<NotSyncedItem> notSynced)
     {
         var listed = notSynced.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return this with { Recent = Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path))).ToList() };
+        return this with { Recent = Recent.Where(t => !(t.State == TransferState.Failed && listed.Contains(t.Path))).ToList() };
     }
 }
 

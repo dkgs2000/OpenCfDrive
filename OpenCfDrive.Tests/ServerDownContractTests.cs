@@ -56,7 +56,11 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
         Assert.Empty(drive.Problems);
     }
 
-    /// <summary>The server is there, and refuses one folder: that is told, and the others are looked at.</summary>
+    /// <summary>
+    /// The server is there, and refuses one folder: the others are looked at,
+    /// and that one shows as not synced until it can be listed again. No
+    /// notification: every look tries it again.
+    /// </summary>
     [SkippableFact]
     public async Task OneFolderThatCannotBeListed_IsAProblem_AndTheDriveStaysOnline()
     {
@@ -73,6 +77,14 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
 
         Assert.True(drive.Engine.IsOnline, "The drive went offline for one folder.");
         Assert.Contains("could not list 'three'", Assert.Single(drive.Problems));
+        Assert.Empty(drive.GivenUp);
+        Assert.Equal("three", Assert.Single(drive.Engine.NotSynced()).Path);
+        Assert.Equal(new SyncActivity(NotReceived: 1), drive.Engine.Activity);
+
+        server.RefusesListingOf = null;
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Empty(drive.Engine.NotSynced());
+        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
     }
 
     /// <summary>What is made here meanwhile waits, as offline: it did not fail.</summary>

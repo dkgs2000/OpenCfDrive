@@ -782,16 +782,41 @@ public sealed partial class MainFormLayoutTests
         Assert.Equal(["Stopped", "Work", "New"], DriveTexts.WorstFirst(stopped.Drives).Select(drive => drive.Name));
     }
 
-    /// <summary>One notification for the drives that are offline: the one that just went, and those that were.</summary>
-    [Fact]
-    public void ANetworkLost_IsToldOnce_WithEveryDriveItTook()
+    /// <summary>
+    /// A drive's state is worth a notification only when it stays that way
+    /// until the user does something. The rest the icon shows, and it goes by
+    /// itself.
+    /// </summary>
+    [Theory]
+    [InlineData("up to date", false)]
+    [InlineData("offline", false)]
+    [InlineData("rclone stopped", false)]
+    [InlineData("files not synced", false)]
+    [InlineData("conflicts", false)]
+    [InlineData("rclone not found", true)]
+    public void ADriveStuckUntilTheUserActs_IsToldOf_AndNoOther(string state, bool told) =>
+        Assert.Equal(told, Samples.App(state).Latest!.NeedsTheUser);
+
+    [Theory]
+    [InlineData(ServiceState.Failed, true)]
+    [InlineData(ServiceState.Unavailable, true)]
+    [InlineData(ServiceState.Starting, false)]
+    public void AServiceThatCouldNotStartTheDrive_IsToldOf(ServiceState state, bool told)
     {
-        var app = Samples.Several(("offline", "Work"), ("up to date", "Photos"), ("offline", "Archive"));
-        Assert.Equal(
-            ("2 drives are offline", "Archive, Work\nArchive: No such host."), // the names first: Windows cuts the end off
-            DriveTexts.Offline(app.Drives[2], "Archive", "No such host.", app.Drives));
-        app.Fakes.RemoveAt(2);
-        Assert.Equal(("Work: Offline", "No such host."), DriveTexts.Offline(app.Drives[0], "Work", "No such host.", app.Drives));
+        var running = Samples.App("up to date").Latest!;
+        Assert.Equal(told, (running with { Status = running.Status! with { State = state } }).NeedsTheUser);
+    }
+
+    /// <summary>What could not be brought here is no change of the user's that is not sent.</summary>
+    [Fact]
+    public void WhatCouldNotBeReceived_ShowsAsNotSynced_ButNotAsUnsent()
+    {
+        var running = Samples.App("up to date").Latest!;
+        var snapshot = running with { Status = running.Status! with { Activity = new SyncActivity(NotReceived: 2) } };
+
+        Assert.Equal(DriveIndicator.Warning, snapshot.Indicator);
+        Assert.Contains("2 files", snapshot.Summary.Headline + snapshot.Summary.Detail, StringComparison.Ordinal);
+        Assert.Equal("", snapshot.UnsentChanges);
     }
 
     /// <summary>A folder of this PC for the drive, which the app looks for before it says what becomes of it.</summary>
