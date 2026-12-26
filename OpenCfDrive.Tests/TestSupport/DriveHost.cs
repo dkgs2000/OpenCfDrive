@@ -52,8 +52,6 @@ internal sealed class DriveHost : IDriveHost
 
     public void Warn(Drive? drive, string title, string text) => Look(Warnings, title);
 
-    public void WentOffline(Drive drive, string why) => Look(Warnings, $"{drive.Name}: Offline");
-
     public void ShowProblem(string problem, Drive drive) => Look(Problems, $"{drive.Name}: {problem}");
 
     public void Log(string message) => Look(Logged, message);

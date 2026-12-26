@@ -130,7 +130,7 @@ internal sealed class TrayFlyout : Form
         var quiet = activity is { Busy: false, Waiting: 0 } && snapshot.Status!.State == ServiceState.Syncing;
         _detail = health == Health.Problem ? detail
             : quiet && activity!.Conflicts > 0 && conflicts.Count > 0 ? SeeBelowWhatToDo
-            : quiet && activity!.Failing > 0 && notSynced.Count > 0 ? SeeBelow
+            : quiet && activity!.NotSynced > 0 && notSynced.Count > 0 ? SeeBelow
             : activity?.Describe() is { Length: > 0 } doing ? doing
             : health == Health.Good ? snapshot.Remote : detail;
         if (Drive.Checking)

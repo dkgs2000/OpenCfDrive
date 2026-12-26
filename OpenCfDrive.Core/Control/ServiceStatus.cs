@@ -17,8 +17,9 @@ public sealed record ServiceStatus(
     string LogPath,
     IReadOnlyList<ActivityEntry> RecentActivity,
     RcloneStatus? Rclone = null,
-    // How many sync problems the service has had since it started, and the
-    // latest of them: the app tells the user about each new one.
+    // How many sync problems nothing here gets over by itself the service has
+    // had since it started, and the latest of them: the app notifies the user
+    // of each new one. Those that are tried again are in NotSynced.
     int ProblemsReported = 0,
     IReadOnlyList<ActivityEntry>? RecentProblems = null,
     // What the drive is doing now, and the number of the change it was last
@@ -30,7 +31,7 @@ public sealed record ServiceStatus(
     // one whose listing does not change is listed less and less often.
     int FoldersKeptCurrent = 0,
     int FoldersDueSoon = 0,
-    // The files and folders that could not be synced (those Activity.Failing
+    // The files and folders that could not be synced (those Activity.NotSynced
     // counts), newest first, and why: no more than NotSyncedItem.Most.
     IReadOnlyList<NotSyncedItem>? NotSynced = null,
     // The conflict copies still to be settled (those Activity.Conflicts
@@ -57,6 +58,11 @@ public sealed record ServiceStatus(
 /// <param name="Downloading">Files being downloaded.</param>
 /// <param name="Waiting">Local changes kept while the server cannot be reached.</param>
 /// <param name="Failing">Files whose last sync failed, and that have not synced since (Explorer marks them).</param>
+/// <param name="NotReceived">
+/// What could not be brought here from the server, and is tried again: a
+/// folder that could not be listed, a change that could not be put in place, a
+/// download. Nothing made here is unsent for it.
+/// </param>
 /// <param name="Conflicts">Conflict copies neither renamed nor deleted yet (Explorer marks them too).</param>
 /// <param name="HeldOpen">Changed files that wait for another program to close them.</param>
 /// <param name="Looking">
@@ -69,13 +75,17 @@ public sealed record ServiceStatus(
 /// </param>
 public sealed record SyncActivity(
     int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false,
-    bool Unsent = false)
+    bool Unsent = false, int NotReceived = 0)
 {
     public static SyncActivity None { get; } = new();
 
     /// <summary>Sending or downloading.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool Busy => Sending > 0 || Downloading > 0;
+
+    /// <summary>Everything that is not synced as it should be: those the app lists as not synced.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int NotSynced => Failing + NotReceived;
 
     /// <summary>One sentence on it, or "" when there is nothing to say.</summary>
     public string Describe()
@@ -103,9 +113,9 @@ public sealed record SyncActivity(
             sentences.Add($"{Count(Waiting, "change")} {(Waiting == 1 ? "waits" : "wait")} for the server.");
         }
 
-        if (Failing > 0)
+        if (NotSynced > 0)
         {
-            sentences.Add($"{Count(Failing, "file")} could not be synced.");
+            sentences.Add($"{Count(NotSynced, "file")} could not be synced.");
         }
 
         if (Conflicts > 0)
@@ -121,9 +131,10 @@ public sealed record SyncActivity(
 
 /// <summary>
 /// A file or folder whose last sync failed, and that has not synced since:
-/// Explorer marks it, and the app lists it with what went wrong.
+/// the app lists it with what went wrong, and Explorer marks one that could
+/// not be sent.
 /// </summary>
-/// <param name="Path">In the drive, with forward slashes.</param>
+/// <param name="Path">In the drive, with forward slashes; "" for the drive as a whole.</param>
 /// <param name="Problem">What went wrong, in a sentence or two: "Upload failed. The server answered 507 Insufficient Storage."</param>
 /// <param name="Time">When it failed.</param>
 /// <param name="RetryAt">When it is tried again by itself; null when it is not.</param>

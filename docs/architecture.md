@@ -59,7 +59,8 @@ folder or remote, nor one inside the other's (`DriveOverlap`): a file moved from
 one to the other would be deleted by the first where the second has just put it.
 The service refuses such a drive too, as the settings can be edited by hand.
 In the app, `Drive` has what belongs to one: what is known of it, its start and
-stop, its start again after a crash, and the user told of its failures. One
+stop, its start again after a crash, and the user told of what nothing gets
+over by itself. One
 start, stop or save of a drive runs at a time, whatever the others are at.
 `DriveList` has them all. It reads the settings file again at every look and
 before every change, as it can be edited by hand: a drive whose folder is still
@@ -139,7 +140,7 @@ The invariants below spell out how.
   exceptions are an item the user deleted, moved or renamed whose change has
   not reached the server yet, and a new local file not uploaded yet where the
   server has one of its own (its upload keeps both). Items whose name Windows
-  can't use are left out, with an error (`LeaveOutUnusable`). A server folder
+  can't use are left out, and listed as not synced (`LeaveOutUnusable`). A server folder
   found on disk as a plain folder (unregistering leaves them so) is converted
   back into a placeholder with on-demand population, so it is listed when
   opened. The
@@ -355,8 +356,8 @@ The invariants below spell out how.
   upload, a delete, a rename or a download that fails without saying whether
   the server is there has the server checked, by the same small request as for
   a slow listing, one for all that fail at once. If the check fails too, the
-  drive goes offline and the run stops: the user is told once, not once per
-  folder and file. An upload that fails so takes the drive offline when it
+  drive goes offline and the run stops: the icon shows that, and no folder or
+  file counts as failed for it. An upload that fails so takes the drive offline when it
   fails, not when the others of its run have ended, and those that had not
   begun wait. If the server answers it, the failure is that item's own.
   A 403 is an answer: a server that does not allow the name asked for is
@@ -431,8 +432,8 @@ The invariants below spell out how.
   the server isn't needed any more. The store has the new version before that
   last step, so a stop in the middle of it leaves a file that is known for what
   it is. If the download fails, the old version stays
-  and it is tried again, after the same waits as an upload; that is told once,
-  not at each try. Another version than the one that failed doesn't wait. A file
+  and it is tried again, after the same waits as an upload; the app lists it as
+  not synced until then. Another version than the one that failed doesn't wait. A file
   that changes on the server while it is downloaded is downloaded again at once,
   up to 3 times, and isn't told as a failure (as Nextcloud's "File has changed
   since discovery" and its follow-up syncs). If a program has the
@@ -443,8 +444,8 @@ The invariants below spell out how.
   in another version, is no failure to tell: its folder is listed again.
 - **The downloads the client starts itself leave 1000 MB free** (`DiskSpace`,
   Nextcloud's limit), on the drive's disk and on the state database's, counting
-  what the new versions under way are still to write. The first file there is no
-  room for is told, and every run looks again. What a program asks Windows for
+  what the new versions under way are still to write. A file there is no room
+  for is listed as not synced, and every run looks again. What a program asks Windows for
   isn't held back.
 - **An edit of a kept file that the server changed too is copied aside at once,**
   as for any other file, and the conflict copy is uploaded. Nextcloud makes the
@@ -944,7 +945,8 @@ whichever device made it, and it counts until it's renamed or deleted:
   the ones another device made.
 - A copy found on disk but not sent yet, after a restart offline, comes from
   the look at the whole drive.
-- A new conflict is reported like any problem, which notifies the user.
+- A new conflict is logged like any problem. It is counted and listed until it
+  is settled, and there is no notification: both versions are kept.
 - When the copy can't be made (another program keeps the file to itself), the
   file is marked as not synced instead, until it can be.
 
@@ -1274,7 +1276,8 @@ move exist on only some remotes, so they aren't used either.
     long each time, up to a day; 403 an hour at most, 413 and 415 a day. A
     change of the file, or "sync now", sends it at once. It goes with a run as
     any other change, so the check of the server's version comes first. The
-    user is told once for each reason. What is deleted here, or needs no
+    user is notified once the next try is a day away, once for each reason.
+    What is deleted here, or needs no
     upload after all, is no longer listed. A file renamed meanwhile is sent
     under its new name; one in a folder renamed meanwhile is sent once the
     whole drive is next read, within the hour. A file another program holds
@@ -1307,11 +1310,25 @@ move exist on only some remotes, so they aren't used either.
   with 413. The upload fails and the user is told.
 - Every failed step (an upload, rename, delete, download, listing, or a server
   change that could not be put in place) is raised as
-  `CloudSyncEngine.ProblemReported`. The service logs it as a warning and
-  counts it in its status (`ProblemsReported`, `RecentProblems`). The app
-  shows a Windows notification for each new one (`ProblemNotifier`): several
-  at once in one, the same problem again after 30 minutes. It also notifies
-  when the drive goes offline or its state turns into a problem.
+  `CloudSyncEngine.ProblemReported`, which the service logs as a warning.
+- **A notification is only for what nothing gets over by itself.** Those are
+  raised as `CloudSyncEngine.GivenUp` too: an upload whose next try is a day
+  away (413 and 415 at once, anything else that has failed for a day), a rename
+  or delete the server refused, what was renamed while the service was not
+  running and could not be renamed on the server, a file that is not kept any
+  more, and a watcher that stopped. The service counts them in its status
+  (`ProblemsReported`, `RecentProblems`), and the app shows a Windows
+  notification for each new one (`ProblemNotifier`): several at once in one,
+  the same problem again after 30 minutes. It also notifies of a drive that
+  does not sync until the user does something (`DriveSnapshot.NeedsTheUser`): a
+  problem in its settings, no rclone, or a service that could not start the
+  drive or keeps crashing.
+- What is tried again shows on the icon and in the app's list instead, until it
+  is over. A file that could not be sent is marked (`ItemStates`). What could
+  not be brought here has no file to mark, so `OpenProblems` keeps it, in
+  memory only: a folder that could not be listed is over with its next listing,
+  a server change that could not be put in place with the next look at its
+  folder that does not find it again, a failed run with the next full one.
 
 ## The notification area icon
 
@@ -1343,7 +1360,7 @@ decides which one:
 |---|---|---|
 | Up to date | connected, nothing being sent or downloaded | none |
 | Syncing | starting, sending local changes, or downloading | blue arrow |
-| Warning | files whose last sync failed, or conflicts not settled, are still there | amber "!" |
+| Warning | something could not be sent or brought here and is not over, or conflicts are not settled | amber "!" |
 | Problem | a settings, rclone or service problem: nothing syncs | red cross |
 | Offline | the server can't be reached | grey icon, line through |
 | Paused | the service isn't running | grey icon, pause sign |
@@ -1357,6 +1374,10 @@ The engine counts what it is doing (`CloudSyncEngine.Activity`, a
 - the changes the last plan kept while offline;
 - the files marked as not synced, which `ItemStates` keeps with Explorer's
   state. A file stops counting once it syncs, changes again, or is gone;
+- what could not be brought here from the server (`NotReceived`): the kept files
+  whose download failed, and what `OpenProblems` keeps. It has a number of its
+  own, as nothing made on this PC is unsent for it, which is what the app warns
+  of before a drive is removed;
 - the conflicts not settled yet (see
   [Detecting conflicts](#detecting-conflicts)).
 
@@ -1370,8 +1391,8 @@ the app doesn't wait for one:
   this activity and its problem count.
 - Pulses are numbered, and so are full statuses (`Revision`). The app keeps
   whichever of the two is newer (`ServiceStatus.With`).
-- A pulse with a new state or a new problem makes the app read the full
-  status, which notifies the user.
+- A pulse with a new state, a new problem to notify of, or another number of
+  files not synced or of conflicts makes the app read the full status.
 - When the service ends, the watch ends with it. The app then looks at once,
   and watches the next service.
 

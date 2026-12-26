@@ -180,6 +180,10 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await failed.WaitAsync(Timeout);
         Assert.Equal("old", File.ReadAllText(file));
         Assert.Single(drive.Problems);
+        Assert.Equal((0, 1), (drive.Engine.Activity.Failing, drive.Engine.Activity.NotReceived));
+        var notSynced = Assert.Single(drive.Engine.NotSynced());
+        Assert.Equal("docs/kept.txt", notSynced.Path);
+        Assert.NotNull(notSynced.RetryAt);
 
         server.Refuses = null;
         var applied = drive.Next("the new version is on this PC");
@@ -187,6 +191,9 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
         await applied.WaitAsync(Timeout);
         Assert.Equal("new version", File.ReadAllText(file));
         Assert.Single(drive.Problems);
+        Assert.Empty(drive.Engine.NotSynced());
+        Assert.Equal(0, drive.Engine.Activity.NotReceived);
+        Assert.Empty(drive.GivenUp); // the icon showed it: no notification
     }
 
     /// <summary>
@@ -412,11 +419,13 @@ public sealed class KeptFilesContractTests(ITestOutputHelper output)
             await inUse.WaitAsync(Timeout);
         }
 
+        Assert.Equal("docs/kept.txt", Assert.Single(drive.Engine.NotSynced()).Path);
         Assert.Equal("old", File.ReadAllText(file));
         var applied = drive.Next("the new version is on this PC");
         await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
         await applied.WaitAsync(Timeout);
         Assert.Equal("new version", File.ReadAllText(file));
+        Assert.Empty(drive.Engine.NotSynced());
         Assert.Equal(2, server.Downloads.Count); // the old version, and the new one once
     }
 

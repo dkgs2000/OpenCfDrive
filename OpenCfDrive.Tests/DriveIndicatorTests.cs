@@ -64,6 +64,7 @@ public sealed class DriveIndicatorTests
         Assert.Equal(DriveIndicator.Warning, Of(Status(activity: new SyncActivity(Failing: 2))));
         Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: new SyncActivity(Sending: 1, Conflicts: 1))));
         Assert.Equal(DriveIndicator.Warning, Of(Status(activity: new SyncActivity(Conflicts: 1))));
+        Assert.Equal(DriveIndicator.Warning, Of(Status(activity: new SyncActivity(NotReceived: 1))));
         Assert.Equal(DriveIndicator.UpToDate, Of(Status()));
 
         // Changes kept offline are no activity once the server answers again.
@@ -84,6 +85,16 @@ public sealed class DriveIndicatorTests
     public void Activity_IsSaidInWords(int sending, int downloading, int waiting, int failing, int conflicts, string expected)
     {
         Assert.Equal(expected, new SyncActivity(sending, downloading, waiting, failing, conflicts).Describe());
+    }
+
+    /// <summary>What could not be sent and what could not be brought here are one number to the user, and one list.</summary>
+    [Fact]
+    public void WhatCouldNotBeSentOrReceived_IsCountedTogether()
+    {
+        var activity = new SyncActivity(Failing: 1, NotReceived: 2);
+
+        Assert.Equal(3, activity.NotSynced);
+        Assert.Equal("3 files could not be synced.", activity.Describe());
     }
 
     [Fact]
