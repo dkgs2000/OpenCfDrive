@@ -382,10 +382,26 @@ The invariants below spell out how.
   reports a network change, when the drive is used, and on Nextcloud's
   schedule: 62 s after going offline, then one more 62 s per failed check, at
   most 8 × 62 s. The app shows "Offline".
+  The start asks what the remote can do, for which some remotes connect. It
+  waits for that as for any request: a server that does not answer takes the
+  drive offline, and the start goes on. The first full run that finds the
+  server back asks again.
 - **Changes made while the service was not running are sent when it starts**,
   as Nextcloud's local discovery finds them: what was renamed or moved is
-  renamed there, edited and new files are uploaded, new folders created. No sync
-  run starts before the look is over. Deletes are not taken from it:
+  renamed there, edited and new files are uploaded, new folders created. Nothing
+  is sent before that look at the drive is over, and no folder is listed for
+  Windows: Explorer opens the top folder as soon as the drive is back, and the
+  listing would bring back under its old name what was renamed, or take a new
+  folder with that name for it. So the top folder, and one never opened before,
+  open when the look is over (1.5 s for 5,000 files); what was opened before
+  shows at once. After 50 s Windows gets what is on this PC, and the folder
+  fills in later, as with any slow listing. Where something is to get a conflict
+  name and a program uses it, the next full run looks again, and nothing is
+  synced until the name can be given; folders open meanwhile with what is on
+  this PC, as offline, the icon shows it, and the user is told once the second
+  look fails too. A look that fails for any other
+  reason would fail again: the user is told, and the drive syncs without it
+  (`LookAtStart`). Deletes are not taken from it:
   unregistering the drive removes every online-only file, and that must never
   delete them on the server. What is missing comes back from the server instead;
   the deletes made before the service stopped are in the journal.

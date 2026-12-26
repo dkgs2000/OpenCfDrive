@@ -100,7 +100,6 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
                 Assert.Equal("server", ReadFromAnotherProgram(Path.Combine(a, "file.txt")));
 
                 // Nothing was sent: the server has what it had.
-                drive.Engine.StartBackgroundSync();
                 await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
                 Assert.True(Directory.Exists(Path.Combine(server, "a", "folder")));
                 Assert.Equal("server", File.ReadAllText(Path.Combine(server, "a", "file.txt")));
@@ -161,7 +160,7 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
         return content;
     }
 
-    /// <summary>The engine on a drive folder of the test's, in this process, started as the service starts it (no background sync yet).</summary>
+    /// <summary>The engine on a drive folder of the test's, in this process, started as the service starts it, but for the watcher.</summary>
     private sealed class Drive : IAsyncDisposable
     {
         private readonly ITestOutputHelper _output;
@@ -194,6 +193,7 @@ public sealed class UnreadableItemsCleanupTests(ITestOutputHelper output)
             {
                 var status = await drive.Engine.InitializeAsync().WaitAsync(Timeout);
                 Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
+                drive.Engine.StartBackgroundSync(); // no folder is listed before
                 return drive;
             }
             catch

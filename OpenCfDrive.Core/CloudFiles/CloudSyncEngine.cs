@@ -444,6 +444,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private const string NotRemoved = "Deleted on the server, but could not be removed here. ";
     private const string NotUpdated = "Changed on the server, but could not be updated here. ";
 
+    /// <summary>How long the start waits for what the remote can do, from a server that answers.</summary>
+    private static readonly TimeSpan CapabilitiesLimit = TimeSpan.FromMinutes(1);
+
     /// <summary>Kept files that could not be downloaded, but for those with an edit that waits for it: they are marked, and counted as failing.</summary>
     private IEnumerable<KeyValuePair<string, KeptFailure>> KeptNotReceived() =>
         _keptFailures.Where(kept => !_itemStates.IsFailing(kept.Key));
@@ -760,7 +763,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     openProblems: _openProblems,
                     folderChanged: _folderChanged,
                     localCopyOf: _keptVersions.CopyToPlace,
-                    askedForHere: _keptHydrations.ContainsKey);
+                    askedForHere: _keptHydrations.ContainsKey,
+                    mayList: MayListAsync);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -841,35 +845,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (_rc is not null)
         {
-            try
-            {
-                _capabilities = await _rc.GetCapabilitiesAsync(_remote, cancellationToken).ConfigureAwait(false);
-                RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
-                if (!RemoteKeepsEmptyFolders)
-                {
-                    _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
-                }
-
-                _log?.Invoke(_capabilities.Describe(_remote));
-
-                if (!await _rc.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
-                }
-
-                // Another kind of hash than last time (the remote was set up
-                // again): the ones kept say nothing about the new kind.
-                var hashType = _capabilities.HashType ?? string.Empty;
-                if (!string.Equals(_store.GetConfig(HashTypeKey), hashType, StringComparison.Ordinal))
-                {
-                    _store.ClearHashes();
-                    _store.SetConfig(HashTypeKey, hashType);
-                }
-            }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException)
-            {
-                // Assume folders are kept and no hashes, as on most remotes.
-            }
+            await AskWhatTheRemoteCanDoAsync(cancellationToken).ConfigureAwait(false);
         }
 
         LookForConflicts();
@@ -878,6 +854,49 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             support.Reason,
             registered,
             connected);
+    }
+
+    /// <summary>
+    /// Asks rclone what the remote can do, for which some remotes connect. A
+    /// server that does not answer takes the drive offline, and the start goes
+    /// on: then the first full run that finds it online asks again.
+    /// </summary>
+    private async Task AskWhatTheRemoteCanDoAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _capabilities = await _server!.RunAsync(
+                token => _rc!.GetCapabilitiesAsync(_remote, token),
+                CapabilitiesLimit,
+                "the question what the remote can do",
+                cancellationToken).ConfigureAwait(false);
+            RemoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
+            if (!RemoteKeepsEmptyFolders)
+            {
+                _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
+            }
+
+            _log?.Invoke(_capabilities.Describe(_remote));
+
+            if (!await _rc!.SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
+            {
+                _log?.Invoke("rclone does not read this PC's files (it runs elsewhere): uploads are sent through it.");
+            }
+
+            // Another kind of hash than last time (the remote was set up
+            // again): the ones kept say nothing about the new kind.
+            var hashType = _capabilities.HashType ?? string.Empty;
+            if (!string.Equals(_store.GetConfig(HashTypeKey), hashType, StringComparison.Ordinal))
+            {
+                _store.ClearHashes();
+                _store.SetConfig(HashTypeKey, hashType);
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException
+                                       or ServerUnreachableException or TooSlowException)
+        {
+            // Until it is known: folders are kept and no hashes, as on most remotes.
+        }
     }
 
     /// <summary>
@@ -1300,8 +1319,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Starts what runs beside the drive once it is connected and watched, as
     /// Nextcloud does on start: the deletes and renames the journal kept, and
     /// what changed here while the service was not running, go with the first
-    /// run, which starts once the drive was looked at; then a full run every
-    /// interval.
+    /// run, which looks at the drive first (<see cref="LookAtStart"/>); then a
+    /// full run every interval.
     /// </summary>
     public void StartBackgroundSync()
     {
@@ -1310,28 +1329,79 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _ = Task.Run(() =>
+        _started = true;
+        _scheduler.Start();
+    }
+
+    /// <summary>
+    /// Finds what was changed here while the service was not running, before
+    /// anything else is done with the drive. Until that is found nothing is
+    /// sent, and no folder is listed for Windows either: either would bring
+    /// back under its old name what was renamed, or give that name to what is
+    /// there now, and the rename could no longer be told from a copy. So while
+    /// a program holds what is to get a conflict name, nothing is synced, and
+    /// every full run looks again; the user is told at the second. Any other
+    /// failure would only come back: the user is told, and the drive syncs
+    /// without it.
+    /// </summary>
+    /// <returns>Whether that is over.</returns>
+    private bool LookAtStart()
+    {
+        _renamedAtStart.Clear();
+        try
         {
-            try
+            DiscoverLocalChanges(atStart: true);
+            _openProblems.OfDrive(LookForChanges, null);
+        }
+        catch (CannotBeMovedAsideException ex)
+        {
+            // Most programs are done with it by the next look. Else the drive
+            // waits for the user, who is told once.
+            _openProblems.OfDrive(LookForChanges, ex.Message);
+            if (++_looksInVain == 2)
             {
-                DiscoverLocalChanges(atStart: true);
+                ReportGivenUp(ex.Message);
             }
-            catch (Exception ex)
+            else
             {
-                _openProblems.OfDrive(LookForChanges, $"Looking for changes made while OpenCfDrive was not running failed. {ProblemText.Reason(ex.Message)}");
-                ReportProblem($"Looking for changes made while OpenCfDrive was not running failed: {ex.Message}");
+                ReportProblem(ex.Message);
             }
 
-            // Explorer may hang, and holds up no sync.
-            if (_shown is { } shown)
-            {
-                _ = Task.Run(shown.Find);
-            }
+            _waitNoLonger.TrySetResult();
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _openProblems.OfDrive(LookForChanges, $"Looking for changes made while OpenCfDrive was not running failed. {ProblemText.Reason(ex.Message)}");
+            ReportGivenUp($"Looking for changes made while OpenCfDrive was not running failed, and what was renamed or moved meanwhile was not renamed on the server: {ex.Message}");
+        }
 
-            // Whatever happened above, the drive syncs.
-            _lookedAtStart.TrySetResult();
-            _scheduler?.Start();
-        });
+        _lookedAtStart.TrySetResult();
+
+        // Explorer may hang, and holds up no sync.
+        if (_shown is { } shown)
+        {
+            _ = Task.Run(shown.Find);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// The start failed, maybe once the drive was connected: a program that
+    /// opens a folder is not kept waiting for a look that will not come.
+    /// </summary>
+    public void StartFailed() => _waitNoLonger.TrySetResult();
+
+    /// <summary>
+    /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
+    /// is over. Only the first look is waited for: Explorer hangs meanwhile,
+    /// and a program can keep a file open for long.
+    /// </summary>
+    private async Task<bool> MayListAsync()
+    {
+        await Task.WhenAny(_lookedAtStart.Task, _waitNoLonger.Task).ConfigureAwait(false);
+        return _lookedAtStart.Task.IsCompleted;
     }
 
     /// <summary>
@@ -1412,9 +1482,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
-        // One asked for before ("sync now", or a change made here) would bring
-        // back under its old name what the look is about to find renamed.
-        await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Not before the drive is watched: what is changed between the look
+        // and the watch would be missed. The start asks for a full run.
+        if (!_lookedAtStart.Task.IsCompleted && !(_started && full && LookAtStart()))
+        {
+            return;
+        }
+
+        if (full && ReferenceEquals(_capabilities, RemoteCapabilities.Unknown) && _server is { IsOnline: true })
+        {
+            await AskWhatTheRemoteCanDoAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         LookAtWholeDriveIfDue(full);
 
         QueueRetries();
@@ -5048,8 +5127,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
 
-    /// <summary>The look at the whole drive when the service starts is over.</summary>
+    /// <summary>What was changed while the service was not running is found, or never will be (<see cref="LookAtStart"/>).</summary>
     private readonly TaskCompletionSource _lookedAtStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Set once that failed, or the engine stops: folders are not kept waiting for it (<see cref="MayListAsync"/>).</summary>
+    private readonly TaskCompletionSource _waitNoLonger = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _started;
+    private int _looksInVain;
 
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).
@@ -5063,6 +5147,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             OnActivityChanged();
         }
     }
+
+    /// <summary>What <see cref="LookAtStart"/> waits for: it can be renamed once no program uses it.</summary>
+    private sealed class CannotBeMovedAsideException(string name, Exception failure) : Exception(
+        $"Nothing is synced until '{name}' can be renamed here, as the server has something else with that name. " +
+        $"Close the programs that use it. {ProblemText.Reason(failure.Message)}", failure);
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);
@@ -5203,7 +5292,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _movedAside[aside] = 0;
             }
 
-            Directory.Move(taken, aside); // files too
+            try
+            {
+                Directory.Move(taken, aside); // files too
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new CannotBeMovedAsideException(RelativeOf(taken), ex);
+            }
+
             _renamedAtStart.Add(aside);
             ReportMovedAside(taken, aside);
             return null;
@@ -5585,6 +5682,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _applyGate.Release();
         _keptVersions.Clear();
 
+        _waitNoLonger.TrySetResult();
         _connection?.Dispose();
         _connection = null;
 

@@ -124,6 +124,7 @@ public sealed class SyncWorker(
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Sync engine initialisation failed");
+            _engine.StartFailed();
             SetState((ServiceState.Failed, ex.Message));
         }
 

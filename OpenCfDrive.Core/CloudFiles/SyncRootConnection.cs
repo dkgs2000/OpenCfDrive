@@ -110,7 +110,7 @@ public sealed class SyncRootConnection : IDisposable
     private readonly object _restartGate = new();
 
     private CF_CONNECTION_KEY _connectionKey;
-    private bool _connected;
+    private volatile bool _connected;
     private string _syncRootPath = string.Empty;
 
     /// <summary>Successful progress reports, for download contract tests.</summary>
@@ -163,6 +163,7 @@ public sealed class SyncRootConnection : IDisposable
 
     private readonly Func<string, string?>? _localCopyOf;
     private readonly Func<string, bool>? _askedForHere;
+    private readonly Func<Task<bool>>? _mayList;
 
     /// <param name="localDelete">Records a delete for the next sync run; called before it is let happen.</param>
     /// <param name="localRename">Records a rename for the next sync run; called before it is let happen.</param>
@@ -191,6 +192,11 @@ public sealed class SyncRootConnection : IDisposable
     /// path: then it tells of the failure (<see cref="DownloadFailed"/>), not
     /// <paramref name="problem"/>.
     /// </param>
+    /// <param name="mayList">
+    /// Asked, and waited for, before each listing: whether it may be made now.
+    /// If not, the folder shows what is local, as offline. The wait counts in
+    /// <see cref="ListingLimit"/>, but is no answer the server owes.
+    /// </param>
     /// <param name="givenUp">Told instead of <paramref name="problem"/> of what nothing tries again.</param>
     /// <param name="openProblems">Keeps what is tried again until it is over.</param>
     public SyncRootConnection(
@@ -208,9 +214,11 @@ public sealed class SyncRootConnection : IDisposable
         Action<string>? folderChanged = null,
         Func<string, string?>? localCopyOf = null,
         Func<string, bool>? askedForHere = null,
+        Func<Task<bool>>? mayList = null,
         Action<string>? givenUp = null,
         OpenProblems? openProblems = null)
     {
+        _mayList = mayList;
         _givenUp = givenUp ?? problem;
         _openProblems = openProblems;
         _localCopyOf = localCopyOf;
@@ -990,7 +998,11 @@ public sealed class SyncRootConnection : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"FETCH_PLACEHOLDERS failed: {ex.Message}");
-            _problem?.Invoke($"Listing a folder for Windows failed: {ex.Message}");
+            if (_connected) // else it only came too late
+            {
+                _problem?.Invoke($"Listing a folder for Windows failed: {ex.Message}");
+            }
+
             try
             {
                 TransferPlaceholders(info, [], StatusUnsuccessful, populated: false);
@@ -1077,6 +1089,11 @@ public sealed class SyncRootConnection : IDisposable
                     return ([], false, "declined", false);
                 }
 
+                if (ReferenceEquals(listing, NotNow))
+                {
+                    return ([], false, "the changes made while OpenCfDrive was not running are not found yet", IsWholeOnDisk(directory));
+                }
+
                 _server?.Succeeded();
                 _listedOk[directory] = _time.GetUtcNow();
                 return (listing.Entries, true, null, false);
@@ -1125,19 +1142,35 @@ public sealed class SyncRootConnection : IDisposable
         }
     }
 
+    /// <summary>In place of a listing that may not be made now.</summary>
+    private static readonly DirectoryListing NotNow = new([]);
+
     /// <summary>
-    /// Starts the lister on a folder Windows asked for. It may take up to
-    /// <see cref="BackgroundListingLimit"/>; a slow one has the server checked
-    /// (<see cref="ServerConnection.RunAsync{T}"/>).
+    /// Starts the lister on a folder Windows asked for, once listings may be
+    /// made. It may take up to <see cref="BackgroundListingLimit"/>; a slow
+    /// one has the server checked (<see cref="ServerConnection.RunAsync{T}"/>).
     /// </summary>
-    private Task<DirectoryListing?> StartListing(string directory, string localDirectory)
+    private async Task<DirectoryListing?> StartListing(string directory, string localDirectory)
     {
+        if (_mayList?.Invoke() is { } mayList)
+        {
+            if (!mayList.IsCompleted)
+            {
+                _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] Listing '{directory}' waits until the changes made while OpenCfDrive was not running are found.");
+            }
+
+            if (!await mayList.ConfigureAwait(false))
+            {
+                return NotNow;
+            }
+        }
+
         Task<DirectoryListing?> List(CancellationToken cancellationToken) =>
             _listDirectory!(directory, localDirectory, cancellationToken);
 
-        return _server is { } server
+        return await (_server is { } server
             ? server.RunAsync(List, BackgroundListingLimit, $"the listing of '{directory}'")
-            : ListWithoutServerCheckAsync();
+            : ListWithoutServerCheckAsync()).ConfigureAwait(false);
 
         async Task<DirectoryListing?> ListWithoutServerCheckAsync()
         {
@@ -1194,7 +1227,7 @@ public sealed class SyncRootConnection : IDisposable
                 return;
             }
 
-            if (listing is null || !Directory.Exists(localDirectory))
+            if (listing is null || ReferenceEquals(listing, NotNow) || !Directory.Exists(localDirectory))
             {
                 return;
             }
@@ -1811,8 +1844,8 @@ public sealed class SyncRootConnection : IDisposable
             return;
         }
 
-        CfApi.CfDisconnectSyncRoot(_connectionKey);
         _connected = false;
+        CfApi.CfDisconnectSyncRoot(_connectionKey);
         _connectionKey = default;
     }
 
