@@ -193,12 +193,16 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         return leftOut;
     }
 
-    /// <summary>A delete or rename reported since the start has to do with this name, or with what is above or below it.</summary>
+    /// <summary>
+    /// A delete or rename reported since the start has to do with this name, or
+    /// with what is above or below it. Not the delete of what was no
+    /// placeholder: the server never had that.
+    /// </summary>
     public bool WasReportedAt(string localPath)
     {
         lock (_gate)
         {
-            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } &&
+            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } and not { Kind: LocalChangeKind.Deleted, FileId: 0 } &&
                                      (Touch(c.LocalPath, localPath) || (c.NewLocalPath is { } to && Touch(to, localPath))));
         }
     }

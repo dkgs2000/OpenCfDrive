@@ -194,6 +194,7 @@ internal sealed class DriveRow : ChoiceItem
     private readonly bool _alone;
     private readonly GlyphButton? _settings;
     private DriveIndicator _indicator = DriveIndicator.NotSetUp;
+    private int? _started;
     private Bitmap? _picture;
     private Font? _bold;
 
@@ -247,7 +248,8 @@ internal sealed class DriveRow : ChoiceItem
         }
 
         var indicator = DriveTexts.IndicatorOf(Drive);
-        if ((Text, Line, _indicator) == (Drive.Name, line, indicator))
+        var started = Drive.Latest?.Started;
+        if ((Text, Line, _indicator, _started) == (Drive.Name, line, indicator, started))
         {
             return;
         }
@@ -259,7 +261,7 @@ internal sealed class DriveRow : ChoiceItem
             _picture = null;
         }
 
-        (Text, Line) = (Drive.Name, line);
+        (Text, Line, _started) = (Drive.Name, line, started);
         Invalidate();
     }
 
@@ -300,6 +302,11 @@ internal sealed class DriveRow : ChoiceItem
         const TextFormatFlags Drawn = Flags | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
         TextRenderer.DrawText(g, Text, Bold, new Rectangle(area.Left, top, area.Width, name), Ink(SystemColors.ControlText), Drawn);
         TextRenderer.DrawText(g, Line, Font, new Rectangle(area.Left, top + name, area.Width, line), Ink(Theme.Subtle), Drawn);
+        if (_started is { } percent)
+        {
+            var bar = LogicalToDeviceUnits(StartBar.Thickness);
+            StartBar.Draw(g, new Rectangle(area.Left, Height - bar - LogicalToDeviceUnits(2), area.Width, bar), percent, Ink(Theme.Accent), Back);
+        }
     }
 
     protected override void OnCheckedChanged(EventArgs e)

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -160,8 +161,7 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await drive.StopAsync();
         Assert.Equal("", In(drive, "md b"));
 
-        // It goes through the top folder, which is listed once what was done
-        // earlier is found: it can end only after that.
+        // A folder is renamed once what was done earlier is found.
         server.ComeBack();
         Task<string>? done = null;
         await drive.StartAsync(connected: () => done = Task.Run(() => In(drive, commands)));
@@ -173,9 +173,10 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
 
     /// <summary>
     /// The drive's top folder is opened as soon as the service is back, as
-    /// Explorer does. Listed before the renames are found, it would show the
-    /// old name again, or take what has it now for what was renamed: the
-    /// rename was lost, and a new file replaced the old one on the server.
+    /// Explorer does, and shows what is here. Listed before the renames are
+    /// found, it would show the old name again, or take what has it now for
+    /// what was renamed: the rename was lost, and a new file replaced the old
+    /// one on the server.
     /// </summary>
     [SkippableTheory]
     [InlineData(@"ren a z", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
@@ -189,14 +190,106 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await drive.StopAsync();
         Assert.Equal("", In(drive, commands));
 
-        Task<string>? opened = null;
-        await drive.StartAsync(connected: () => opened = OpenTopFolder(drive));
-        await opened!.WaitAsync(Timeout);
+        var here = Directory.EnumerateFileSystemEntries(drive.Root).Select(Path.GetFileName).Order().ToList();
+        await drive.StartAsync(connected: () => Assert.Equal(here, NamesIn(drive.Root)));
         await SyncTwiceAsync(drive);
         AssertHolds(drive, files);
     }
 
-    /// <summary>What was opened before the service stopped does not wait for it.</summary>
+    /// <summary>
+    /// With something renamed in it, Windows does not ask for the top folder
+    /// either: told that it is not listed yet, it asks a hundred times, and
+    /// can keep Explorer waiting for 20 s more. What the server has new there
+    /// comes without anyone opening it.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheTopFolder_IsNotAskedForAtTheStart_AndIsKeptCurrent()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, "ren a z"));
+        RcloneTestEnvironment.PutFile(_env!.WebDavUrl, "new.txt", "new"u8.ToArray());
+
+        await drive.StartAsync(connected: () => Assert.False(new CloudPlaceholderService().QueryState(drive.Root).Partial));
+        await SyncTwiceAsync(drive);
+        Assert.True(File.Exists(drive.PathOf("new.txt")));
+        Assert.DoesNotContain(drive.Logged, m => m.Contains("FETCH_PLACEHOLDERS '' ", StringComparison.Ordinal));
+        AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 new.txt=new");
+    }
+
+    /// <summary>
+    /// What was renamed while the service was stopped is not renamed, moved or
+    /// deleted again before that is found, nor does anything else get its old
+    /// name, nor is any folder: the server would be told of the second change
+    /// without the first, and a file that is only there could be lost.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("ren a z", "ren z y", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", @"del z\sub\2.txt", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", @"move c\4.txt z", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", "ren b a", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren b\3.txt 9.txt", @"ren b\9.txt 8.txt", "a/1.txt=1 a/sub/2.txt=2 b/9.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren b\3.txt 9.txt", @"move 5.txt b\3.txt", "a/1.txt=1 a/sub/2.txt=2 b/9.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"move b\3.txt c", "ren c d", "a/1.txt=1 a/sub/2.txt=2 c/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren 5.txt 6.txt & move c\4.txt 5.txt", "del 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 6.txt=5 5.txt=4")]
+    public async Task WhatWasRenamed_IsNotRenamedOrDeletedAgain_BeforeThatIsFound(string commands, string then, string files)
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
+
+        var said = "";
+        await drive.StartAsync(connected: () => said = In(drive, then));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.NotEqual("", said);
+        Assert.Empty(drive.Problems);
+        Assert.Single(drive.Logged, m => m.StartsWith("A rename or delete waits", StringComparison.Ordinal)); // however often Windows asks
+    }
+
+    /// <summary>What the server never had, and files that were not renamed, can be renamed and deleted from the first moment, as a program does that saves a file.</summary>
+    [SkippableTheory]
+    [InlineData("ren 5.txt 6.txt & echo new>5.txt", "ren 5.txt 7.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5 7.txt=new")]
+    [InlineData("ren 5.txt 6.txt", "echo new>t & ren t 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5 5.txt=new")]
+    [InlineData("ren 5.txt 6.txt & echo old>5.txt", "echo new>t & ren 5.txt u & ren t 5.txt & del u", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5 5.txt=new")]
+    [InlineData("ren a z", @"echo new>z\t & ren z\t 7.txt & echo old>z\u & del z\u", "z/1.txt=1 z/sub/2.txt=2 z/7.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", @"echo new>t & ren 5.txt u & ren t 5.txt & del u & move c\4.txt b", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 b/4.txt=4 5.txt=new")]
+    public async Task WhatWasNotRenamed_CanBe_BeforeTheRenamesAreFound(string commands, string then, string files)
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
+
+        await drive.StartAsync(watched: () => Assert.Equal("", In(drive, then)));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// Registering the drive anew takes away what was only online, and nobody
+    /// saw that it was there: until the top folder was listed again, nothing
+    /// new gets a name there, and so nothing on the server is replaced.
+    /// </summary>
+    [SkippableFact]
+    public async Task AfterTheDriveWasUnregistered_NothingTakesTheNameOfWhatIsOnlyOnline()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.True(CloudPlaceholderService.IsListedDrive(drive.Root));
+        Assert.True(new SyncRootRegistrar().Unregister(drive.Root).Success);
+        Assert.False(CloudPlaceholderService.IsListedDrive(drive.Root));
+        Assert.False(File.Exists(drive.PathOf("5.txt")));
+        Assert.True(File.Exists(drive.PathOf(@"a\1.txt")));
+
+        var said = "";
+        await drive.StartAsync(connected: () => said = In(drive, "echo new>5.txt"));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+        Assert.NotEqual("", said);
+    }
+
+    /// <summary>What was opened before the service stopped does not wait for the renames to be found, so Explorer does not hang.</summary>
     [SkippableFact]
     public async Task WhatWasOpenedEarlier_OpensBeforeTheRenamesAreFound()
     {
@@ -204,11 +297,48 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await drive.StopAsync();
         await drive.StartAsync(connected: () =>
         {
-            var opened = OpenTopFolder(drive);
-            Assert.Equal(["1.txt", "sub"], Cmd($"dir /b \"{drive.PathOf("a")}\"").Split("\r\n").Order());
+            Assert.Equal(["5.txt", "a", "b", "c"], NamesIn(drive.Root));
+            Assert.Equal(["1.txt", "sub"], NamesIn(drive.PathOf("a")));
             Assert.Equal("1", Cmd($"type \"{drive.PathOf(@"a\1.txt")}\""));
-            Assert.False(opened.IsCompleted);
+            Assert.DoesNotContain(drive.Logged, m => m.Contains("' waits until", StringComparison.Ordinal));
         });
+    }
+
+    /// <summary>
+    /// A folder never opened before has nothing to show until then. It is an
+    /// error before a window that waits for it counts as hung, and fills in
+    /// by itself.
+    /// </summary>
+    [SkippableFact]
+    public async Task WhatWasNeverOpened_IsNotWaitedForLong_AndFillsInLater()
+    {
+        await using var drive = await StartWithUnopenedAsync();
+        await drive.StopAsync();
+
+        var filled = drive.Next("Listing 'n' ended after Windows stopped waiting for it");
+        await drive.StartAsync(connected: () =>
+        {
+            Assert.Equal([], NamesIn(drive.PathOf("n")));
+            Assert.Contains(drive.Logged, m => m.Contains("still being listed after 4 s", StringComparison.Ordinal));
+        });
+        await filled.WaitAsync(Timeout);
+        Assert.Equal(["6.txt"], NamesIn(drive.PathOf("n")));
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>The app shows how far the look for the renames is, up to its end.</summary>
+    [SkippableFact]
+    public async Task TheLookAtTheStart_SaysHowFarItIs()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+
+        var told = new ConcurrentQueue<SyncActivity>();
+        await drive.StartAsync(connected: () => drive.Engine.ActivityChanged += () => told.Enqueue(drive.Engine.Activity));
+        var looked = told.Where(a => a.Looking).Select(a => a.Looked).ToList();
+        Assert.Equal(looked.Order(), looked);
+        Assert.Equal((7, 99), (looked.First(), looked.Last())); // 5 files, and 4 folders twice
+        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
     }
 
     /// <summary>
@@ -230,9 +360,7 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
 
         using (new FileStream(drive.PathOf(@"b\1.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Task<string>? opened = null;
-            await drive.StartAsync(connected: () => opened = OpenTopFolder(drive));
-            Assert.Equal(["5.txt", "6.txt", "b", "c"], (await opened!.WaitAsync(Timeout)).Split("\r\n").Order());
+            await drive.StartAsync(connected: () => Assert.Equal(["5.txt", "6.txt", "b", "c"], NamesIn(drive.Root)));
             await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
             Assert.All(drive.Problems, p => Assert.StartsWith("Nothing is synced until 'b' can be renamed here", p));
             Assert.Equal(new SyncActivity(NotReceived: 1, Looking: true), drive.Engine.Activity);
@@ -251,13 +379,6 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await SyncTwiceAsync(drive);
         Assert.Equal(new SyncActivity(Conflicts: 1), drive.Engine.Activity);
         Assert.StartsWith("Nothing is synced until 'b' can be renamed here", Assert.Single(drive.GivenUp));
-
-        // Within a second of the answer that it cannot be listed yet, the top
-        // folder gets the same one again.
-        for (var end = DateTime.UtcNow + Timeout; !Directory.Exists(drive.PathOf("b")) && DateTime.UtcNow < end;)
-        {
-            Cmd($"dir /b \"{drive.Root}\"");
-        }
 
         AssertHolds(drive, "b~/1.txt=1 b~/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 6.txt=new");
     }
@@ -288,44 +409,45 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         AssertHolds(drive, "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 6.txt=new");
     }
 
-    /// <summary>A program that waits for the top folder does not go on waiting for a service that stops.</summary>
+    /// <summary>A program that waits for a folder does not go on waiting for a service that stops.</summary>
     [SkippableFact]
-    public async Task TheTopFolder_WaitedForWhenTheServiceStops_IsNotWaitedForAnyLonger()
+    public async Task AFolder_WaitedForWhenTheServiceStops_IsNotWaitedForAnyLonger()
     {
-        await using var drive = await StartAsync();
+        await using var drive = await StartWithUnopenedAsync();
         await drive.StopAsync();
         Assert.Equal("", In(drive, "ren a z"));
 
         Task<string>? opened = null;
         await Assert.ThrowsAsync<OperationCanceledException>(() => drive.StartAsync(connected: () =>
         {
-            opened = OpenTopFolder(drive);
+            opened = OpenUnopened(drive);
             throw new OperationCanceledException(); // before the sync starts
         }));
         await drive.StopAsync();
-        await opened!.WaitAsync(SyncRootConnection.ListingLimit / 2);
+        await opened!.WaitAsync(SyncRootConnection.StartLimit);
         Assert.Empty(drive.Problems);
 
         await drive.StartAsync();
         await SyncTwiceAsync(drive);
-        AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5");
+        AssertHolds(drive, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5 n/6.txt=6");
     }
 
-    /// <summary>Nor for one whose start failed once the drive was connected: it gets what is on this PC.</summary>
+    /// <summary>Nor for one whose start failed once the drive was connected.</summary>
     [SkippableFact]
-    public async Task TheTopFolder_WaitedForWhenTheStartFails_OpensWithWhatIsHere()
+    public async Task AFolder_WaitedForWhenTheStartFails_IsNotWaitedForAnyLonger()
     {
-        await using var drive = await StartAsync();
+        await using var drive = await StartWithUnopenedAsync();
         await drive.StopAsync();
 
         Task<string>? opened = null;
         await Assert.ThrowsAsync<OperationCanceledException>(() => drive.StartAsync(connected: () =>
         {
-            opened = OpenTopFolder(drive);
+            opened = OpenUnopened(drive);
             throw new OperationCanceledException(); // the start goes no further
         }));
         drive.Engine.StartFailed();
-        Assert.Equal(["5.txt", "a", "b", "c"], (await opened!.WaitAsync(SyncRootConnection.ListingLimit / 2)).Split("\r\n").Order());
+        Assert.Equal("", await opened!.WaitAsync(SyncRootConnection.StartLimit));
+        Assert.Equal(["5.txt", "a", "b", "c", "n"], NamesIn(drive.Root));
     }
 
     /// <summary>
@@ -544,22 +666,29 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         return drive;
     }
 
-    /// <summary>
-    /// Another program opens the drive's top folder. Returns once that waits
-    /// for the look at the start, or Explorer does, which can be quicker.
-    /// </summary>
-    private static Task<string> OpenTopFolder(Drive drive)
+    /// <summary>The same drive, with a folder n that has 6.txt on the server and was never opened here.</summary>
+    private async Task<Drive> StartWithUnopenedAsync()
     {
-        const string Waits = "Listing '' waits";
-        var waits = drive.Next(Waits);
-        var opened = Task.Run(() => Cmd($"dir /b \"{drive.Root}\""));
-        if (!drive.Logged.Any(m => m.Contains(Waits, StringComparison.Ordinal)))
-        {
-            waits.WaitAsync(Timeout).GetAwaiter().GetResult();
-        }
+        var drive = await StartAsync();
+        RcloneTestEnvironment.PutFile(_env!.WebDavUrl, "n/6.txt", "6"u8.ToArray());
+        await SyncTwiceAsync(drive);
+        Assert.True(new CloudPlaceholderService().QueryState(drive.PathOf("n")).Partial);
+        drive.Logged.Clear();
+        return drive;
+    }
 
+    /// <summary>Another program opens that folder. Returns once that waits for the look at the start.</summary>
+    private static Task<string> OpenUnopened(Drive drive)
+    {
+        var waits = drive.Next("Listing 'n' waits");
+        var opened = Task.Run(() => Cmd($"dir /b \"{drive.PathOf("n")}\""));
+        waits.WaitAsync(Timeout).GetAwaiter().GetResult();
         return opened;
     }
+
+    /// <summary>What another program finds in a folder.</summary>
+    private static IEnumerable<string> NamesIn(string folder) =>
+        Cmd($"dir /b \"{folder}\"").Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Order();
 
     /// <summary>Done in the drive's folder by another program: what it said, but for what it moved.</summary>
     private static string In(Drive drive, string commands) =>

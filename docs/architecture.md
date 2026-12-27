@@ -392,14 +392,40 @@ The invariants below spell out how.
   is sent before that look at the drive is over, and no folder is listed for
   Windows: Explorer opens the top folder as soon as the drive is back, and the
   listing would bring back under its old name what was renamed, or take a new
-  folder with that name for it. So the top folder, and one never opened before,
-  open when the look is over (1.5 s for 5,000 files); what was opened before
-  shows at once. After 50 s Windows gets what is on this PC, and the folder
-  fills in later, as with any slow listing. Where something is to get a conflict
-  name and a program uses it, the next full run looks again, and nothing is
-  synced until the name can be given; folders open meanwhile with what is on
-  this PC, as offline, the icon shows it, and the user is told once the second
-  look fails too. A look that fails for any other
+  folder with that name for it. The look can take minutes on a big drive, so
+  nothing waits for its end: a folder with anything in it shows what is on this
+  PC, as offline. The top folder is not even asked for: registering, which every
+  start does, marks it as never opened, and where it was listed before the start
+  it is marked so again before the drive is connected. Told each time that
+  it is not listed yet, Windows asked for it a hundred times and then kept a
+  program waiting for 20 s more. The first run lists it, as every run does.
+  Whether it was listed is read before registering, from the drive's entry in
+  the folder above it: asked for the folder itself, Windows shows a plain one
+  while no service is connected (`IsListedDrive`). Where the drive was
+  unregistered meanwhile it is not marked: what was online-only is gone from
+  the PC then, and a new file saved under such a name replaced the server's.
+  Windows lets nothing new be made in a folder still to be listed.
+  Files can be opened, written and saved all the while. But until the look is
+  over, no folder is renamed, moved or deleted, nor a file that was renamed
+  while the service was stopped, or is in or goes to such a folder, or gets a
+  name something else had (`MayMove`). The server would be told of the second
+  change without the first, and do it to another item: a file that was only
+  there was lost so. The first such request waits 4 s, and is refused then like
+  a folder never opened; those after it are refused at once, as Windows asks
+  four times to delete one file. Windows does not ask about what is no
+  placeholder: such a file, renamed meanwhile, is sent as a new one, and
+  nothing on the server is renamed or replaced for it.
+  One never opened before has nothing to show. It waits 4 s
+  (`StartLimit`; a window that waits 5 s counts as hung), then Explorer says
+  that the cloud file provider is not running, and the folder fills in once the
+  look is over, as with any slow listing. Explorer shows no text of a
+  provider's own for this (`CF_SYNC_STATUS` was tried), so the app says it:
+  the drive is "Starting", with how far the look is (`SyncActivity.Looked`: the
+  files and folders looked at, of those in the store and on the disk). Where
+  something is to get a conflict name and a program uses it, the next full run
+  looks again, and nothing is synced until the name can be given; folders open
+  meanwhile with what is on this PC, as offline, the icon shows it, and the user
+  is told once the second look fails too. A look that fails for any other
   reason would fail again: the user is told, and the drive syncs without it
   (`LookAtStart`). Deletes are not taken from it:
   unregistering the drive removes every online-only file, and that must never
@@ -1389,7 +1415,7 @@ decides which one:
 | State | When | Badge |
 |---|---|---|
 | Up to date | connected, nothing being sent or downloaded | none |
-| Syncing | starting, sending local changes, or downloading | blue arrow |
+| Syncing | starting (until the changes made while the service was stopped are found), sending local changes, or downloading | blue arrow |
 | Warning | something could not be sent or brought here and is not over, or conflicts are not settled | amber "!" |
 | Problem | a settings, rclone or service problem: nothing syncs | red cross |
 | Offline | the server can't be reached | grey icon, line through |

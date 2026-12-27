@@ -361,6 +361,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Conflicts: _conflicts.Count,
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
+        Looked: _changesCounted ? 0 : Volatile.Read(ref _lookedPercent),
         Unsent: _changes.HasMoveOrDelete);
 
     // Whether that was so when it was last told.
@@ -703,11 +704,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (support.IsSupported)
         {
+            // Read before that: registering loses it.
+            var topWasListed = CloudPlaceholderService.IsListedDrive(_syncRootPath);
             var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
             if (registered)
             {
+                if (topWasListed && !registration.Retried)
+                {
+                    TakeTopFolderFromDisk();
+                }
+
                 _rc = new RcloneRcClient(_rclone);
                 _serve = new RcloneServeClient(_rclone, _remote);
 
@@ -763,7 +771,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     folderChanged: _folderChanged,
                     localCopyOf: _keptVersions.CopyToPlace,
                     askedForHere: _keptHydrations.ContainsKey,
-                    mayList: MayListAsync);
+                    mayList: MayListAsync,
+                    mayMove: MayMove);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -903,6 +912,26 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                                        or ServerUnreachableException or TooSlowException)
         {
             // Until it is known: folders are kept and no hashes, as on most remotes.
+        }
+    }
+
+    /// <summary>
+    /// Registering, which every start does, has Windows ask for the top folder
+    /// as if it was never opened. Explorer opens it as soon as the drive is
+    /// back, before it may be listed (<see cref="LookAtStart"/>), and told so,
+    /// Windows asks on and can keep Explorer waiting past the look. So what
+    /// is here is shown, as in any folder that was opened; the runs list the
+    /// top folder first. Only where it was listed before the start: where the
+    /// drive was unregistered meanwhile (a refused try to register does that
+    /// too), what was online-only is gone from here, and a new file saved
+    /// under such a name would replace the server's. Windows lets nothing new
+    /// be made in a folder that is still to be listed.
+    /// </summary>
+    private void TakeTopFolderFromDisk()
+    {
+        if (!_placeholders.DisableOnDemandPopulation(_syncRootPath))
+        {
+            _log?.Invoke("The top folder could not be marked as listed: it is listed when it is opened.");
         }
     }
 
@@ -1365,6 +1394,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Most programs are done with it by the next look. Else the drive
             // waits for the user, who is told once.
             _openProblems.OfDrive(LookForChanges, ex.Message);
+            Volatile.Write(ref _lookedPercent, 0);
             if (++_looksInVain == 2)
             {
                 ReportGivenUp(ex.Message);
@@ -1402,13 +1432,45 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
-    /// is over. Only the first look is waited for: Explorer hangs meanwhile,
-    /// and a program can keep a file open for long.
+    /// is over. Only the first look is waited for: a program can keep a file
+    /// open for long.
     /// </summary>
     private async Task<bool> MayListAsync()
     {
         await Task.WhenAny(_lookedAtStart.Task, _waitNoLonger.Task).ConfigureAwait(false);
         return _lookedAtStart.Task.IsCompleted;
+    }
+
+    /// <summary>
+    /// Whether a synced item may be renamed, moved or deleted. Until
+    /// <see cref="LookAtStart"/> is over, no folder is: something in it may
+    /// have been moved there while the service was stopped, or away. Nor is a
+    /// file that was, or that is in such a folder or goes to one, or gets a
+    /// name something else had. Told of that before it knows of the earlier
+    /// change, the server would do it to another item, and what is only there
+    /// could be lost. Any other file is, as programs do that to save one.
+    /// </summary>
+    private bool MayMove(string localPath, string? newLocalPath, bool isDirectory) =>
+        _lookedAtStart.Task.IsCompleted ||
+        (!isDirectory && IsWhereKnown(localPath) && (newLocalPath is null || IsWhereKnown(newLocalPath)));
+
+    /// <summary>
+    /// Whether what is at this path is the item the store has there, after the
+    /// deletes and renames reported since, and each folder above it too.
+    /// </summary>
+    private bool IsWhereKnown(string localPath)
+    {
+        var steps = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
+        for (var at = localPath; LocalChanges.IsUnder(at, _syncRootPath); at = Path.GetDirectoryName(at)!)
+        {
+            var row = UnreportedRenames.Before(steps, at) is { } known ? _store.GetByLocalPath(known) : null;
+            if (_placeholders.ServerPathOf(at) != row?.RemotePath)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -4452,6 +4514,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Done already: the copy may have been missed at its old path by now.
         _conflicts.Renamed(oldLocalPath, newLocalPath);
         _conflicts.Found(newLocalPath);
+
+        // Until the look at the start is over, what the store has under the
+        // old name can be another file, renamed while the service was stopped.
+        // So this one is sent as a new one, and nothing is renamed or replaced
+        // on the server. (If it was that file after all, saved anew while the
+        // service was stopped, the server's version comes back beside it.)
+        if (!_lookedAtStart.Task.IsCompleted && !Directory.Exists(newLocalPath))
+        {
+            _changes.Changed(newLocalPath);
+            return;
+        }
+
         var record = _store.GetByLocalPath(oldLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, record?.RemotePath ?? RelativeOf(oldLocalPath), null);
     }
@@ -5142,6 +5216,37 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private volatile bool _started;
     private int _looksInVain;
 
+    // How far the first look is: the items looked at, of how many, and the
+    // percent told last. A later one is no start any more: the drive waits for
+    // the user.
+    private int _looked;
+    private int _toLookAt;
+    private int _lookedPercent;
+
+    private void Looked()
+    {
+        if (_looksInVain > 0)
+        {
+            return;
+        }
+
+        var percent = (int)Math.Min(99, ++_looked * 100L / Math.Max(1, _toLookAt));
+        if (Interlocked.Exchange(ref _lookedPercent, percent) != percent)
+        {
+            OnActivityChanged();
+        }
+    }
+
+    /// <summary>These, each counted as looked at when it is taken.</summary>
+    private IEnumerable<string> Counted(IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            Looked();
+            yield return path;
+        }
+    }
+
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).
     private volatile bool _changesCounted;
@@ -5218,8 +5323,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
         var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList();
+        var allFiles = Directory.EnumerateFiles(_syncRootPath, "*", options);
+        if (atStart)
+        {
+            // Each folder is looked at twice: for its rename, and whether it
+            // is new. New files are not in the number, nor what is gone.
+            (_looked, _toLookAt) = (0, _store.Count() + allFolders.Count);
+            allFiles = Counted(allFiles);
+        }
+
         var unsynced = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        foreach (var file in allFiles)
         {
             if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             {
@@ -5228,13 +5342,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        if ((atStart ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
+        if ((atStart ? DiscoverRenames(Counted(allFolders).Concat(unsynced)) : 0) is not { } renames)
         {
             DiscoverLocalChanges(atStart);
             return;
         }
 
-        foreach (var folder in allFolders)
+        foreach (var folder in atStart ? Counted(allFolders) : allFolders)
         {
             // A new one can have the name of one that was renamed.
             if (!_retries.Has(folder) && (_store.GetByRemotePath(RelativeOf(folder) + "/") is null || _changes.IsPending(folder)) &&
