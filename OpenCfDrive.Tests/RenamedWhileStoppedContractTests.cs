@@ -254,6 +254,16 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData("ren 5.txt 6.txt & echo old>5.txt", "echo new>t & ren 5.txt u & ren t 5.txt & del u", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5 5.txt=new")]
     [InlineData("ren a z", @"echo new>z\t & ren z\t 7.txt & echo old>z\u & del z\u", "z/1.txt=1 z/sub/2.txt=2 z/7.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData("ren a z", @"echo new>t & ren 5.txt u & ren t 5.txt & del u & move c\4.txt b", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 b/4.txt=4 5.txt=new")]
+    [InlineData("ren a z", @"md t & ren t a & echo new>a\1.txt", "z/1.txt=1 z/sub/2.txt=2 a/1.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & md a & echo new>a\1.txt", "ren a q", "z/1.txt=1 z/sub/2.txt=2 q/1.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & md a & echo new>a\1.txt", "move a c", "z/1.txt=1 z/sub/2.txt=2 c/a/1.txt=new b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData(@"ren a z & md a & echo new>a\1.txt", "rd /s /q a", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    [InlineData("ren 5.txt 6.txt & echo new>5.txt", "del 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5")]
+    [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "ren N M", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/4.txt=4 c/4.txt=new 5.txt=5")]
+    [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "move N b", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/4.txt=4 c/4.txt=new 5.txt=5")]
+    [InlineData("ren a z", @"md N & move c\4.txt N & ren N M", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 M/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", @"move /y 5.txt b\3.txt", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=5 c/4.txt=4")]
+    [InlineData("ren a z", @"(move /y c\4.txt b\3.txt <b\3.txt 2>nul >nul) & del b\3.txt & move c\4.txt b", "z/1.txt=1 z/sub/2.txt=2 b/4.txt=4 5.txt=5")]
     public async Task WhatWasNotRenamed_CanBe_BeforeTheRenamesAreFound(string commands, string then, string files)
     {
         await using var drive = await StartAsync();
@@ -261,6 +271,46 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         Assert.Equal("", In(drive, commands));
 
         await drive.StartAsync(watched: () => Assert.Equal("", In(drive, then)));
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// The same while the renames are being found: the files were read, and
+    /// the folders are next. What was found by then may be elsewhere again.
+    /// </summary>
+    /// <param name="folder">The new folder that turns up by it; null where Windows tells of it all before it is done.</param>
+    [SkippableTheory]
+    [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "ren N M", "M", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/4.txt=4 c/4.txt=new 5.txt=5")]
+    [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "move N b", "b/N", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/4.txt=4 c/4.txt=new 5.txt=5")]
+    [InlineData(@"md N & move c N & md c & echo new>c\4.txt", "ren N M", "M", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/c/4.txt=4 c/4.txt=new 5.txt=5")]
+    [InlineData("md N & ren a z", @"move c\4.txt N & ren N M", "M", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 M/4.txt=4 5.txt=5")]
+    [InlineData("ren a z", "ren 5.txt 8.txt", null, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 8.txt=5")]
+    [InlineData("ren a z", @"move /y 5.txt b\3.txt", null, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=5 c/4.txt=4")]
+    public async Task WhatWasNotRenamed_CanBe_WhileTheRenamesAreFound(string commands, string then, string? folder, string files)
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
+
+        string? said = null;
+        void Told()
+        {
+            // The files are less than half of all there is to look at.
+            if (drive.Engine.Activity.Looked <= 42 || said is not null)
+            {
+                return;
+            }
+
+            said = "not done";
+            var turnsUp = folder is null ? Task.CompletedTask : drive.Next($"'{folder}' is new or renamed since the start");
+            var done = In(drive, then);
+            said = turnsUp.Wait(Timeout) ? done : $"'{folder}' was not seen";
+        }
+
+        await drive.StartAsync(watched: () => drive.Engine.ActivityChanged += Told);
+        Assert.Equal("", said);
         await SyncTwiceAsync(drive);
         AssertHolds(drive, files);
         Assert.Empty(drive.Problems);
@@ -326,19 +376,22 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         Assert.Empty(drive.Problems);
     }
 
-    /// <summary>The app shows how far the look for the renames is, up to its end.</summary>
-    [SkippableFact]
-    public async Task TheLookAtTheStart_SaysHowFarItIs()
+    /// <summary>The app shows how far the look for the renames is, up to its end, also where the drive is read again after something got its conflict name.</summary>
+    [SkippableTheory]
+    [InlineData("ver>nul", 7, 99)] // 5 files, and 4 folders twice, of 5 + 4 + 4
+    [InlineData("rd /s /q b & ren a b", 8, 83)] // 4 files, and 3 folders twice, of 5 + 4 + 3
+    public async Task TheLookAtTheStart_SaysHowFarItIs(string commands, int first, int last)
     {
         await using var drive = await StartAsync();
         await drive.StopAsync();
+        Assert.Equal("", In(drive, commands));
 
         var told = new ConcurrentQueue<SyncActivity>();
         await drive.StartAsync(connected: () => drive.Engine.ActivityChanged += () => told.Enqueue(drive.Engine.Activity));
         var looked = told.Where(a => a.Looking).Select(a => a.Looked).ToList();
         Assert.Equal(looked.Order(), looked);
-        Assert.Equal((7, 99), (looked.First(), looked.Last())); // 5 files, and 4 folders twice
-        Assert.Equal(new SyncActivity(), drive.Engine.Activity);
+        Assert.Equal((first, last), (looked.First(), looked.Last()));
+        Assert.False(drive.Engine.Activity.Looking);
     }
 
     /// <summary>
@@ -424,7 +477,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
             throw new OperationCanceledException(); // before the sync starts
         }));
         await drive.StopAsync();
-        await opened!.WaitAsync(SyncRootConnection.StartLimit);
+        await opened!.WaitAsync(Timeout);
+        Assert.DoesNotContain(drive.Logged, m => m.Contains("still being listed after", StringComparison.Ordinal)); // its time was not up
         Assert.Empty(drive.Problems);
 
         await drive.StartAsync();
@@ -446,7 +500,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
             throw new OperationCanceledException(); // the start goes no further
         }));
         drive.Engine.StartFailed();
-        Assert.Equal("", await opened!.WaitAsync(SyncRootConnection.StartLimit));
+        Assert.Equal("", await opened!.WaitAsync(Timeout));
+        Assert.DoesNotContain(drive.Logged, m => m.Contains("still being listed after", StringComparison.Ordinal)); // its time was not up
         Assert.Equal(["5.txt", "a", "b", "c", "n"], NamesIn(drive.Root));
     }
 
