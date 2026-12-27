@@ -1457,19 +1457,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         (!isDirectory && IsWhereKnown(localPath) && (newLocalPath is null || IsWhereKnown(newLocalPath)));
 
     /// <summary>
-    /// Whether what is at this path is the item the store has there, or has
-    /// there after the deletes and renames reported since, and each folder
-    /// above it too. Either will do: Windows reports a file that is replaced
-    /// twice, and may not do what it reported.
+    /// Whether what is at this path is the item the store has there after the
+    /// deletes and renames that wait for the server, and each folder above it
+    /// too. With those reported since the start or without: Windows reports a
+    /// file that is replaced twice, and may not do what it reported. Those from
+    /// before the start were done, and are sent first.
     /// </summary>
     private bool IsWhereKnown(string localPath)
     {
-        var steps = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
+        var pending = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var steps = pending.Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
+        var before = pending.Where(c => c.BeforeStart).Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
         for (var at = localPath; LocalChanges.IsUnder(at, _syncRootPath); at = Path.GetDirectoryName(at)!)
         {
             var here = _placeholders.ServerPathOf(at);
-            bool IsHere(string? known) => here == (known is null ? null : _store.GetByLocalPath(known))?.RemotePath;
-            if (!IsHere(at) && !IsHere(UnreportedRenames.Before(steps, at)))
+            bool IsHere(List<(string, string?)> after) => here == (UnreportedRenames.Before(after, at) is { } known ? _store.GetByLocalPath(known) : null)?.RemotePath;
+            if (!IsHere(steps) && !IsHere(before))
             {
                 return false;
             }
@@ -5410,11 +5413,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private int? DiscoverRenames(IEnumerable<string> localPaths)
     {
         var found = Synced(localPaths);
-        while (_newFoldersAtStart.TryDequeue(out var folder))
+        while (!_newFoldersAtStart.IsEmpty)
         {
-            if (Synced(EntriesIn(folder)) is { Count: > 0 } moved)
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (_newFoldersAtStart.TryDequeue(out var folder))
             {
-                found = Synced(found.Select(item => item.Path).Where(path => !LocalChanges.IsUnder(path, folder)))
+                folders.Add(folder);
+            }
+
+            // Where they are now, and no more where they were found before.
+            var moved = Synced(folders.Where(folder => !UnreportedRenames.AtAndAbove(folder).Skip(1).Any(folders.Contains)).SelectMany(EntriesIn));
+            if (moved.Count > 0)
+            {
+                var now = moved.Select(item => item.Row.RemotePath).ToHashSet();
+                found = found
+                    .Where(item => !now.Contains(item.Row.RemotePath))
                     .Concat(moved)
                     .OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase) // each folder before what is in it
                     .ToList();
@@ -5476,14 +5489,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             .Select(item => new UnreportedRenames.Item(item.Path, item.Row!))
             .ToList();
 
-    /// <summary>All that is in a folder, at any depth; nothing in one that is gone.</summary>
+    /// <summary>All that is in a folder, at any depth; nothing in one that is gone, or is a file by now.</summary>
     private static List<string> EntriesIn(string folder)
     {
         try
         {
             return Directory.EnumerateFileSystemEntries(folder, "*", WholeTree).ToList();
         }
-        catch (DirectoryNotFoundException)
+        catch (IOException ex) when (ex is DirectoryNotFoundException || !Directory.Exists(folder))
         {
             return [];
         }
