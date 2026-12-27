@@ -1443,42 +1443,46 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Whether a synced item may be renamed, moved or deleted. Until
-    /// <see cref="LookAtStart"/> is over, no folder is: something in it may
-    /// have been moved there while the service was stopped, or away. Nor is a
-    /// file that was, or that is in such a folder or goes to one, or gets a
-    /// name something else had. Told of that before it knows of the earlier
-    /// change, the server would do it to another item, and what is only there
-    /// could be lost. Any other file is, as programs do that to save one.
-    /// (Windows does not ask for a folder the server never had: see
-    /// <see cref="_newFoldersAtStart"/>.)
+    /// <see cref="LookAtStart"/> is over, that is only a file at its place, to
+    /// a name nothing else had, as programs do that to save one
+    /// (<see cref="IsWhereKnown"/>). A folder may hold something that was moved
+    /// there while the service was stopped, or have lost it. Told of a change
+    /// before it knows of the earlier one, the server would do it to another
+    /// item, and what is only there could be lost. (Windows does not ask for
+    /// what the server never had: see <see cref="_newFoldersAtStart"/>.)
     /// </summary>
     private bool MayMove(string localPath, string? newLocalPath, bool isDirectory) =>
         _lookedAtStart.Task.IsCompleted ||
         (!isDirectory && IsWhereKnown(localPath) && (newLocalPath is null || IsWhereKnown(newLocalPath)));
 
     /// <summary>
-    /// Whether what is at this path is the item the store has there after the
-    /// deletes and renames that wait for the server, and each folder above it
-    /// too. With those reported since the start or without: Windows reports a
-    /// file that is replaced twice, and may not do what it reported. Those from
-    /// before the start were done, and are sent first.
+    /// Whether what is at this path, a file or nothing, is what the store has
+    /// there, in folders that are where the store has them. A new folder is
+    /// not: it can be renamed without Windows asking, and takes along what is
+    /// in it. Nor is a name that something waiting since before the start has
+    /// to do with: more may have been done there since.
     /// </summary>
     private bool IsWhereKnown(string localPath)
     {
-        var pending = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
-        var steps = pending.Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
-        var before = pending.Where(c => c.BeforeStart).Select(c => (c.LocalPath, c.NewLocalPath)).ToList();
-        for (var at = localPath; LocalChanges.IsUnder(at, _syncRootPath); at = Path.GetDirectoryName(at)!)
+        if (_changes.WaitsSinceBeforeStartAt(localPath))
         {
-            var here = _placeholders.ServerPathOf(at);
-            bool IsHere(List<(string, string?)> after) => here == (UnreportedRenames.Before(after, at) is { } known ? _store.GetByLocalPath(known) : null)?.RemotePath;
-            if (!IsHere(steps) && !IsHere(before))
+            return false;
+        }
+
+        for (var folder = Path.GetDirectoryName(localPath)!; LocalChanges.IsUnder(folder, _syncRootPath); folder = Path.GetDirectoryName(folder)!)
+        {
+            if (_placeholders.ServerPathOf(folder) is not { } known || known != _store.GetByLocalPath(folder)?.RemotePath)
             {
                 return false;
             }
         }
 
-        return true;
+        // With what was reported since the start, or without: Windows reports
+        // a file that is replaced twice, and may not do what it reported.
+        var here = _placeholders.ServerPathOf(localPath);
+        var steps = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).Select(c => (c.LocalPath, c.NewLocalPath));
+        return here == _store.GetByLocalPath(localPath)?.RemotePath ||
+               here == (UnreportedRenames.Before(steps, localPath) is { } before ? _store.GetByLocalPath(before)?.RemotePath : null);
     }
 
     /// <summary>
@@ -2261,12 +2265,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             .ForEach(RecordMoved);
 
     /// <summary>Before a plan, which looks at the drive as it is now: that a new folder was moved is told only after it was.</summary>
-    /// <param name="sinceStart">Only of what was reported since the service was started.</param>
-    private void RecordMovedWithFolders(bool sinceStart = false)
+    private void RecordMovedWithFolders()
     {
         lock (_reporting)
         {
-            LocalChanges.MovedWithFolders(_changes.Pending().Where(c => !(sinceStart && c.BeforeStart)).ToList(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
+            LocalChanges.MovedWithFolders(_changes.Pending(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
         }
     }
 
@@ -4473,7 +4476,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     private void RecordWatcherDelete(string localPath)
     {
-        if (IsStateFile(localPath))
+        // Until the look at the start is over, what the store has under this
+        // name can be another item. What the server never had, it need not be
+        // told of, and what was in a folder is found where it is.
+        if (IsStateFile(localPath) || !_lookedAtStart.Task.IsCompleted)
         {
             return;
         }
@@ -5245,7 +5251,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        // Never less than told: the drive is read again once something got its conflict name.
+        // Never less than told: the drive may be read again (see DiscoverRenames).
         var percent = (int)Math.Min(99, ++_looked * 100L / Math.Max(1, _toLookAt));
         if (percent > _lookedPercent)
         {
@@ -5409,7 +5415,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// keeps something else at an item's name, the item gets its conflict name.
     /// </summary>
     /// <param name="localPaths">The folders, each before what is in it, then the files.</param>
-    /// <returns>How many; null when one was given its conflict name: the drive is to be read again.</returns>
+    /// <returns>How many; null when one was given its conflict name, or is elsewhere by now: the drive is to be read again.</returns>
     private int? DiscoverRenames(IEnumerable<string> localPaths)
     {
         var found = Synced(localPaths);
@@ -5435,7 +5441,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         // What the server is yet to be told of, but for what Windows refused.
-        RecordMovedWithFolders(sinceStart: true);
         var waiting = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var plan = LocalChangePlanner.Plan(waiting, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
         var refused = plan.Dropped.Where(d => d.Reason is not null).SelectMany(d => d.Changes).Concat(plan.Later).ToHashSet();
@@ -5445,6 +5450,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             waiting.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
+        if (renames.Any(rename => _placeholders.ServerPathOf(rename.To) != rename.Row.RemotePath))
+        {
+            return null; // moved on with a new folder, since it was found
+        }
+
         if (taken is not null && !_changes.WasReportedAt(taken))
         {
             if (_renamedAtStart.Contains(taken))

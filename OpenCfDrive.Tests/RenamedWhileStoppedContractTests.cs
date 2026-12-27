@@ -181,6 +181,7 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData("ren 5.txt 6.txt", "ren 6.txt 7.txt", @"move c\4.txt 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 7.txt=5")]
     [InlineData(@"ren 5.txt r & move c\4.txt 5.txt", "ren 5.txt q & ren r 5.txt", "del 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5 q=4")]
     [InlineData(@"ren 5.txt r & move c\4.txt 5.txt", "ren 5.txt q & ren r 5.txt", "ren 5.txt 9.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 5.txt=5 q=4")]
+    [InlineData(@"move /y c\4.txt b\3.txt <b\3.txt >nul 2>nul", @"ren c\4.txt 9.txt", @"move 5.txt c\4.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/9.txt=4 5.txt=5")] // that one was refused
     public async Task ANameARenameThatWaitsWentThrough_IsNotUsed_BeforeTheRenamesAreFound(string offline, string stopped, string then, string files)
     {
         using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
@@ -197,6 +198,37 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         await SyncTwiceAsync(drive);
         AssertHolds(drive, files);
         Assert.NotEqual("", said);
+        Assert.DoesNotContain(drive.Problems, p => p.Contains("while OpenCfDrive was not running", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// What the server never had is made and deleted at such a name before the
+    /// renames are found: Windows does not ask for that, and the server is
+    /// told nothing of it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("ren 5.txt 6.txt", "ren 6.txt 7.txt & echo new>6.txt", "del 6.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 7.txt=5")]
+    [InlineData("ren 5.txt 6.txt", "ren 6.txt 7.txt & echo new>6.txt", "move 6.txt b", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/6.txt=new c/4.txt=4 7.txt=5")]
+    [InlineData("ren a p", @"ren p\sub q", @"md p\sub & rd p\sub", "p/1.txt=1 p/q/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")]
+    public async Task WhatTheServerNeverHad_CanGo_FromANameARenameThatWaitsWentThrough(string offline, string stopped, string then, string files)
+    {
+        using var server = new TamperingServer(_env?.WebDavUrl ?? "http://127.0.0.1:1/");
+        await using var drive = await StartAsync(server.Url);
+        await GoOfflineAsync(drive, server);
+        Assert.Equal("", In(drive, offline));
+        await SyncAsync(drive);
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, stopped));
+
+        server.ComeBack();
+        await drive.StartAsync(watched: () =>
+        {
+            var seen = drive.Next("'last' is new or renamed since the start"); // told in order
+            Assert.Equal("", In(drive, then + " & md last"));
+            Assert.True(seen.Wait(Timeout));
+        });
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, files);
         Assert.DoesNotContain(drive.Problems, p => p.Contains("while OpenCfDrive was not running", StringComparison.Ordinal));
     }
 
@@ -261,6 +293,8 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"ren b\3.txt 9.txt", @"move 5.txt b\3.txt", "a/1.txt=1 a/sub/2.txt=2 b/9.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"move b\3.txt c", "ren c d", "a/1.txt=1 a/sub/2.txt=2 c/3.txt=3 c/4.txt=4 5.txt=5")]
     [InlineData(@"ren 5.txt 6.txt & move c\4.txt 5.txt", "del 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 6.txt=5 5.txt=4")]
+    [InlineData("ren a z", @"md N & move c\4.txt N & ren N M", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 5.txt=5")] // Windows does not ask for the folder
+    [InlineData("ren c d", @"md n & ren 5.txt 4.txt & move 4.txt n & ren n c", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 d/4.txt=4 4.txt=5")]
     public async Task WhatWasRenamed_IsNotRenamedOrDeletedAgain_BeforeThatIsFound(string commands, string then, string files)
     {
         await using var drive = await StartAsync();
@@ -290,7 +324,6 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData("ren 5.txt 6.txt & echo new>5.txt", "del 5.txt", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5")]
     [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "ren N M", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/4.txt=4 c/4.txt=new 5.txt=5")]
     [InlineData(@"md N & move c\4.txt N & echo new>c\4.txt", "move N b", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 b/N/4.txt=4 c/4.txt=new 5.txt=5")]
-    [InlineData("ren a z", @"md N & move c\4.txt N & ren N M", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 M/4.txt=4 5.txt=5")]
     [InlineData("ren a z", @"move /y 5.txt b\3.txt", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=5 c/4.txt=4")]
     [InlineData("ren a z", @"(move /y c\4.txt b\3.txt <b\3.txt 2>nul >nul) & del b\3.txt & move c\4.txt b", "z/1.txt=1 z/sub/2.txt=2 b/4.txt=4 5.txt=5")]
     public async Task WhatWasNotRenamed_CanBe_BeforeTheRenamesAreFound(string commands, string then, string files)
@@ -318,7 +351,6 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
     [InlineData(@"md N & move c N & md c & echo new>c\4.txt", 43, "ren N M", "M", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/c/4.txt=4 c/4.txt=new 5.txt=5")]
     [InlineData(@"md N & move c N & md c & echo new>c\4.txt & md d\e\f", 83, "ren N T", "T", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 T/c/4.txt=4 c/4.txt=new 5.txt=5")]
     [InlineData(@"md N\S & move c\4.txt N\S & echo new>c\4.txt", 43, @"ren N M & ren M\S T", "M/T", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 M/T/4.txt=4 c/4.txt=new 5.txt=5")]
-    [InlineData("md N & ren a z", 43, @"move c\4.txt N & ren N M", "M", "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 M/4.txt=4 5.txt=5")]
     [InlineData("ren 5.txt 6.txt & echo new>5.txt", 43, "md t", "t", "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 c/4.txt=4 6.txt=5 5.txt=new t=new", "rd t & echo new>t")]
     [InlineData("ren a z", 43, "ren 5.txt 8.txt", null, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=3 c/4.txt=4 8.txt=5")]
     [InlineData("ren a z", 43, @"move /y 5.txt b\3.txt", null, "z/1.txt=1 z/sub/2.txt=2 b/3.txt=5 c/4.txt=4")]
@@ -346,6 +378,52 @@ public sealed partial class RenamedWhileStoppedContractTests : IDisposable
         Assert.Equal("", said);
         await SyncTwiceAsync(drive);
         AssertHolds(drive, files);
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>
+    /// The same, and the watch of the drive tells of it only once the renames
+    /// were found: a found item that is not there any more has the drive read
+    /// again.
+    /// </summary>
+    [SkippableFact]
+    public async Task WhatWasRenamed_AndIsMovedOnWhileThatIsFound_IsFoundWhereItIs()
+    {
+        await using var drive = await StartAsync();
+        await drive.StopAsync();
+        Assert.Equal("", In(drive, @"md N & move c N & md c & echo new>c\4.txt & md d\e\f"));
+
+        // The watch is held at one folder, and tells of the next one later.
+        using var held = new ManualResetEventSlim();
+        using var found = new ManualResetEventSlim();
+        drive.OnLogged = message =>
+        {
+            if (message.StartsWith("'held' is new", StringComparison.Ordinal))
+            {
+                held.Set();
+                found.Wait(Timeout);
+            }
+            else if (message.StartsWith("Changes found on the drive", StringComparison.Ordinal))
+            {
+                found.Set();
+            }
+        };
+
+        string? said = null;
+        void Told()
+        {
+            if (drive.Engine.Activity.Looked >= 83 && said is null)
+            {
+                said = "not done";
+                var done = In(drive, "md held");
+                said = held.Wait(Timeout) ? done + In(drive, "ren N T") : "'held' was not seen";
+            }
+        }
+
+        await drive.StartAsync(watched: () => drive.Engine.ActivityChanged += Told);
+        Assert.Equal("", said);
+        await SyncTwiceAsync(drive);
+        AssertHolds(drive, "a/1.txt=1 a/sub/2.txt=2 b/3.txt=3 T/c/4.txt=4 c/4.txt=new 5.txt=5");
         Assert.Empty(drive.Problems);
     }
 

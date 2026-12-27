@@ -406,18 +406,26 @@ The invariants below spell out how.
   the PC then, and a new file saved under such a name replaced the server's.
   Windows lets nothing new be made in a folder still to be listed.
   Files can be opened, written and saved all the while. But until the look is
-  over, no folder is renamed, moved or deleted, nor a file that was renamed
-  while the service was stopped, or is in or goes to such a folder, or gets a
-  name something else had (`MayMove`). The server would be told of the second
-  change without the first, and do it to another item: a file that was only
-  there was lost so. The first such request waits 4 s, and is refused then like
-  a folder never opened; those after it are refused at once, as Windows asks
-  four times to delete one file. Windows does not ask about what is no
-  placeholder: such a file or folder, renamed meanwhile, is sent as a new one,
-  and nothing on the server is renamed or replaced for it. What was moved into
-  such a folder while the service was stopped went along, so each one that
-  turns up before the look is over is looked at once more
-  (`_newFoldersAtStart`).
+  over, only a file at its place may be renamed, moved or deleted, to a name
+  nothing else had, as programs do that to save one (`MayMove`). Refused are:
+  - folders;
+  - a file that was renamed while the service was stopped, or is in or goes to
+    such a folder, or gets a name something else had;
+  - what a change that waits since before the start has to do with: more may
+    have been done there since;
+  - what is in a new folder or goes to one, as that can be renamed without
+    Windows asking.
+
+  The server would be told of the second change without the first, and do it to
+  another item: a file that was only there was lost so. The first such request
+  waits 4 s, and is refused then like a folder never opened; those after it are
+  refused at once, as Windows asks four times to delete one file. Windows does
+  not ask about what is no placeholder: such a file or folder, renamed
+  meanwhile, is sent as a new one, and one deleted is not told of. What was
+  moved into such a folder while the service was stopped went along, so each one
+  that turns up before the look is over is looked at once more
+  (`_newFoldersAtStart`), and where something found is gone again by the end,
+  the drive is read again.
   One never opened before has nothing to show. It waits 4 s
   (`StartLimit`; a window that waits 5 s counts as hung), then Explorer says
   that the cloud file provider is not running, and the folder fills in once the
