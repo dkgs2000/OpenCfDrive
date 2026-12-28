@@ -2641,6 +2641,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         IReadOnlyList<PlaceholderEntry> entries;
+        var askedAt = DateTimeOffset.UtcNow;
         try
         {
             // Only a drive that is stopping has none any more.
@@ -2713,7 +2714,35 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);
+        MarkFolderInSync(directory, askedAt);
         return FolderCheck.Listed;
+    }
+
+    /// <summary>
+    /// A folder the server has just listed, with no change of its own waiting,
+    /// is in sync. One that is not marked so gets the mark back, whatever took
+    /// it, as Nextcloud marks what it finds nothing to do for: Explorer shows
+    /// it with the sync arrows until then. What is in the folder is not looked
+    /// at: Explorer shows the arrows for that by itself, and all of it can be
+    /// in sync while the folder's own rename still waits.
+    /// </summary>
+    private void MarkFolderInSync(string directory, DateTimeOffset askedAt)
+    {
+        var localPath = LocalPathOf(directory);
+        var serverPath = directory + "/";
+        if (directory.Length == 0 ||
+            _placeholders.QueryState(localPath) is not { IsPlaceholder: true, InSync: false } ||
+            IsOwnChangeInFlight(localPath, serverPath, askedAt) ||
+            _placeholders.ServerPathOf(localPath) != serverPath) // another folder, moved here
+        {
+            return;
+        }
+
+        if (_placeholders.MarkInSync(localPath, CloudPlaceholderService.BuildFileIdentity(serverPath)))
+        {
+            _log?.Invoke($"'{serverPath}' had nothing to sync, but was not marked in sync; it is now.");
+            _itemChanged(localPath);
+        }
     }
 
     /// <summary>rclone's answer for a folder the server does not have (404).</summary>
@@ -4946,15 +4975,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// After a rename has reached the server: gives the placeholder its new
-    /// identity, and marks it in sync again if it was unchanged just before
-    /// the rename (in sync and as it was synced, see MatchesLastSync) and has
-    /// not been written since (the platform clears in-sync on every rename,
-    /// which would otherwise make it look edited and get it downloaded and
-    /// uploaded again). An item that had local changes keeps waiting for its
-    /// upload, unless those were sent while it was renamed: its upload ended
-    /// with the file under its new name (<see cref="_sentWhileRenamed"/>), and
-    /// it is still the version sent, under its old name, which the server has
-    /// just taken off.
+    /// identity, and marks it in sync again (the platform clears in-sync on
+    /// every rename). A folder always: its name is all there is of it to send,
+    /// and what was done in it since, which changes its write time, is sent by
+    /// itself. A file if it was unchanged just before the rename (in sync and
+    /// as it was synced, see MatchesLastSync) and has not been written since;
+    /// it would otherwise look edited, and be downloaded and uploaded again.
+    /// One that had local changes keeps waiting for its upload, unless those
+    /// were sent while it was renamed: its upload ended with the file under
+    /// its new name (<see cref="_sentWhileRenamed"/>), and it is still the
+    /// version sent, under its old name, which the server has just taken off.
     /// </summary>
     private void UpdateRenamedPlaceholder(string localPath, string identityPath, SyncRootConnection.RenameSource? source)
     {
@@ -4963,13 +4993,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // A rename sent later (it was kept while offline) has no state from
         // before it; the file's size and write time against its last sync
-        // tell instead. A folder has no content to compare.
-        var unchanged = source is null
-            ? Directory.Exists(localPath) || (record?.SyncedLocalState is not null && MatchesLastSync(localPath, record))
+        // tell instead.
+        var unchanged = Directory.Exists(localPath) || (source is null
+            ? record?.SyncedLocalState is not null && MatchesLastSync(localPath, record)
             : source.InSync &&
-              File.GetLastWriteTimeUtc(localPath) == source.LastWriteUtc &&
-              (!File.Exists(localPath) || new FileInfo(localPath).Length == source.Length) &&
-              (!File.Exists(localPath) || MatchesLastSync(localPath, record));
+              new FileInfo(localPath) is { Exists: true } file &&
+              file.LastWriteTimeUtc == source.LastWriteUtc &&
+              file.Length == source.Length &&
+              MatchesLastSync(localPath, record));
 
         if (unchanged)
         {

@@ -656,9 +656,18 @@ The invariants below spell out how.
 - **A rename clears in-sync; the provider sets it again.** The platform clears
   a placeholder's in-sync state on every rename. The provider reads the state
   in `NOTIFY_RENAME`, before acknowledging, and once the rename has reached the
-  server it sets the new identity together with `MARK_IN_SYNC`, but only if the
-  file was unchanged (see above) and has not been written since. Otherwise the
-  renamed file would look edited and be downloaded and uploaded again.
+  server it sets the new identity together with `MARK_IN_SYNC`, but a file only
+  if it was unchanged (see above) and has not been written since. Without the
+  mark, the renamed file would look edited and be downloaded and uploaded again.
+- **A folder in sync is one the server has under its name.** There's nothing
+  else of it to send: what is done in it is sent by itself, though it changes
+  the folder's write time. So a folder is marked whenever its rename has reached
+  the server. Nothing else in the provider reads a folder's mark, but Explorer
+  shows a folder without it with the sync arrows, for good. So a folder also
+  gets the mark back each time it's listed, if no change of its own is waiting
+  (`MarkFolderInSync`), as Nextcloud marks whatever it finds nothing to do for.
+  What is in the folder isn't looked at: Explorer shows the arrows for that by
+  itself, and all of it can be in sync while the folder's own rename waits.
 - **Folders renamed** locally are moved on the server (`sync/move`), and every
   row and placeholder identity below it is re-keyed so files inside still open.
   A program can list such a folder for the first time before the move reaches
