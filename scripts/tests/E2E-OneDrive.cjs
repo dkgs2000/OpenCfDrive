@@ -6,7 +6,7 @@
 //
 //   node E2E-OneDrive.cjs <folder E2E-Setup-OneDrive.ps1 made> <port>
 //
-// The mock is used as it is published. Three things rclone needs are added here:
+// The mock is used as it is published. Four things rclone needs are added here:
 //
 //   - rclone names the drive (/drives/<id>/...), the mock knows only the
 //     user's own (/me/drive/...). There is one drive, so they are the same.
@@ -14,6 +14,9 @@
 //     (items/<id>:/), which is the folder itself. The mock refuses that.
 //   - The mock stamps its own time on every change. OneDrive keeps the time a
 //     client gives a file (fileSystemInfo), also when it is renamed or moved.
+//   - The mock puts a file's name in a header of its download as it is, which
+//     Node refuses for Arabic, say: the download failed. The header also has
+//     the name encoded, so what does not fit is left out of the plain one.
 
 "use strict";
 
@@ -63,6 +66,13 @@ server.use((request, response, next) => {
     request.url = request.url
         .replace(/^\/v1\.0\/drives\/[^/]+\/(?=root|items)/, "/v1.0/me/drive/")
         .replace(/^(\/v1\.0\/me\/drive\/items\/[^/:?]+):\/(?=\?|$)/, "$1");
+    next();
+});
+server.use((request, response, next) => {
+    const setHeader = response.setHeader;
+    response.setHeader = function (name, value) {
+        return setHeader.call(this, name, typeof value === "string" ? value.replace(/[^\t\x20-\x7e]/g, "_") : value);
+    };
     next();
 });
 server.use(express.json({

@@ -14,6 +14,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'End-to-end scenarios to run, such as S0*,C11 (empty: all)'
+        default: ''
   workflow_call:
 
 permissions:
@@ -23,7 +27,7 @@ permissions:
 # for all of them would cancel a waiting run when the next push comes). On a
 # pull request, a new push cancels the run for the one before.
 concurrency:
-  group: test-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.sha }}
+  group: test-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.sha }}-${{ inputs.only }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -132,11 +136,12 @@ jobs:
         shell: powershell
         env:
           BACKEND: ${{ matrix.backend }}
+          ONLY: ${{ inputs.only }}
           OPENCFDRIVE_E2E_HTTPD: ${{ matrix.backend == 'webdav-apache' && 'C:\tools\Apache24\bin\httpd.exe' || '' }}
           OPENCFDRIVE_E2E_WSL: ${{ matrix.backend == 'sftp-openssh' && 'opencfdrive-openssh' || '' }}
           OPENCFDRIVE_E2E_RCLONE_SFTP: ${{ matrix.backend == 'sftp-rclone' && '1' || '' }}
           OPENCFDRIVE_E2E_ONEDRIVE: ${{ matrix.backend == 'onedrive' && format('{0}\onedrive-mock', runner.temp) || '' }}
-        run: .\scripts\tests\E2E-Run-CI.ps1 -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Coverage
+        run: .\scripts\tests\E2E-Run-CI.ps1 -Backend $env:BACKEND -TempRoot $env:E2E_ROOT -Only "$env:ONLY" -Coverage
 
       - name: Look for crashes
         id: crashes
