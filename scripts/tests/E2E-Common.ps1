@@ -9,7 +9,7 @@
 # against each, which shows the client depends on rclone only, not on a
 # particular protocol. Nothing but rclone and the .NET SDK is needed.
 #
-# The client reaches an HTTP server (WebDAV, S3) through the tests' own proxy
+# The client reaches an HTTP server (WebDAV, S3, OneDrive) through the tests' own proxy
 # (E2E-Proxy.cs), as a user's reaches one behind a reverse proxy. A scenario
 # can have it hold a folder's listing: a server that answers, but is slow.
 #
@@ -204,6 +204,7 @@ function Stop-StaleProcesses {
          "$($_.ExecutablePath)" -like "$binRoot*\bin\*") -or
         ($_.Name -eq "rclone.exe" -and "$($_.CommandLine)" -like "*opencfdrive-e2e*") -or
         ($_.Name -eq "E2E-Proxy.exe" -and "$($_.ExecutablePath)" -like "*opencfdrive-e2e*") -or
+        ($_.Name -eq "node.exe" -and "$($_.CommandLine)" -like "*$($binRoot)scripts\tests\E2E-OneDrive.cjs*") -or
         ($_.Name -eq "dotnet.exe" -and "$($_.CommandLine)" -like "*dotnet-coverage*opencfdrive-coverage-*")
     }
     foreach ($process in @($processes)) {
@@ -637,6 +638,31 @@ function Start-E2ESftpRclone([string]$RclonePath, [int]$Port) {
         "--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
 }
 
+# A OneDrive (E2E-OneDrive.cjs), from the folder OPENCFDRIVE_E2E_ONEDRIVE names
+# (E2E-Setup-OneDrive.ps1 makes it). Nothing is downloaded, and no Microsoft
+# account is needed: rclone's own OneDrive backend is pointed at it.
+function Start-E2EOneDrive([string]$RcloneConf, [string]$RemoteName, [int]$Port) {
+    $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+    if (-not $node -or -not $env:OPENCFDRIVE_E2E_ONEDRIVE) {
+        throw "-Backend onedrive needs Node, and OPENCFDRIVE_E2E_ONEDRIVE naming the folder E2E-Setup-OneDrive.ps1 made."
+    }
+    $script:E2EBackendProcess = Start-Process -FilePath $node -WindowStyle Hidden -PassThru -ArgumentList @(
+        "`"$(Join-Path $script:E2ERoot 'scripts\tests\E2E-OneDrive.cjs')`"", "`"$env:OPENCFDRIVE_E2E_ONEDRIVE`"", "$Port") `
+        -RedirectStandardOutput (Join-Path $script:E2ETempRoot "server.log") -RedirectStandardError (Join-Path $script:E2ETempRoot "server.err")
+
+    # Written, not made with "rclone config create", which would sign in to
+    # Microsoft. The drive and the token are the ones the mock knows.
+    $lines = @(
+        "[$RemoteName]",
+        "type = onedrive",
+        "drive_id = 0123456789ABCDEF",
+        "drive_type = personal",
+        "tenant_url = http://127.0.0.1:$Port",
+        "tenant_api_version = v1.0",
+        'token = {"access_token":"valid-token","token_type":"Bearer","refresh_token":"none","expiry":"2099-01-01T00:00:00Z"}')
+    [System.IO.File]::WriteAllText($RcloneConf, ($lines -join "`n") + "`n")
+}
+
 # What the server keeps, from rclone's own report of its features, judged as
 # the client does (RemoteCapabilities): hashes that rclone makes by reading
 # the whole file (SFTP) count as none.
@@ -668,7 +694,7 @@ public static extern int NtResumeProcess(System.IntPtr processHandle);
 # through its own rclone and an rclone remote, as it would any server.
 function Start-E2EBackend {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend,
+        [Parameter(Mandatory = $true)][ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "onedrive", "remote")][string]$Backend,
         [Parameter(Mandatory = $true)][string]$RclonePath,
         [Parameter(Mandatory = $true)][string]$RcloneConf,
         [Parameter(Mandatory = $true)][string]$RemoteName,
@@ -685,8 +711,8 @@ function Start-E2EBackend {
 
     # What the server keeps, as the scenarios need to know it: rclone's own
     # serve webdav keeps no hashes; S3 keeps MD5s, no empty folders, and
-    # costs a request per file time.
-    $script:E2EServerHashes = $Backend -eq "s3"
+    # costs a request per file time; OneDrive keeps its own kind of hash.
+    $script:E2EServerHashes = $Backend -in "s3", "onedrive"
     $script:E2EServerKeepsEmptyFolders = $Backend -ne "s3"
     $script:E2EServerSlowTimes = $Backend -eq "s3"
 
@@ -806,6 +832,9 @@ function Start-E2EBackend {
             Write-E2ELog "Starting Apache in Docker (httpd:2.4)"
             Start-E2EApache $port
         }
+    } elseif ($Backend -eq "onedrive") {
+        Write-E2ELog "Starting the OneDrive mock"
+        Start-E2EOneDrive $RcloneConf $RemoteName $port
     } else {
         $serveArgs += @("--log-file", "`"$(Join-Path $script:E2ETempRoot 'server.log')`"", "--log-level", "INFO")
 
@@ -823,6 +852,14 @@ function Start-E2EBackend {
         $version = if ($script:E2EContainer) { Invoke-Native -FilePath "docker" -Arguments @("exec", $script:E2EContainer, "httpd", "-v") -PassThruOutput }
                    else { Invoke-Native -FilePath $env:OPENCFDRIVE_E2E_HTTPD -Arguments @("-v") -PassThruOutput }
         Write-E2ELog "$($version.Output | Select-Object -First 1)"
+    }
+
+    if ($Backend -eq "onedrive") {
+        Write-E2ELog "$((Read-LogText (Join-Path $script:E2ETempRoot 'server.log')).Trim())"
+        $script:E2ERemoteSpec = "${RemoteName}:"
+        Set-E2EServerFeatures
+        Start-E2EProxy -RemoteName $RemoteName -Option "tenant_url"
+        return
     }
 
     switch ($Backend) {
@@ -855,7 +892,7 @@ function Start-E2EBackend {
 # The client reaches the HTTP server through the tests' proxy (E2E-Proxy.cs);
 # the scenarios' own server-side rclone goes to the server itself. The
 # client's rclone gets the proxy's address through rclone's own variable for
-# the remote's $Option (url or endpoint), set for that process alone.
+# the remote's $Option (url, endpoint or tenant_url), set for that process alone.
 function Start-E2EProxy([string]$RemoteName, [string]$Option) {
     $folder = Join-Path $script:E2ETempRoot "proxy"
     $build = Invoke-Native -FilePath $script:E2EDotnet -PassThruOutput -Arguments @(
@@ -1178,7 +1215,7 @@ function Stop-E2ECoverage {
 
 function Invoke-OpenCfDriveE2E {
     param(
-        [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend = "webdav",
+        [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "onedrive", "remote")][string]$Backend = "webdav",
         # -Backend remote: the rclone remote to test against, and its config.
         [string]$Remote = "",
         [string]$RcloneConfig = "",

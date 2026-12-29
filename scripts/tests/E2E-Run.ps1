@@ -16,6 +16,8 @@
 #   -Backend sftp-openssh|sftp-rclone   SFTP in Docker: OpenSSH on Ubuntu (build
 #                        E2E-OpenSSH.Dockerfile first), or rclone's own server
 #                        (docker pull rclone/rclone first)
+#   -Backend onedrive    a mock of OneDrive on Node, reached through rclone's own
+#                        OneDrive backend (E2E-Setup-OneDrive.ps1 first)
 #   -Backend remote -Remote "myremote:"   a real server instead: every
 #                        scenario runs in a new folder opencfdrive-e2e-<time>
 #                        on that rclone remote, which is deleted at the end.
@@ -33,7 +35,7 @@
 #                        docs/testing.md)
 
 param(
-    [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "remote")][string]$Backend = "webdav",
+    [ValidateSet("webdav", "s3", "webdav-apache", "sftp-openssh", "sftp-rclone", "onedrive", "remote")][string]$Backend = "webdav",
     [string]$Remote = "",
     [string]$RcloneConfig = "",
     [switch]$RemoteAsPath,

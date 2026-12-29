@@ -1,4 +1,4 @@
-// The end-to-end tests' proxy in front of an HTTP server (WebDAV or S3): the
+// The end-to-end tests' proxy in front of an HTTP server (WebDAV, S3 or OneDrive): the
 // client's rclone reaches the server only through it, as a user's reaches a
 // server behind a reverse proxy. It passes every request on as it came (the
 // Host header too, which S3 signs), except that a test can have it hold the
@@ -10,12 +10,14 @@
 //
 //   E2E-Proxy <port> <server url> <log file>
 //
-// Asked over its own port, at /.e2e-proxy/ (no WebDAV or S3 path):
+// Asked over its own port, at /.e2e-proxy/ (no path of a server's):
 //   POST hold?folder=<name>[&until=<text>]  hold the next listing of a folder
 //        of that name; with until, only until a request whose path or query
-//        has that text has been answered
+//        has that text has been answered. OneDrive lists a folder by its ID:
+//        the proxy asks the server for its name first
 //   POST hold?upload=<name>                 hold the next upload (a PUT, not a
-//        copy on the server) of a file whose path has that text
+//        copy on the server, or the start of a OneDrive upload) of a file whose
+//        path has that text
 //   POST release                            let every held request go on
 //   GET  state                              {"held":n,"holding":n}: requests
 //        held since the last hold, and held now
@@ -87,7 +89,8 @@ async Task HandleAsync(HttpContext context)
     var held = "";
     try
     {
-        if (holds.Matching(request) is { } hold)
+        var listed = holds.Armed ? await NameOfListedAsync(request, target) : null;
+        if (holds.Matching(request, listed) is { } hold)
         {
             Log($"{request.Method} {target}: holding {hold.What}");
             await Task.WhenAny(hold.Released.Task, Task.Delay(TimeSpan.FromMinutes(6), context.RequestAborted)).ConfigureAwait(false);
@@ -158,6 +161,24 @@ async Task HandleAsync(HttpContext context)
     }
 }
 
+// The name of the folder that a OneDrive listing (items/<id>/children) is of,
+// null for any other request.
+async Task<string?> NameOfListedAsync(HttpRequest request, string target)
+{
+    const string children = "/children";
+    var path = target.Split('?')[0];
+    if (!HttpMethods.IsGet(request.Method) || !path.Contains("/items/", StringComparison.Ordinal) || !path.EndsWith(children, StringComparison.Ordinal))
+    {
+        return null;
+    }
+
+    using var ask = new HttpRequestMessage(HttpMethod.Get, new Uri(server, path[..^children.Length]));
+    ask.Headers.TryAddWithoutValidation("Authorization", (IEnumerable<string?>)request.Headers.Authorization);
+    using var answer = await client.SendAsync(ask, request.HttpContext.RequestAborted).ConfigureAwait(false);
+    using var item = System.Text.Json.JsonDocument.Parse(await answer.Content.ReadAsStringAsync(request.HttpContext.RequestAborted).ConfigureAwait(false));
+    return item.RootElement.TryGetProperty("name", out var name) ? name.GetString() : null;
+}
+
 async Task AnswerTestAsync(HttpContext context, string command)
 {
     var query = context.Request.Query;
@@ -212,6 +233,8 @@ sealed class Holds
 
     public int Holding { get { lock (_gate) { return _holding.Count; } } }
 
+    public bool Armed { get { lock (_gate) { return _armed is not null; } } }
+
     public void Arm(Hold hold, string until)
     {
         lock (_gate)
@@ -235,12 +258,16 @@ sealed class Holds
         await Task.WhenAny(held, Task.Delay(within, cancellationToken)).ConfigureAwait(false);
     }
 
-    /// <summary>The hold for <paramref name="request"/>, if it is the one a test asked to hold.</summary>
-    public Hold? Matching(HttpRequest request)
+    /// <summary>
+    /// The hold for <paramref name="request"/>, if it is the one a test asked
+    /// to hold. <paramref name="listed"/>: the folder it lists, where the
+    /// request does not name it.
+    /// </summary>
+    public Hold? Matching(HttpRequest request, string? listed)
     {
         lock (_gate)
         {
-            if (_armed is not { } hold || !hold.Matches(request))
+            if (_armed is not { } hold || !hold.Matches(request, listed))
             {
                 return null;
             }
@@ -289,20 +316,25 @@ sealed class Holds
 
 }
 
-sealed class Hold(string what, Func<HttpRequest, bool> matches)
+sealed class Hold(string what, Func<HttpRequest, string?, bool> matches)
 {
     public string What { get; } = what;
 
     public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public bool Matches(HttpRequest request) => matches(request);
+    public bool Matches(HttpRequest request, string? listed) => matches(request, listed);
 
     /// <summary>
     /// The listing of the folder <paramref name="folder"/>: a WebDAV PROPFIND
-    /// of its children, or an S3 listing of the keys under it.
+    /// of its children, an S3 listing of the keys under it, or a OneDrive one.
     /// </summary>
-    public static Hold Listing(string folder) => new($"the listing of '{folder}'", request =>
+    public static Hold Listing(string folder) => new($"the listing of '{folder}'", (request, listed) =>
     {
+        if (listed is not null)
+        {
+            return listed == folder;
+        }
+
         if (request.Method == "PROPFIND")
         {
             return request.Headers["Depth"] == "1" &&
@@ -317,11 +349,11 @@ sealed class Hold(string what, Func<HttpRequest, bool> matches)
 
     /// <summary>
     /// The upload of a file whose path has <paramref name="name"/> in it: a
-    /// PUT, WebDAV's and S3's, but not S3's copy on the server, which is a PUT
-    /// too.
+    /// PUT, but not S3's copy on the server, which is a PUT too; or the request
+    /// that begins an upload to OneDrive, the only one that names the file.
     /// </summary>
-    public static Hold Upload(string name) => new($"the upload of '{name}'", request =>
-        HttpMethods.IsPut(request.Method) &&
+    public static Hold Upload(string name) => new($"the upload of '{name}'", (request, _) =>
+        (HttpMethods.IsPut(request.Method) || (request.Path.Value ?? "").EndsWith("/createUploadSession", StringComparison.Ordinal)) &&
         !request.Headers.ContainsKey("x-amz-copy-source") &&
         Uri.UnescapeDataString(request.Path.Value ?? "").Contains(name, StringComparison.Ordinal));
 }
