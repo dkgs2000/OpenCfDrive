@@ -76,7 +76,7 @@ folder in the run's temp folder, in a process of its own. It isn't the
 client's rclone. The client reaches it only over HTTP, through its own rclone,
 as it would any server.
 
-An HTTP server (WebDAV, S3) is reached through the tests' own proxy
+An HTTP server (WebDAV, S3, OneDrive) is reached through the tests' own proxy
 (`scripts\tests\E2E-Proxy.cs`, built at the start of the run), as a user's
 server may be behind a reverse proxy. The proxy passes every request on as it
 came, and a scenario can have it hold the listing of one folder (a server that
@@ -128,6 +128,28 @@ Docker:
 - `OPENCFDRIVE_E2E_WSL` names a WSL distribution that has OpenSSH set up as the
   image has it. `E2E-Setup-Wsl.ps1` makes one, on WSL 1.
 - With `OPENCFDRIVE_E2E_RCLONE_SFTP` set, `sftp-rclone` is the rclone on this PC.
+
+### Against OneDrive
+
+`-Backend onedrive` runs against
+[microsoft-onedrive-mock](https://github.com/pubkey/microsoft-onedrive-mock),
+which answers as OneDrive's own API does and keeps everything in memory. The
+client reaches it through rclone's own OneDrive backend (its `tenant_url` names
+the mock), so no Microsoft account is needed.
+
+It's the one server here that finds files and folders by their IDs, not by
+their paths. rclone remembers the IDs of folders for such a server, and what
+goes wrong with that can't show on the others (issue #96).
+
+It needs Node, and the mock from npm, which this gets once:
+
+```powershell
+.\scripts\tests\E2E-Setup-OneDrive.ps1 -Folder C:\onedrive-mock
+$env:OPENCFDRIVE_E2E_ONEDRIVE = "C:\onedrive-mock"
+.\scripts\tests\E2E-Run.ps1 -Backend onedrive
+```
+
+`E2E-OneDrive.cjs` starts it, and says what it adds to the mock for rclone.
 
 ### Against a real server
 
@@ -294,7 +316,7 @@ Explorer does, and expects the local side to match:
   it ends, the folder fills in from it, without being listed again
 - a folder of 10,000 files opens in full, from one listing (issue #33)
 
-**Client side (`C01`–`C36`).** A local action in the
+**Client side (`C01`–`C41`).** A local action in the
 drive, after which the server is expected to match:
 
 - add a file; in an existing folder; in new nested folders
@@ -319,7 +341,7 @@ drive, after which the server is expected to match:
 - make a new file and rename it while its first upload is on its way (the
   proxy holds it), as Explorer's New is followed by typing a name: the rename
   goes through, the file is sent once, and the server ends up with the new
-  name only (C35; WebDAV and S3)
+  name only (C35; WebDAV, S3 and OneDrive)
 - append to a downloaded file that ends on a page boundary: the edit is
   uploaded
 - create an empty folder; create one and rename it right away (Explorer's New
@@ -351,6 +373,11 @@ drive, after which the server is expected to match:
   has the other cases: flat, empty, never opened, with a downloaded or a
   read-only file, `rd /s`, a refused `rd`, offline, deleted twice, marked by an
   earlier version, and renamed after a refused delete, with a restart in between
+- the old name of a renamed folder, on a server that finds folders by ID:
+  an empty folder inside it stays (C37); a new folder under the old name, with a
+  file, is made next to it, after a rename here (C38) or on the server (C40);
+  deleting such a folder, made here (C39) or on the server (C41), leaves the
+  renamed one alone
 - what is renamed or moved while the service is stopped is renamed on the server
   at the next start, also when a program opens the drive's top folder at once or
   the look for the renames fails at first: `RenamedWhileStoppedContractTests` on

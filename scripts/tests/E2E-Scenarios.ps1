@@ -86,6 +86,15 @@ function Update-LocalFolder([string]$Folder) {
     }
 }
 
+# Waits for a folder the server just got, then opens it and the folders in it.
+function Open-NewFolder([string]$Folder) {
+    $newFolder = $Folder   # see Wait-Local
+    Wait-Local "" { Test-Local $newFolder } "$Folder did not appear locally."
+    Update-LocalFolder $Folder
+    foreach ($inside in @(Get-ChildItem -LiteralPath (Get-LocalPath $Folder) -Directory -Force)) { Update-LocalFolder "$Folder/$($inside.Name)" }
+    Sync-Remote
+}
+
 # Deletes for good as Explorer does, with the shell's own file operation, which
 # says that all went well also where something stayed.
 function Remove-LocalInExplorer([string]$Relative) {
@@ -315,6 +324,16 @@ function Assert-RemoteText([string]$Path, [string]$Expected) {
         $actual = try { "'$(Get-RemoteFile $Path)'" } catch { "missing" }
         throw "Server '$Path' is $actual, expected '$Expected'."
     }
+}
+
+# What the server has whose path starts with $Prefix (folders with a trailing
+# "/") is exactly $Expected.
+function Assert-RemoteTree([string]$Prefix, [string[]]$Expected) {
+    $treePrefix = $Prefix   # see Wait-Local
+    $treeWanted = @($Expected | Sort-Object) -join ", "
+    $readTree = { @(Get-RemoteListing | Where-Object { $_.StartsWith($treePrefix, [StringComparison]::Ordinal) } | Sort-Object) -join ", " }
+    $ok = Wait-ForCondition { try { (& $readTree) -eq $treeWanted } catch { $false } } -TimeoutSeconds 30 -PollMilliseconds 500
+    if (-not $ok) { throw "The server has: $(& $readTree). It should have: $treeWanted." }
 }
 
 # The one conflict copy of "$BaseName.*" in $Folder (named as Nextcloud names
@@ -1655,6 +1674,78 @@ function Get-E2EScenarios {
             Wait-Remote { -not (Test-RemoteItem "c36-dir/a.txt") -and -not (Test-RemoteItem "c36-dir/sub/deep/c.txt") -and -not (Test-RemoteItem "c36-dir") } "c36-dir is still on the server."
             Sync-Remote
             if (Test-Local "c36-dir") { throw "c36-dir is still here, or came back." }
+        }
+
+        # ---------------- the old name of a renamed folder ----------------
+        # Some servers find a folder by its ID, and rclone remembers which ID
+        # each path has (OneDrive, Google Drive and others, issue #96). After a
+        # rename the old name must not lead to the renamed folder. The folders
+        # are opened first, as in Explorer: rclone knows their IDs then.
+
+        New-E2EScenario "C37" "client renames a folder with an empty folder in it: the server keeps both" -Budget @{ ServerRenames = 1; ServerDeletes = 1 } {
+            $tree = @("c37-renamed/", "c37-renamed/a.txt")
+            Set-RemoteFile "c37-dir/a.txt" "a"
+            if (Test-ServerKeepsEmptyFolders) {
+                Invoke-ServerRclone @("mkdir", (Join-RemoteSpec "c37-dir/empty")) | Out-Null
+                $tree += "c37-renamed/empty/"
+            }
+            Open-NewFolder "c37-dir"
+            Rename-Item -LiteralPath (Get-LocalPath "c37-dir") -NewName "c37-renamed"
+            Assert-RemoteMissing "c37-dir"
+            Sync-Remote
+            Assert-RemoteTree "c37-" $tree
+            if ((Test-ServerKeepsEmptyFolders) -and -not (Test-Local "c37-renamed/empty")) { throw "c37-renamed/empty is gone locally." }
+        }
+        New-E2EScenario "C38" "client renames a folder, then makes a new one under the old name with a file: the server has both" -Budget @{ ServerRenames = 1; ServerDeletes = 1; ServerFolders = 1; Uploads = 1 } {
+            Set-RemoteFile "c38-dir/old.txt" "old"
+            Open-NewFolder "c38-dir"
+            Rename-Item -LiteralPath (Get-LocalPath "c38-dir") -NewName "c38-renamed"
+            Assert-RemoteMissing "c38-dir"
+            Sync-Remote
+            New-Item -ItemType Directory -Path (Get-LocalPath "c38-dir") | Out-Null
+            Write-Local "c38-dir/new.txt" "new"
+            Assert-RemoteTree "c38-" @("c38-dir/", "c38-dir/new.txt", "c38-renamed/", "c38-renamed/old.txt")
+            Sync-Remote
+            if (-not (Test-Local "c38-dir/new.txt") -or (Test-Local "c38-renamed/new.txt")) { throw "new.txt is not where it was made." }
+        }
+        New-E2EScenario "C39" "client renames a folder, then makes a new one under the old name and deletes it: the renamed one stays as it was" -Budget @{ ServerRenames = 1; ServerDeletes = 2; ServerFolders = 1; Uploads = 1 } {
+            Set-RemoteFile "c39-dir/old.txt" "old"
+            Open-NewFolder "c39-dir"
+            Rename-Item -LiteralPath (Get-LocalPath "c39-dir") -NewName "c39-renamed"
+            Assert-RemoteMissing "c39-dir"
+            Sync-Remote
+            New-Item -ItemType Directory -Path (Get-LocalPath "c39-dir") | Out-Null
+            Write-Local "c39-dir/new.txt" "new"
+            Wait-Remote { @(Get-RemoteListing | Where-Object { $_ -like "c39-*/new.txt" }).Count -gt 0 } "new.txt did not reach the server."
+            Sync-Remote
+            Remove-Item -LiteralPath (Get-LocalPath "c39-dir") -Recurse -Force
+            Assert-RemoteMissing "c39-dir"
+            Sync-Remote
+            Assert-RemoteTree "c39-" @("c39-renamed/", "c39-renamed/old.txt")
+            if (-not (Test-Local "c39-renamed/old.txt")) { throw "c39-renamed/old.txt is gone locally." }
+        }
+        New-E2EScenario "C40" "server renames a folder, then the client makes a new one under the old name with a file: the server has both" -Budget @{ ServerFolders = 1; Uploads = 1 } {
+            Set-RemoteFile "c40-dir/old.txt" "old"
+            Open-NewFolder "c40-dir"
+            Move-RemoteFolder "c40-dir" "c40-renamed"
+            Wait-Local "" { (Test-Local "c40-renamed") -and -not (Test-Local "c40-dir") } "The server's rename of c40-dir did not appear locally."
+            New-Item -ItemType Directory -Path (Get-LocalPath "c40-dir") | Out-Null
+            Write-Local "c40-dir/new.txt" "new"
+            Assert-RemoteTree "c40-" @("c40-dir/", "c40-dir/new.txt", "c40-renamed/", "c40-renamed/old.txt")
+        }
+        New-E2EScenario "C41" "client renames a folder, the server gets a new one under the old name, and the client deletes that: the renamed one stays" -Budget @{ ServerRenames = 1; ServerDeletes = 2 } {
+            Set-RemoteFile "c41-dir/old.txt" "old"
+            Open-NewFolder "c41-dir"
+            Rename-Item -LiteralPath (Get-LocalPath "c41-dir") -NewName "c41-renamed"
+            Assert-RemoteMissing "c41-dir"
+            Sync-Remote
+            Set-RemoteFile "c41-dir/other.txt" "other"
+            Open-NewFolder "c41-dir"
+            Remove-Item -LiteralPath (Get-LocalPath "c41-dir") -Recurse -Force
+            Assert-RemoteMissing "c41-dir"
+            Sync-Remote
+            Assert-RemoteTree "c41-" @("c41-renamed/", "c41-renamed/old.txt")
+            if (-not (Test-Local "c41-renamed/old.txt")) { throw "c41-renamed/old.txt is gone locally." }
         }
 
         # ---------------- a slow or big server ----------------
