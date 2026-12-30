@@ -69,13 +69,14 @@ public sealed record ServiceStatus(
 /// It has just started: what was changed while it was stopped, or not sent
 /// before, is still looked for, so the numbers don't have it yet.
 /// </param>
+/// <param name="Looked">How far it is with that, in percent; 0 when it is not <paramref name="Looking"/>.</param>
 /// <param name="Unsent">
 /// Deletes or renames made here wait to be sent; the numbers don't have those
 /// made since the current run began.
 /// </param>
 public sealed record SyncActivity(
     int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false,
-    bool Unsent = false, int NotReceived = 0)
+    bool Unsent = false, int NotReceived = 0, int Looked = 0)
 {
     public static SyncActivity None { get; } = new();
 
@@ -86,6 +87,13 @@ public sealed record SyncActivity(
     /// <summary>Everything that is not synced as it should be: those the app lists as not synced.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public int NotSynced => Failing + NotReceived;
+
+    /// <summary>
+    /// Not up yet: it is <see cref="Looking"/>. Not when that waits for the
+    /// user: that is something not synced, and it is not <see cref="Looked"/>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Starting => Looking && (NotSynced == 0 || Looked > 0);
 
     /// <summary>One sentence on it, or "" when there is nothing to say.</summary>
     public string Describe()
@@ -102,6 +110,11 @@ public sealed record SyncActivity(
         }
 
         var sentences = new List<string>();
+        if (Starting)
+        {
+            sentences.Add("Looking for changes made while it was stopped.");
+        }
+
         if (parts.Count > 0)
         {
             var doing = string.Join(" and ", parts);

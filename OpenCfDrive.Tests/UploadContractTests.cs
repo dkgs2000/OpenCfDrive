@@ -2208,7 +2208,8 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         /// <param name="started">Waited for before the first run that is asked for here.</param>
         /// <param name="connected">Done once the drive can be used, before the sync starts.</param>
-        public async Task StartAsync(Task? started = null, Action? connected = null)
+        /// <param name="watched">The same, once the drive is also watched.</param>
+        public async Task StartAsync(Task? started = null, Action? connected = null, Action? watched = null)
         {
             Directory.CreateDirectory(_folder);
             Engine = new CloudSyncEngine(Root, remote, endpoint, Path.Combine(_folder, "state.db"), Log, folderChanged: FolderTold, itemChanged: ItemTold, windows: Windows, windowsTime: Windows?.Time, reads: Reads);
@@ -2222,6 +2223,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
             Assert.True(status.Registered && status.Connected, "the drive was not registered and connected");
             connected?.Invoke();
             Engine.StartWatcher();
+            watched?.Invoke();
             Engine.StartBackgroundSync();
 
             // Opened by another program, as Explorer does: from then on the

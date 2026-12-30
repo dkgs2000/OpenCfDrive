@@ -95,7 +95,7 @@ public static class UnreportedRenames
         }
     }
 
-    private static IEnumerable<string> AtAndAbove(string path)
+    internal static IEnumerable<string> AtAndAbove(string path)
     {
         for (var at = path; at is not null; at = Path.GetDirectoryName(at))
         {

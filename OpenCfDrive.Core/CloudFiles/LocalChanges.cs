@@ -194,11 +194,16 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     }
 
     /// <summary>A delete or rename reported since the start has to do with this name, or with what is above or below it.</summary>
-    public bool WasReportedAt(string localPath)
+    public bool WasReportedAt(string localPath) => HasMoveOrDeleteAt(localPath, beforeStart: false);
+
+    /// <summary>The same of one that waits since before the start.</summary>
+    public bool WaitsSinceBeforeStartAt(string localPath) => HasMoveOrDeleteAt(localPath, beforeStart: true);
+
+    private bool HasMoveOrDeleteAt(string localPath, bool beforeStart)
     {
         lock (_gate)
         {
-            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } &&
+            return _changes.Any(c => c.Kind != LocalChangeKind.Changed && c.BeforeStart == beforeStart &&
                                      (Touch(c.LocalPath, localPath) || (c.NewLocalPath is { } to && Touch(to, localPath))));
         }
     }

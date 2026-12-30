@@ -128,6 +128,14 @@ internal sealed record DriveSnapshot(
         }
     }
 
+    /// <summary>How far the start is, in percent; null for a drive that is not starting.</summary>
+    public int? Started => Indicator != DriveIndicator.Syncing ? null : Status switch
+    {
+        { State: ServiceState.Starting } => 0,
+        { Activity: { Starting: true } activity } => activity.Looked,
+        _ => null,
+    };
+
     /// <summary>
     /// Nothing syncs, and that stays so until the user does something: only
     /// then is the drive's state worth a notification. A server that can't be
@@ -153,7 +161,7 @@ internal sealed record DriveSnapshot(
     /// while it starts (it looks at the server as soon as it has), nor when
     /// it could not start the drive.
     /// </summary>
-    public bool CanSyncNow => Running && Status is { State: ServiceState.Syncing or ServiceState.Offline };
+    public bool CanSyncNow => Running && Status is { State: ServiceState.Syncing or ServiceState.Offline } && Started is null;
 
     /// <summary>A connected drive: syncing, up to date, or with files that could not be synced or are in conflict.</summary>
     private static (Health Health, string Headline, string Detail) Connected(ServiceStatus status)
@@ -161,6 +169,11 @@ internal sealed record DriveSnapshot(
         if (status.Activity is not { } activity)
         {
             return (Health.Good, "Running", status.Detail); // a service from before activity was reported
+        }
+
+        if (activity.Starting)
+        {
+            return (Health.Busy, $"Starting ({activity.Looked}%)", $"{activity.Describe()} Until then the drive shows what is on this PC.");
         }
 
         if (activity.Busy)

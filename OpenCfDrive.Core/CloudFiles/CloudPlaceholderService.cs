@@ -530,6 +530,30 @@ public sealed class CloudPlaceholderService
     private const int E_HANDLE = unchecked((int)0x80070006);
 
     /// <summary>
+    /// Whether the folder is a drive whose top folder is listed, also while no
+    /// service is connected to it. Asked for the folder itself, Windows shows
+    /// a plain one then; its entry in the folder above still tells.
+    /// </summary>
+    public static bool IsListedDrive(string syncRootPath)
+    {
+        if (!CloudFilesCapability.Current.IsSupported)
+        {
+            return false;
+        }
+
+        var handle = FindFirstFileW(Path.TrimEndingDirectorySeparator(syncRootPath), out var entry);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+
+        FindClose(handle);
+        const CF_PLACEHOLDER_STATE Drive = CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PLACEHOLDER | CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_SYNC_ROOT;
+        return (CfApi.CfGetPlaceholderStateFromAttributeTag(entry.FileAttributes, entry.ReparseTag) &
+                (Drive | CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL)) == Drive;
+    }
+
+    /// <summary>
     /// Marks a directory placeholder fully populated, as a FETCH_PLACEHOLDERS
     /// answer with DISABLE_ON_DEMAND_POPULATION does: Windows lists it from
     /// disk from now on. For a folder whose listing ended after Windows had
@@ -1034,6 +1058,34 @@ public sealed class CloudPlaceholderService
         uint creationDisposition,
         uint flagsAndAttributes,
         IntPtr templateFile);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATA
+    {
+        public uint FileAttributes;
+        public uint CreationTimeLow;
+        public uint CreationTimeHigh;
+        public uint LastAccessTimeLow;
+        public uint LastAccessTimeHigh;
+        public uint LastWriteTimeLow;
+        public uint LastWriteTimeHigh;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint ReparseTag; // dwReserved0
+        public uint Reserved1;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string FileName;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string AlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string fileName, out WIN32_FIND_DATA findData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr handle);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(

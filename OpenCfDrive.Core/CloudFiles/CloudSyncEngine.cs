@@ -361,6 +361,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Conflicts: _conflicts.Count,
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
+        Looked: _changesCounted ? 0 : Volatile.Read(ref _lookedPercent),
         Unsent: _changes.HasMoveOrDelete);
 
     // Whether that was so when it was last told.
@@ -703,11 +704,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (support.IsSupported)
         {
+            // Read before that: registering loses it.
+            var topWasListed = CloudPlaceholderService.IsListedDrive(_syncRootPath);
             var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
             if (registered)
             {
+                if (topWasListed && !registration.Retried)
+                {
+                    TakeTopFolderFromDisk();
+                }
+
                 _rc = new RcloneRcClient(_rclone);
                 _serve = new RcloneServeClient(_rclone, _remote);
 
@@ -763,7 +771,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     folderChanged: _folderChanged,
                     localCopyOf: _keptVersions.CopyToPlace,
                     askedForHere: _keptHydrations.ContainsKey,
-                    mayList: MayListAsync);
+                    mayList: MayListAsync,
+                    mayMove: MayMove);
 
                 // What a listing found changed on the server is applied by
                 // the next run, after its local changes.
@@ -903,6 +912,26 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                                        or ServerUnreachableException or TooSlowException)
         {
             // Until it is known: folders are kept and no hashes, as on most remotes.
+        }
+    }
+
+    /// <summary>
+    /// Registering, which every start does, has Windows ask for the top folder
+    /// as if it was never opened. Explorer opens it as soon as the drive is
+    /// back, before it may be listed (<see cref="LookAtStart"/>), and told so,
+    /// Windows asks on and can keep Explorer waiting past the look. So what
+    /// is here is shown, as in any folder that was opened; the runs list the
+    /// top folder first. Only where it was listed before the start: where the
+    /// drive was unregistered meanwhile (a refused try to register does that
+    /// too), what was online-only is gone from here, and a new file saved
+    /// under such a name would replace the server's. Windows lets nothing new
+    /// be made in a folder that is still to be listed.
+    /// </summary>
+    private void TakeTopFolderFromDisk()
+    {
+        if (!_placeholders.DisableOnDemandPopulation(_syncRootPath))
+        {
+            _log?.Invoke("The top folder could not be marked as listed: it is listed when it is opened.");
         }
     }
 
@@ -1365,6 +1394,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Most programs are done with it by the next look. Else the drive
             // waits for the user, who is told once.
             _openProblems.OfDrive(LookForChanges, ex.Message);
+            Volatile.Write(ref _lookedPercent, 0);
             if (++_looksInVain == 2)
             {
                 ReportGivenUp(ex.Message);
@@ -1402,13 +1432,57 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>
     /// Whether a folder may be listed for Windows: once <see cref="LookAtStart"/>
-    /// is over. Only the first look is waited for: Explorer hangs meanwhile,
-    /// and a program can keep a file open for long.
+    /// is over. Only the first look is waited for: a program can keep a file
+    /// open for long.
     /// </summary>
     private async Task<bool> MayListAsync()
     {
         await Task.WhenAny(_lookedAtStart.Task, _waitNoLonger.Task).ConfigureAwait(false);
         return _lookedAtStart.Task.IsCompleted;
+    }
+
+    /// <summary>
+    /// Whether a synced item may be renamed, moved or deleted. Until
+    /// <see cref="LookAtStart"/> is over, that is only a file at its place, to
+    /// a name nothing else had, as programs do that to save one
+    /// (<see cref="IsWhereKnown"/>). A folder may hold something that was moved
+    /// there while the service was stopped, or have lost it. Told of a change
+    /// before it knows of the earlier one, the server would do it to another
+    /// item, and what is only there could be lost. (Windows does not ask for
+    /// what the server never had: see <see cref="_newFoldersAtStart"/>.)
+    /// </summary>
+    private bool MayMove(string localPath, string? newLocalPath, bool isDirectory) =>
+        _lookedAtStart.Task.IsCompleted ||
+        (!isDirectory && IsWhereKnown(localPath) && (newLocalPath is null || IsWhereKnown(newLocalPath)));
+
+    /// <summary>
+    /// Whether what is at this path, a file or nothing, is what the store has
+    /// there, in folders that are where the store has them. A new folder is
+    /// not: it can be renamed without Windows asking, and takes along what is
+    /// in it. Nor is a name that something waiting since before the start has
+    /// to do with: more may have been done there since.
+    /// </summary>
+    private bool IsWhereKnown(string localPath)
+    {
+        if (_changes.WaitsSinceBeforeStartAt(localPath))
+        {
+            return false;
+        }
+
+        for (var folder = Path.GetDirectoryName(localPath)!; LocalChanges.IsUnder(folder, _syncRootPath); folder = Path.GetDirectoryName(folder)!)
+        {
+            if (_placeholders.ServerPathOf(folder) is not { } known || known != _store.GetByLocalPath(folder)?.RemotePath)
+            {
+                return false;
+            }
+        }
+
+        // With what was reported since the start, or without: Windows reports
+        // a file that is replaced twice, and may not do what it reported.
+        var here = _placeholders.ServerPathOf(localPath);
+        var steps = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).Select(c => (c.LocalPath, c.NewLocalPath));
+        return here == _store.GetByLocalPath(localPath)?.RemotePath ||
+               here == (UnreportedRenames.Before(steps, localPath) is { } before ? _store.GetByLocalPath(before)?.RemotePath : null);
     }
 
     /// <summary>
@@ -4392,12 +4466,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             _conflicts.Found(localPath); // one not sent yet, moved to another folder, is only told as made there
             _changes.Changed(localPath);
+            if (!_lookedAtStart.Task.IsCompleted && Directory.Exists(localPath))
+            {
+                _newFoldersAtStart.Enqueue(localPath);
+                _log?.Invoke($"'{RelativeOf(localPath)}' is new or renamed since the start: what is in it is looked at once more.");
+            }
         }
     }
 
     private void RecordWatcherDelete(string localPath)
     {
-        if (IsStateFile(localPath))
+        // Until the look at the start is over, what the store has under this
+        // name can be another item. What the server never had, it need not be
+        // told of, and what was in a folder is found where it is.
+        if (IsStateFile(localPath) || !_lookedAtStart.Task.IsCompleted)
         {
             return;
         }
@@ -4452,6 +4534,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Done already: the copy may have been missed at its old path by now.
         _conflicts.Renamed(oldLocalPath, newLocalPath);
         _conflicts.Found(newLocalPath);
+
+        // Until the look at the start is over, what the store has under the
+        // old name can be another item, renamed while the service was stopped.
+        // So this one is sent as a new one, a folder with what is in it, and
+        // nothing is renamed or replaced on the server. (If it was that item
+        // after all, a file saved anew while the service was stopped, the
+        // server's version comes back beside it.)
+        if (!_lookedAtStart.Task.IsCompleted)
+        {
+            RecordChanged(newLocalPath);
+            return;
+        }
+
         var record = _store.GetByLocalPath(oldLocalPath);
         _changes.Renamed(oldLocalPath, newLocalPath, record?.RemotePath ?? RelativeOf(oldLocalPath), null);
     }
@@ -5142,6 +5237,39 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private volatile bool _started;
     private int _looksInVain;
 
+    // How far the first look is: the items looked at, of how many, and the
+    // percent told last. A later one is no start any more: the drive waits for
+    // the user.
+    private int _looked;
+    private int _toLookAt;
+    private int _lookedPercent;
+
+    private void Looked()
+    {
+        if (_looksInVain > 0)
+        {
+            return;
+        }
+
+        // Never less than told: the drive may be read again (see DiscoverRenames).
+        var percent = (int)Math.Min(99, ++_looked * 100L / Math.Max(1, _toLookAt));
+        if (percent > _lookedPercent)
+        {
+            Volatile.Write(ref _lookedPercent, percent);
+            OnActivityChanged();
+        }
+    }
+
+    /// <summary>These, each counted as looked at when it is taken.</summary>
+    private IEnumerable<string> Counted(IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            Looked();
+            yield return path;
+        }
+    }
+
     // The first run knows how many local changes there are from before the
     // start: it sends them now, or they wait for the server (Activity).
     private volatile bool _changesCounted;
@@ -5162,6 +5290,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>The conflict names that look gave.</summary>
     private readonly HashSet<string> _renamedAtStart = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The new folders made, renamed or moved here before that look is over.
+    /// Windows asks for none of these, and synced items that were moved into
+    /// one while the service was stopped went along: the look can have missed
+    /// them, or found them where they are no more.
+    /// </summary>
+    private readonly ConcurrentQueue<string> _newFoldersAtStart = new();
 
     /// <summary>
     /// New folders that look gave their conflict name: the watcher tells of
@@ -5213,13 +5349,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         _wholeDriveLookedAt = DateTimeOffset.UtcNow;
         int files = 0, folders = 0;
-        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
+
         // What failed and waits for its next try is left to that: found
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
-        var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList();
+        var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", WholeTree).ToList();
+        var allFiles = Directory.EnumerateFiles(_syncRootPath, "*", WholeTree);
+        if (atStart)
+        {
+            // Each folder is looked at twice: for its rename, and whether it
+            // is new. New files are not in the number, nor what is gone.
+            (_looked, _toLookAt) = (0, _store.Count() + allFolders.Count);
+            allFiles = Counted(allFiles);
+        }
+
         var unsynced = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        foreach (var file in allFiles)
         {
             if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             {
@@ -5228,13 +5373,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        if ((atStart ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
+        if ((atStart ? DiscoverRenames(Counted(allFolders).Concat(unsynced)) : 0) is not { } renames)
         {
             DiscoverLocalChanges(atStart);
             return;
         }
 
-        foreach (var folder in allFolders)
+        foreach (var folder in atStart ? Counted(allFolders) : allFolders)
         {
             // A new one can have the name of one that was renamed.
             if (!_retries.Has(folder) && (_store.GetByRemotePath(RelativeOf(folder) + "/") is null || _changes.IsPending(folder)) &&
@@ -5270,22 +5415,46 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// keeps something else at an item's name, the item gets its conflict name.
     /// </summary>
     /// <param name="localPaths">The folders, each before what is in it, then the files.</param>
-    /// <returns>How many; null when one was given its conflict name: the drive is to be read again.</returns>
+    /// <returns>How many; null when one was given its conflict name, or is elsewhere by now: the drive is to be read again.</returns>
     private int? DiscoverRenames(IEnumerable<string> localPaths)
     {
+        var found = Synced(localPaths);
+        while (!_newFoldersAtStart.IsEmpty)
+        {
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (_newFoldersAtStart.TryDequeue(out var folder))
+            {
+                folders.Add(folder);
+            }
+
+            // Where they are now, and no more where they were found before.
+            var moved = Synced(folders.Where(folder => !UnreportedRenames.AtAndAbove(folder).Skip(1).Any(folders.Contains)).SelectMany(EntriesIn));
+            if (moved.Count > 0)
+            {
+                var now = moved.Select(item => item.Row.RemotePath).ToHashSet();
+                found = found
+                    .Where(item => !now.Contains(item.Row.RemotePath))
+                    .Concat(moved)
+                    .OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase) // each folder before what is in it
+                    .ToList();
+            }
+        }
+
         // What the server is yet to be told of, but for what Windows refused.
         var waiting = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
         var plan = LocalChangePlanner.Plan(waiting, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
         var refused = plan.Dropped.Where(d => d.Reason is not null).SelectMany(d => d.Changes).Concat(plan.Later).ToHashSet();
 
         var (renames, taken) = UnreportedRenames.Find(
-            localPaths
-                .Select(path => (Path: path, Row: _placeholders.ServerPathOf(path) is { } known ? _store.GetByRemotePath(known) : null))
-                .Where(item => item.Row is not null)
-                .Select(item => new UnreportedRenames.Item(item.Path, item.Row!)),
+            found,
             waiting.Where(c => !refused.Contains(c)).ToList(),
             _store.GetByLocalPath,
             (path, row) => _placeholders.ServerPathOf(path) == row.RemotePath);
+        if (renames.Any(rename => _placeholders.ServerPathOf(rename.To) != rename.Row.RemotePath))
+        {
+            return null; // moved on with a new folder, since it was found
+        }
+
         if (taken is not null && !_changes.WasReportedAt(taken))
         {
             if (_renamedAtStart.Contains(taken))
@@ -5321,6 +5490,29 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         return renames.Count - leftOut.Count;
     }
+
+    /// <summary>Of these, the items the store knows by the server path they were given.</summary>
+    private List<UnreportedRenames.Item> Synced(IEnumerable<string> localPaths) =>
+        localPaths
+            .Select(path => (Path: path, Row: _placeholders.ServerPathOf(path) is { } known ? _store.GetByRemotePath(known) : null))
+            .Where(item => item.Row is not null)
+            .Select(item => new UnreportedRenames.Item(item.Path, item.Row!))
+            .ToList();
+
+    /// <summary>All that is in a folder, at any depth; nothing in one that is gone, or is a file by now.</summary>
+    private static List<string> EntriesIn(string folder)
+    {
+        try
+        {
+            return Directory.EnumerateFileSystemEntries(folder, "*", WholeTree).ToList();
+        }
+        catch (IOException ex) when (ex is DirectoryNotFoundException || !Directory.Exists(folder))
+        {
+            return [];
+        }
+    }
+
+    private static readonly EnumerationOptions WholeTree = new() { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {

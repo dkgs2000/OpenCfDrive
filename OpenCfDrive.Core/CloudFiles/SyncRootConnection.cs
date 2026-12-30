@@ -21,6 +21,13 @@ public sealed class SyncRootConnection : IDisposable
 
     /// <summary>STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE: "The cloud operation was unsuccessful because network is unavailable".</summary>
     private const int StatusNetworkUnavailable = unchecked((int)0xC000CF11);
+
+    /// <summary>
+    /// STATUS_CLOUD_FILE_PROVIDER_NOT_RUNNING: Explorer says "The cloud file
+    /// provider is not running". It shows no text of our own (CF_SYNC_STATUS).
+    /// </summary>
+    private const int StatusNotRunning = unchecked((int)0xC000CF01);
+
     /// <summary>
     /// Bytes per TRANSFER_DATA call, and the most a hydration holds in memory.
     /// A multiple of 4 KiB, which every chunk but the last of a range must be.
@@ -65,6 +72,13 @@ public sealed class SyncRootConnection : IDisposable
     /// longer than this, issue #33).
     /// </summary>
     public static readonly TimeSpan ListingLimit = TimeSpan.FromSeconds(50);
+
+    /// <summary>
+    /// How long the request waits first, while folders may not be listed yet
+    /// at the start. That can take minutes on a big drive, and a window that
+    /// waits 5 s counts as hung.
+    /// </summary>
+    public static readonly TimeSpan StartLimit = TimeSpan.FromSeconds(4);
 
     /// <summary>
     /// How long a folder's listing may take in all, as any listing nobody
@@ -164,6 +178,7 @@ public sealed class SyncRootConnection : IDisposable
     private readonly Func<string, string?>? _localCopyOf;
     private readonly Func<string, bool>? _askedForHere;
     private readonly Func<Task<bool>>? _mayList;
+    private readonly Func<string, string?, bool, bool>? _mayMove;
 
     /// <param name="localDelete">Records a delete for the next sync run; called before it is let happen.</param>
     /// <param name="localRename">Records a rename for the next sync run; called before it is let happen.</param>
@@ -193,9 +208,16 @@ public sealed class SyncRootConnection : IDisposable
     /// <paramref name="problem"/>.
     /// </param>
     /// <param name="mayList">
-    /// Asked, and waited for, before each listing: whether it may be made now.
-    /// If not, the folder shows what is local, as offline. The wait counts in
-    /// <see cref="ListingLimit"/>, but is no answer the server owes.
+    /// Asked before each listing: whether it may be made now. Until that is
+    /// so, a folder shows what is local, as offline. Only one with nothing
+    /// here waits for it, no longer than <see cref="StartLimit"/>, and fills
+    /// in later. The wait is no answer the server owes.
+    /// </param>
+    /// <param name="mayMove">
+    /// Asked before a rename, move or delete is let happen, with the item's
+    /// path, its new one (null for a delete) and whether it is a folder. If it
+    /// may not be, the first one waits for what <paramref name="mayList"/>
+    /// waits for, no longer than <see cref="StartLimit"/>, and is refused then.
     /// </param>
     /// <param name="givenUp">Told instead of <paramref name="problem"/> of what nothing tries again.</param>
     /// <param name="openProblems">Keeps what is tried again until it is over.</param>
@@ -215,10 +237,12 @@ public sealed class SyncRootConnection : IDisposable
         Func<string, string?>? localCopyOf = null,
         Func<string, bool>? askedForHere = null,
         Func<Task<bool>>? mayList = null,
+        Func<string, string?, bool, bool>? mayMove = null,
         Action<string>? givenUp = null,
         OpenProblems? openProblems = null)
     {
         _mayList = mayList;
+        _mayMove = mayMove;
         _givenUp = givenUp ?? problem;
         _openProblems = openProblems;
         _localCopyOf = localCopyOf;
@@ -970,9 +994,9 @@ public sealed class SyncRootConnection : IDisposable
             // makes an empty copy and deletes this one, and with it all that
             // is in it on the server.
             var populated = listed || fromDisk || IsListedRecently(directory);
-            if (!populated && !Directory.EnumerateFileSystemEntries(localDirectory).Any())
+            if (!populated && !HoldsAnything(localDirectory))
             {
-                TransferPlaceholders(info, [], StatusNetworkUnavailable, populated: false);
+                TransferPlaceholders(info, [], MayListNow ? StatusNetworkUnavailable : StatusNotRunning, populated: false);
                 return;
             }
 
@@ -1025,7 +1049,8 @@ public sealed class SyncRootConnection : IDisposable
     /// nothing too, and goes on: it fills the folder when it ends, and a
     /// request meanwhile waits for it instead of starting another.
     /// One the lister declines also returns nothing, and leaves the next
-    /// request free to list.
+    /// request free to list. While no listing may be made yet, a folder with
+    /// anything here is not kept waiting for that.
     /// </summary>
     /// <returns>
     /// Also why nothing was listed, when that was not a failure (failures are
@@ -1038,6 +1063,13 @@ public sealed class SyncRootConnection : IDisposable
         {
             _server.CheckNow();
             return ([], false, "offline", IsWholeOnDisk(directory));
+        }
+
+        // Has something here, but was never listed, or not all of that is
+        // here any more: opened while the drive starts, Explorer would hang.
+        if (!MayListNow && HoldsAnything(localDirectory))
+        {
+            return ([], false, NotFoundYet, IsWholeOnDisk(directory));
         }
 
         var gate = _listingGates.GetOrAdd(directory, _ => new SemaphoreSlim(1, 1));
@@ -1063,7 +1095,19 @@ public sealed class SyncRootConnection : IDisposable
                     ? joined
                     : new RunningListing(StartListing(directory, localDirectory));
                 running.Wait();
-                WaitWithin(running.Task, ListingLimit);
+                var mayList = _mayList?.Invoke() ?? Task.CompletedTask;
+                var waited = ListingLimit;
+                if (directory.Length > 0) // an empty drive has nothing to look at: its start only waits for the server, as a listing does
+                {
+                    WaitWithin(mayList, StartLimit);
+                    waited = mayList.IsCompleted ? ListingLimit : StartLimit;
+                }
+
+                if (waited == ListingLimit)
+                {
+                    WaitWithin(running.Task, ListingLimit);
+                }
+
                 switch (running.StopWaiting())
                 {
                     case RunningListing.Outcome.StillGoing:
@@ -1075,7 +1119,7 @@ public sealed class SyncRootConnection : IDisposable
 
                         _log?.Invoke(
                             $"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: still being listed after " +
-                            $"{ListingLimit.TotalSeconds:0} s, so Windows gets what is on this PC, or an error if that is nothing; the folder fills in when the listing ends.");
+                            $"{waited.TotalSeconds:0} s, so Windows gets what is on this PC, or an error if that is nothing; the folder fills in when the listing ends.");
                         return ([], false, null, IsWholeOnDisk(directory));
                     case RunningListing.Outcome.HandedOut:
                         return ([], false, "handed out as it ended", IsWholeOnDisk(directory));
@@ -1091,7 +1135,7 @@ public sealed class SyncRootConnection : IDisposable
 
                 if (ReferenceEquals(listing, NotNow))
                 {
-                    return ([], false, "the changes made while OpenCfDrive was not running are not found yet", IsWholeOnDisk(directory));
+                    return ([], false, NotFoundYet, IsWholeOnDisk(directory));
                 }
 
                 _server?.Succeeded();
@@ -1144,6 +1188,13 @@ public sealed class SyncRootConnection : IDisposable
 
     /// <summary>In place of a listing that may not be made now.</summary>
     private static readonly DirectoryListing NotNow = new([]);
+
+    private const string NotFoundYet = "the changes made while OpenCfDrive was not running are not found yet";
+
+    /// <summary>Listings may be made.</summary>
+    private bool MayListNow => _mayList is null || _mayList() is { IsCompletedSuccessfully: true, Result: true };
+
+    private static bool HoldsAnything(string localDirectory) => Directory.EnumerateFileSystemEntries(localDirectory).Any();
 
     /// <summary>
     /// Starts the lister on a folder Windows asked for, once listings may be
@@ -1643,11 +1694,12 @@ public sealed class SyncRootConnection : IDisposable
     /// NOTIFY_DELETE and NOTIFY_RENAME arrive *before* the operation, and the
     /// platform holds the delete/rename until the provider acknowledges it
     /// (ACK_DELETE / ACK_RENAME). Without the acknowledgement the user's
-    /// delete or rename simply hangs. Both are always allowed; the server is
-    /// told by the next sync run.
+    /// delete or rename simply hangs. Both are allowed, but for a moment at
+    /// the start (<see cref="MayMove"/>); the server is told by the next sync
+    /// run.
     /// </summary>
     /// <returns>False when Windows had taken the request back (<see cref="RequestCanceled"/>).</returns>
-    private static bool Acknowledge(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)
+    private static bool Acknowledge(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type, int status)
     {
         var opInfo = new CF_OPERATION_INFO
         {
@@ -1663,7 +1715,7 @@ public sealed class SyncRootConnection : IDisposable
             // offsetof(member) + sizeof(member) = 8 + 8.
             ParamSize = 16,
             Flags = 0,
-            CompletionStatus = StatusSuccess,
+            CompletionStatus = status,
         };
 
         var hr = CfApi.CfExecute(ref opInfo, ref opParams);
@@ -1687,6 +1739,32 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     private const int RequestCanceled = unchecked((int)0x8007018E);
 
+    /// <summary>
+    /// Whether an item may be renamed, moved or deleted, once that was waited
+    /// for a moment. The program is told what it is told of a folder that
+    /// cannot be opened yet. Waited for in vain, it is not waited for again:
+    /// Windows asks four times to delete one file.
+    /// </summary>
+    private bool MayMove(string localPath, string? newLocalPath, bool isDirectory)
+    {
+        if (_mayMove is null || _mayMove(localPath, newLocalPath, isDirectory))
+        {
+            return true;
+        }
+
+        if (!_movesRefused)
+        {
+            _log?.Invoke($"A rename or delete waits: {NotFoundYet}.");
+            WaitWithin(_mayList?.Invoke() ?? Task.CompletedTask, StartLimit);
+        }
+
+        var may = _mayMove(localPath, newLocalPath, isDirectory);
+        _movesRefused = !may;
+        return may;
+    }
+
+    private volatile bool _movesRefused;
+
     /// <summary>Full local path for a volume-relative path from a callback.</summary>
     private string ToLocalPath(string normalized)
     {
@@ -1708,6 +1786,7 @@ public sealed class SyncRootConnection : IDisposable
     private void OnNotifyDelete(IntPtr callbackInfoPtr, IntPtr callbackParametersPtr)
     {
         CF_CALLBACK_INFO info = default;
+        var status = StatusSuccess;
         try
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
@@ -1727,6 +1806,13 @@ public sealed class SyncRootConnection : IDisposable
                 return;
             }
 
+            if (!MayMove(ToLocalPath(normalized), null, isDirectory))
+            {
+                _log?.Invoke($"NOTIFY_DELETE '{normalized}' refused: {NotFoundYet}.");
+                status = StatusNotRunning;
+                return;
+            }
+
             _log?.Invoke($"NOTIFY_DELETE '{remotePath}' -> sent to the server with the next sync run.");
             _localDelete?.Invoke(ToLocalPath(normalized), remotePath, info.FileId, isDirectory);
         }
@@ -1737,7 +1823,7 @@ public sealed class SyncRootConnection : IDisposable
         }
         finally
         {
-            AcknowledgeAlways(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DELETE);
+            AcknowledgeAlways(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DELETE, status);
         }
     }
 
@@ -1753,6 +1839,7 @@ public sealed class SyncRootConnection : IDisposable
     private void OnNotifyRename(IntPtr callbackInfoPtr, IntPtr callbackParametersPtr)
     {
         CF_CALLBACK_INFO info = default;
+        var status = StatusSuccess;
         try
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
@@ -1771,8 +1858,16 @@ public sealed class SyncRootConnection : IDisposable
                 return;
             }
 
-            if ((parameters.RenameFlags & CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE) == 0 ||
-                !LocalChanges.IsUnder(targetLocal, _syncRootPath))
+            var movedOut = (parameters.RenameFlags & CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE) == 0 ||
+                           !LocalChanges.IsUnder(targetLocal, _syncRootPath);
+            if (!MayMove(sourceFull, movedOut ? null : targetLocal, isDirectory))
+            {
+                _log?.Invoke($"NOTIFY_RENAME '{sourceLocal}' -> '{targetLocal}' refused: {NotFoundYet}.");
+                status = StatusNotRunning;
+                return;
+            }
+
+            if (movedOut)
             {
                 _log?.Invoke($"NOTIFY_RENAME '{remotePath}' moved out of the sync root -> deleted on the server with the next sync run.");
                 _localDelete?.Invoke(sourceFull, remotePath, info.FileId, isDirectory);
@@ -1789,7 +1884,7 @@ public sealed class SyncRootConnection : IDisposable
         }
         finally
         {
-            AcknowledgeAlways(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_RENAME);
+            AcknowledgeAlways(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_RENAME, status);
         }
     }
 
@@ -1797,11 +1892,11 @@ public sealed class SyncRootConnection : IDisposable
     /// Unacknowledged, the user's delete or rename would hang. One that Windows
     /// took back waits for no answer: nothing failed, so it is only logged.
     /// </summary>
-    private void AcknowledgeAlways(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)
+    private void AcknowledgeAlways(CF_CALLBACK_INFO info, CF_OPERATION_TYPE type, int status)
     {
         try
         {
-            if (!Acknowledge(info, type))
+            if (!Acknowledge(info, type, status))
             {
                 _log?.Invoke(
                     $"{type} for '{Marshal.PtrToStringUni(info.NormalizedPath)}' not needed: " +
