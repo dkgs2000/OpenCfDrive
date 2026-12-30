@@ -31,4 +31,21 @@ internal static class Placeholders
             CfApi.CfDisconnectSyncRoot(key);
         }
     }
+
+    /// <summary>Takes the in-sync mark off a file or folder, as Windows does at a rename.</summary>
+    public static void ClearInSync(string path)
+    {
+        Assert.True(CfApi.Succeeded(CfApi.CfOpenFileWithOplock(path, CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_WRITE_ACCESS, out var handle)));
+        try
+        {
+            Assert.True(CfApi.Succeeded(CfApi.CfUpdatePlaceholder(
+                handle, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero, 0, CF_UPDATE_FLAGS.CF_UPDATE_FLAG_CLEAR_IN_SYNC, out _, IntPtr.Zero)));
+        }
+        finally
+        {
+            CfApi.CfCloseHandle(handle);
+        }
+
+        Assert.False(new CloudPlaceholderService().QueryState(path).InSync);
+    }
 }
