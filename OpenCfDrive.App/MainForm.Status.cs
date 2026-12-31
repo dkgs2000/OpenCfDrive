@@ -16,6 +16,7 @@ internal sealed partial class MainForm
     private readonly PictureBox _heroIcon = new() { SizeMode = PictureBoxSizeMode.AutoSize, Margin = new Padding(0, 2, 16, 0) };
     private readonly Label _headline = new() { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2), UseMnemonic = false };
     private readonly Label _headlineDetail = Theme.Text();
+    private readonly StartBar _started = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 8) };
     private readonly Button _openFolder = Theme.Button("Open folder");
     private readonly Button _syncNow = Theme.Button(TrayApp.SyncNowText);
     private readonly Button _start = Theme.Button("Start syncing");
@@ -86,8 +87,9 @@ internal sealed partial class MainForm
         _headline.Font = _titleFont;
         var hero = new Card(2) { Padding = new Padding(20, 16, 20, 14) };
         hero.AddRow(_heroIcon, _headline);
-        hero.SetRowSpan(_heroIcon, 3);
+        hero.SetRowSpan(_heroIcon, 4);
         hero.AddRow(null, _headlineDetail);
+        hero.AddRow(null, _started);
         hero.AddRow(null, Theme.ButtonRow(_setUp, _openFolder, _syncNow, _start, _stop, _restart, _troubleshoot));
         _headlineDetail.Margin = new Padding(0, 0, 0, 6);
 
@@ -174,6 +176,7 @@ internal sealed partial class MainForm
         _headline.Text = headline;
         _headline.ForeColor = ColorOf(health);
         _headlineDetail.Text = detail;
+        _started.Percent = Drive.Doing is null ? snapshot.Started : null;
 
         var idle = Drive.Idle;
         var setUp = snapshot.Settings.HasRemote;

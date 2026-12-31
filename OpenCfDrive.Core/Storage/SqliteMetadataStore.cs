@@ -576,7 +576,10 @@ public sealed class SqliteMetadataStore
 
     /// <summary>
     /// Tracked items directly inside a sync-root-relative directory ('/'
-    /// separated, empty for the root). Directory rows end in '/'.
+    /// separated, empty for the root). Directory rows end in '/'. Windows can
+    /// ask for a folder hundreds of times in a row, and each sync run asks for
+    /// many, so only these rows are read: the index on RemotePath leads from
+    /// each name to the next, past all that is in a folder.
     /// </summary>
     public IReadOnlyList<FileRecord> GetChildren(string relativeDirectory)
     {
@@ -584,7 +587,21 @@ public sealed class SqliteMetadataStore
 
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE substr(RemotePath, 1, length(@prefix)) = @prefix AND RemotePath <> @prefix;";
+        command.CommandText = @"
+            WITH RECURSIVE Child(Path) AS (
+                SELECT (SELECT RemotePath FROM Files WHERE RemotePath > @prefix ORDER BY RemotePath LIMIT 1)
+                UNION ALL
+                SELECT (SELECT RemotePath FROM Files WHERE RemotePath >=
+                    CASE instr(substr(Path, length(@prefix) + 1), '/')
+                        WHEN 0 THEN Path || char(1)
+                        -- A folder, or something in it: what sorts after all of it ('0' comes after '/').
+                        ELSE substr(Path, 1, length(@prefix) + instr(substr(Path, length(@prefix) + 1), '/') - 1) || '0'
+                    END
+                    ORDER BY RemotePath LIMIT 1)
+                FROM Child WHERE substr(Path, 1, length(@prefix)) = @prefix
+            )
+            SELECT Files.* FROM Child JOIN Files ON Files.RemotePath = Child.Path
+            WHERE substr(Child.Path, 1, length(@prefix)) = @prefix;";
         command.Parameters.AddWithValue("@prefix", prefix);
         using var reader = command.ExecuteReader();
         var results = new List<FileRecord>();

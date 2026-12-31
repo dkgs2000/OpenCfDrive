@@ -36,6 +36,7 @@ internal sealed class TrayFlyout : Form
     private string _headline = "Checking...";
     private string _detail = "";
     private Color _color = SystemColors.ControlText;
+    private int? _started;
     private DriveIndicator _indicator = DriveIndicator.NotSetUp;
     private Bitmap? _picture;
     private Point _near;
@@ -120,6 +121,7 @@ internal sealed class TrayFlyout : Form
     {
         var (health, headline, detail) = snapshot.Summary;
         (_headline, _color) = (headline, SystemInformation.HighContrast ? SystemColors.WindowText : MainForm.ColorOf(health));
+        _started = snapshot.Started;
 
         // The drive's own problem first. Then what it does now, which says
         // more than that it is connected. Files that could not be synced and
@@ -327,6 +329,10 @@ internal sealed class TrayFlyout : Form
         var top = (HeaderHeight - (tall + line)) / 2;
         TextRenderer.DrawText(g, _headline, heading, new Rectangle(left, top, width, tall), _color, Flags | TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, _detail, Font, new Rectangle(left, top + tall, width, line), Theme.Subtle, Flags | TextFormatFlags.NoPadding);
+        if (_started is { } percent)
+        {
+            StartBar.Draw(g, new Rectangle(left, top + tall + line + LogicalToDeviceUnits(2), width, LogicalToDeviceUnits(StartBar.Thickness)), percent, Theme.Accent, BackColor);
+        }
     }
 
     protected override void OnFontChanged(EventArgs e)

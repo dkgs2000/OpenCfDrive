@@ -39,7 +39,8 @@ public sealed class SyncRootRegistrar
     /// </summary>
     private const int HRESULT_INVALID_ARG = unchecked((int)0x80070057);
 
-    public sealed record RegistrationResult(bool Success, string Message, bool ShellIntegrated = false);
+    /// <param name="Retried">Windows refused a try before, which can take what is online-only off the disk.</param>
+    public sealed record RegistrationResult(bool Success, string Message, bool ShellIntegrated = false, bool Retried = false);
 
     /// <summary>
     /// Registers the sync root through StorageProviderSyncRootManager, which
@@ -79,7 +80,8 @@ public sealed class SyncRootRegistrar
                 return new RegistrationResult(
                     true,
                     $"Registered sync root '{syncRootPath}' with Explorer as '{shellId}', named '{displayName}'.{retried}",
-                    ShellIntegrated: true);
+                    ShellIntegrated: true,
+                    Retried: failures.Count > 0);
             }
             catch (Exception ex)
             {

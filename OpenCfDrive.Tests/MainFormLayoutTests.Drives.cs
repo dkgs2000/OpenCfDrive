@@ -763,6 +763,8 @@ public sealed partial class MainFormLayoutTests
         var two = Samples.App("two drives");
         Assert.Equal("Photos: Syncing\nWork: Up to date", DriveTexts.Tooltip(two.Drives));
         Assert.Equal("OpenCfDrive: Up to date", DriveTexts.Tooltip(Samples.App("up to date").Drives));
+        Assert.Equal("Photos: Starting (43%)\nWork: Up to date", DriveTexts.Tooltip(Samples.App("one of two starting").Drives));
+        Assert.Equal("OpenCfDrive: Starting (43%)\nLooking for changes made while it was stopped.", DriveTexts.Tooltip(Samples.App("starting").Drives));
 
         var five = DriveTexts.Tooltip(Samples.App("five drives").Drives);
         Assert.True(five.Length <= DriveTexts.TooltipLength);

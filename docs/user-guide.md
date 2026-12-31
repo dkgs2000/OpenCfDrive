@@ -122,7 +122,7 @@ the state and what it's doing, for example "Sending 3 changes and downloading
 | Icon | Means |
 |---|---|
 | The plain icon | Up to date: connected, with nothing to send or download. |
-| A blue arrow | Syncing: starting, sending your changes, or downloading. |
+| A blue arrow | Syncing: starting, sending your changes, or downloading. While it starts, the app shows how far it is: it looks for what you changed while it was stopped. Folders already show what is on this PC; one you never opened may show an error until then, and fills in by itself. You can open, edit and save files meanwhile, but some things may fail with "The cloud file provider is not running": renaming, moving or deleting a folder, moving a file into a new folder, and renaming, moving, deleting or (in some programs) saving a file that you renamed or moved shortly before the start, or whose folder you did. Try again once it has started. |
 | An amber "!" | Something couldn't be synced, in either direction, or is in [conflict](#conflicts). The app lists each, with what went wrong or what to do, until it's over. Explorer marks files that couldn't be sent **Couldn't sync**, and conflict copies **Conflict copy**. |
 | A red cross | Nothing syncs: a problem with the settings, rclone or the sync service. |
 | Grey, with a line through | Offline: the server can't be reached. Your changes wait for it. |

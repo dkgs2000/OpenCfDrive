@@ -381,7 +381,11 @@ drive, after which the server is expected to match:
 - what is renamed or moved while the service is stopped is renamed on the server
   at the next start, also when a program opens the drive's top folder at once or
   the look for the renames fails at first: `RenamedWhileStoppedContractTests` on
-  a real drive, and `UnreportedRenamesTests` with random moves on a model of one
+  a real drive, and `UnreportedRenamesTests` with random moves on a model of one.
+  Folders open at once meanwhile, one never opened is an error after 4 s and
+  fills in later, and the start says how far it is. What was renamed is not
+  renamed or deleted again before that is found, and other files can be; after
+  the drive was unregistered, no new file replaces one that is only online
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
   lists it and brings the change (S36)

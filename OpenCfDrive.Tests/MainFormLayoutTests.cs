@@ -207,6 +207,29 @@ public sealed partial class MainFormLayoutTests
         var running = Samples.App("up to date");
         var starting = running.Latest! with { Status = running.Latest!.Status! with { State = ServiceState.Starting } };
         Assert.Equal((true, false, "Sync now"), SyncNow(new FakeApp(starting)));
+        Assert.Equal((true, false, "Sync now"), SyncNow(Samples.App("starting")));
+    });
+
+    /// <summary>The Status page has a bar for how far the start is, and none once the drive is up.</summary>
+    [Fact]
+    public void TheStatusPage_ShowsHowFarTheStartIs() => Sta.Run(() =>
+    {
+        var app = Samples.App("starting");
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowDrive(app.Drives[0]);
+        form.Show();
+        Application.DoEvents();
+
+        var bar = Descendants(form).OfType<StartBar>().Single();
+        Assert.True(Shown(bar));
+        Assert.Equal((43, bar.LogicalToDeviceUnits(StartBar.Thickness)), (bar.Percent, bar.Height));
+        Assert.Contains(Descendants(form).OfType<Label>(), label => Shown(label) && label.Text == "Starting (43%)");
+
+        app.Fakes[0].Latest = Samples.App("up to date").Latest;
+        form.ShowDrive(app.Drives[0]);
+        Application.DoEvents();
+        Assert.False(bar.Visible);
     });
 
     /// <summary>
@@ -1543,7 +1566,7 @@ public sealed partial class MainFormLayoutTests
         [
             "not set up", "up to date", "syncing", "offline", "rclone not found", "own rclone", "update ready", "long names",
             "checking the server", "rclone stopped", "files not synced", "conflicts", "files not synced and conflicts",
-            "two drives", "five drives",
+            "two drives", "five drives", "starting", "one of two starting",
         ];
 
         private const string Root = @"C:\Users\someone\OpenCfDrive";
@@ -1551,6 +1574,7 @@ public sealed partial class MainFormLayoutTests
         public static FakeApp App(string state) => state switch
         {
             "two drives" => Several(("up to date", "Work"), ("syncing", "Photos")),
+            "one of two starting" => Several(("up to date", "Work"), ("starting", "Photos")),
             "five drives" => Several(
                 ("up to date", "Work"), ("syncing", "Photos"), ("offline", "Backup of the old computer in the attic, from before the move"),
                 ("rclone stopped", "Music"), ("files not synced", "Archive")),
@@ -1634,6 +1658,7 @@ public sealed partial class MainFormLayoutTests
             {
                 "syncing" => new SyncActivity(Sending: 3, Downloading: 1),
                 "offline" => new SyncActivity(Waiting: 2),
+                "starting" => new SyncActivity(Looking: true, Looked: 43),
                 "up to date" or "update ready" or "long names" or "checking the server" => SyncActivity.None,
                 "files not synced" => new SyncActivity(Failing: 7),
                 "conflicts" => new SyncActivity(Conflicts: 2),

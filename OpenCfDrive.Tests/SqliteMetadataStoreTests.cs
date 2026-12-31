@@ -476,6 +476,37 @@ public class SqliteMetadataStoreTests
     }
 
     /// <summary>
+    /// What is directly in a folder, also where names sort just before or
+    /// after what is in another one, and where a folder has no row of its own.
+    /// </summary>
+    [Theory]
+    [InlineData("", "a!,a.txt,a/,a0,b/,ab/,z.txt,\u05d0/")]
+    [InlineData("a", "a/!,a/b/,a/b.txt,a/b0,a/%,a/\U0001F600.txt")]
+    [InlineData("a/b", "a/b/c.txt,a/b/d/")]
+    [InlineData("a/b/d", "")]
+    [InlineData("b", "b/\U0010FFFFx.txt")] // the rest of it is in a folder that has no row
+    [InlineData("b/c", "b/c/d.txt")]
+    [InlineData("A", "")]
+    [InlineData("nowhere", "")]
+    public void GetChildren_AreThoseDirectlyInTheFolder(string folder, string expected)
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        foreach (var path in new[]
+                 {
+                     "a!", "a.txt", "a/", "a0", "b/", "ab/", "z.txt", "\u05d0/", "\u05d0/x.txt", "a/!", "a/b/", "a/b.txt", "a/b0", "a/%", "a/\U0001F600.txt",
+                     "a/b/c.txt", "a/b/d/", "ab/c.txt", "b/c/d.txt", "b/\U0010FFFFx.txt",
+                 })
+        {
+            store.UpsertFile(path, @"C:\drive\" + path.Replace('/', '\\'), path, 0, true, path.EndsWith('/'), 0, null);
+        }
+
+        Assert.Equal(
+            expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.Ordinal),
+            store.GetChildren(folder).Select(r => r.RemotePath).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
     /// A database v0.1.0 made, the first release: it gets the columns added
     /// since, keeps its rows, and loses the indexes no query uses any more.
     /// </summary>

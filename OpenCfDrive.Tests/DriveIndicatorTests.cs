@@ -87,6 +87,28 @@ public sealed class DriveIndicatorTests
         Assert.Equal(expected, new SyncActivity(sending, downloading, waiting, failing, conflicts).Describe());
     }
 
+    /// <summary>
+    /// Just started, a drive is not up to date yet, whatever conflicts it has
+    /// from before, and whatever cannot be downloaded meanwhile; but it is not
+    /// taken for starting while that waits for the user.
+    /// </summary>
+    [Fact]
+    public void ADriveThatHasJustStarted_IsStarting_UntilItKnowsWhatChanged()
+    {
+        var starting = new SyncActivity(Looking: true, Looked: 43);
+
+        Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: starting)));
+        Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: starting with { Conflicts = 1 })));
+        Assert.Equal("Looking for changes made while it was stopped.", starting.Describe());
+
+        Assert.Equal(DriveIndicator.Syncing, Of(Status(activity: starting with { NotReceived = 1 })));
+        Assert.Equal("Looking for changes made while it was stopped. 1 file could not be synced.", (starting with { NotReceived = 1 }).Describe());
+
+        var waiting = new SyncActivity(Looking: true, NotReceived: 1);
+        Assert.Equal(DriveIndicator.Warning, Of(Status(activity: waiting)));
+        Assert.Equal("1 file could not be synced.", waiting.Describe());
+    }
+
     /// <summary>What could not be sent and what could not be brought here are one number to the user, and one list.</summary>
     [Fact]
     public void WhatCouldNotBeSentOrReceived_IsCountedTogether()

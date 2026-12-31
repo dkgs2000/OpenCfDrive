@@ -392,14 +392,51 @@ The invariants below spell out how.
   is sent before that look at the drive is over, and no folder is listed for
   Windows: Explorer opens the top folder as soon as the drive is back, and the
   listing would bring back under its old name what was renamed, or take a new
-  folder with that name for it. So the top folder, and one never opened before,
-  open when the look is over (1.5 s for 5,000 files); what was opened before
-  shows at once. After 50 s Windows gets what is on this PC, and the folder
-  fills in later, as with any slow listing. Where something is to get a conflict
-  name and a program uses it, the next full run looks again, and nothing is
-  synced until the name can be given; folders open meanwhile with what is on
-  this PC, as offline, the icon shows it, and the user is told once the second
-  look fails too. A look that fails for any other
+  folder with that name for it. The look can take minutes on a big drive, so
+  nothing waits for its end: a folder with anything in it shows what is on this
+  PC, as offline. The top folder is not even asked for: registering, which every
+  start does, marks it as never opened, and where it was listed before the start
+  it is marked so again before the drive is connected. Told each time that
+  it is not listed yet, Windows asked for it a hundred times and then kept a
+  program waiting for 20 s more. The first run lists it, as every run does.
+  Whether it was listed is read before registering, from the drive's entry in
+  the folder above it: asked for the folder itself, Windows shows a plain one
+  while no service is connected (`IsListedDrive`). Where the drive was
+  unregistered meanwhile it is not marked: what was online-only is gone from
+  the PC then, and a new file saved under such a name replaced the server's.
+  Windows lets nothing new be made in a folder still to be listed.
+  Files can be opened, written and saved all the while. But until the look is
+  over, only a file at its place may be renamed, moved or deleted, to a name
+  nothing else had, as programs do that to save one (`MayMove`). Refused are:
+  - folders;
+  - a file that was renamed while the service was stopped, or is in or goes to
+    such a folder, or gets a name something else had;
+  - what a change that waits since before the start has to do with: more may
+    have been done there since;
+  - what is in a new folder or goes to one, as that can be renamed without
+    Windows asking.
+
+  The server would be told of the second change without the first, and do it to
+  another item: a file that was only there was lost so. The first such request
+  waits 4 s, and is refused then like a folder never opened; those after it are
+  refused at once, as Windows asks four times to delete one file. Windows does
+  not ask about what is no placeholder: such a file or folder, renamed
+  meanwhile, is sent as a new one, and one deleted is not told of. What was
+  moved into such a folder while the service was stopped went along, so each one
+  that turns up before the look is over is looked at once more
+  (`_newFoldersAtStart`), and where something found is gone again by the end,
+  the drive is read again.
+  One never opened before has nothing to show. It waits 4 s
+  (`StartLimit`; a window that waits 5 s counts as hung), then Explorer says
+  that the cloud file provider is not running, and the folder fills in once the
+  look is over, as with any slow listing. Explorer shows no text of a
+  provider's own for this (`CF_SYNC_STATUS` was tried), so the app says it:
+  the drive is "Starting", with how far the look is (`SyncActivity.Looked`: the
+  files and folders looked at, of those in the store and on the disk). Where
+  something is to get a conflict name and a program uses it, the next full run
+  looks again, and nothing is synced until the name can be given; folders open
+  meanwhile with what is on this PC, as offline, the icon shows it, and the user
+  is told once the second look fails too. A look that fails for any other
   reason would fail again: the user is told, and the drive syncs without it
   (`LookAtStart`). Deletes are not taken from it:
   unregistering the drive removes every online-only file, and that must never
@@ -512,8 +549,9 @@ The invariants below spell out how.
 - **Deletes and renames must be acknowledged.** `NOTIFY_DELETE` and
   `NOTIFY_RENAME` arrive *before* the operation, and the platform holds it until
   the provider answers `ACK_DELETE` / `ACK_RENAME`; without that the user's
-  delete or rename hangs. Both are always allowed, recorded for the next run
-  just before. Windows refuses an answer with `0x8007018E` when it had already
+  delete or rename hangs. Both are allowed, recorded for the next run just
+  before; only until the look at the start is over, some are refused (see
+  above). Windows refuses an answer with `0x8007018E` when it had already
   taken the request back, for example because the program that asked ended.
   Nothing failed then, so it's only logged. For placeholders these
   notifications are the source of truth: the file watcher reports a move
@@ -656,9 +694,18 @@ The invariants below spell out how.
 - **A rename clears in-sync; the provider sets it again.** The platform clears
   a placeholder's in-sync state on every rename. The provider reads the state
   in `NOTIFY_RENAME`, before acknowledging, and once the rename has reached the
-  server it sets the new identity together with `MARK_IN_SYNC`, but only if the
-  file was unchanged (see above) and has not been written since. Otherwise the
-  renamed file would look edited and be downloaded and uploaded again.
+  server it sets the new identity together with `MARK_IN_SYNC`, but a file only
+  if it was unchanged (see above) and has not been written since. Without the
+  mark, the renamed file would look edited and be downloaded and uploaded again.
+- **A folder in sync is one the server has under its name.** There's nothing
+  else of it to send: what is done in it is sent by itself, though it changes
+  the folder's write time. So a folder is marked whenever its rename has reached
+  the server. Nothing else in the provider reads a folder's mark, but Explorer
+  shows a folder without it with the sync arrows, for good. So a folder also
+  gets the mark back each time it's listed, if no change of its own is waiting
+  (`MarkFolderInSync`), as Nextcloud marks whatever it finds nothing to do for.
+  What is in the folder isn't looked at: Explorer shows the arrows for that by
+  itself, and all of it can be in sync while the folder's own rename waits.
 - **Folders renamed** locally are moved on the server (`sync/move`), and every
   row and placeholder identity below it is re-keyed so files inside still open.
   A program can list such a folder for the first time before the move reaches
@@ -1389,7 +1436,7 @@ decides which one:
 | State | When | Badge |
 |---|---|---|
 | Up to date | connected, nothing being sent or downloaded | none |
-| Syncing | starting, sending local changes, or downloading | blue arrow |
+| Syncing | starting (until the changes made while the service was stopped are found), sending local changes, or downloading | blue arrow |
 | Warning | something could not be sent or brought here and is not over, or conflicts are not settled | amber "!" |
 | Problem | a settings, rclone or service problem: nothing syncs | red cross |
 | Offline | the server can't be reached | grey icon, line through |
