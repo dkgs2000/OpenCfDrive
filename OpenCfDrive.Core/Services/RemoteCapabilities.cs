@@ -13,18 +13,23 @@ namespace OpenCfDrive.Core.Services;
 /// <param name="PrecisionNanoseconds">How exact its file times are.</param>
 /// <param name="SlowHash">rclone computes the hashes by reading the whole file (a local disk, SFTP).</param>
 /// <param name="SlowModTime">Each file's time costs a request of its own (S3).</param>
+/// <param name="RemembersFolderIds">
+/// The server finds folders by an ID, and rclone remembers the ID of each path
+/// (OneDrive, Google Drive). <see cref="RcloneRcClient.ForgetFolderIdsAsync"/> drops them.
+/// </param>
 public sealed record RemoteCapabilities(
     IReadOnlyList<string> Hashes,
     long PrecisionNanoseconds,
     bool SlowHash,
     bool SlowModTime,
-    bool CanHaveEmptyDirectories)
+    bool CanHaveEmptyDirectories,
+    bool RemembersFolderIds)
 {
     /// <summary>rclone's fs.ModTimeNotSupported: the remote cannot set a file's time.</summary>
     public const long ModTimeNotSupported = 3153600000000000000;
 
-    /// <summary>Until the remote is asked: no hashes, exact times, folders kept.</summary>
-    public static RemoteCapabilities Unknown { get; } = new([], 1, false, false, true);
+    /// <summary>Until the remote is asked: no hashes, exact times, folders kept, their IDs remembered.</summary>
+    public static RemoteCapabilities Unknown { get; } = new([], 1, false, false, true, true);
 
     // Several kept (Google Drive): the one most backends with more than one share.
     private static readonly string[] Preferred = ["sha1", "md5", "sha256"];
@@ -74,7 +79,8 @@ public sealed record RemoteCapabilities(
             precision,
             Feature("SlowHash", false),
             Feature("SlowModTime", false),
-            Feature("CanHaveEmptyDirectories", true));
+            Feature("CanHaveEmptyDirectories", true),
+            Feature("DirCacheFlush", false));
     }
 
     /// <summary>One line for the log: what tells a change on this remote.</summary>

@@ -40,6 +40,7 @@ $script:E2EBackend = "webdav"
 $script:E2EServerHashes = $false
 $script:E2EServerKeepsEmptyFolders = $true
 $script:E2EServerSlowTimes = $false
+$script:E2EServerRemembersFolderIds = $false
 $script:E2ERemoteBase = ""
 $script:E2ETestFolder = ""
 $script:E2ERemoteUrlVariable = ""
@@ -674,8 +675,9 @@ function Set-E2EServerFeatures {
     $script:E2EServerKeepsEmptyFolders = [bool]$features.Features.CanHaveEmptyDirectories
     # As RemoteCapabilities.ListsWithoutTimes decides it.
     $script:E2EServerSlowTimes = [bool]$features.Features.SlowModTime -and $script:E2EServerHashes
+    $script:E2EServerRemembersFolderIds = [bool]$features.Features.DirCacheFlush
     $kept = if ($hashes.Count -eq 0) { "none" } elseif ($slowHash) { "none without reading files ($($hashes -join ', '))" } else { $hashes -join ', ' }
-    Write-E2ELog "Server: $($features.Name) ($($features.Root)); hashes: $kept; empty folders: $script:E2EServerKeepsEmptyFolders; slow times: $script:E2EServerSlowTimes"
+    Write-E2ELog "Server: $($features.Name) ($($features.Root)); hashes: $kept; empty folders: $script:E2EServerKeepsEmptyFolders; slow times: $script:E2EServerSlowTimes; folder IDs: $script:E2EServerRemembersFolderIds"
 }
 
 # Pauses and resumes the server process (see Suspend-E2EBackend).
@@ -711,10 +713,12 @@ function Start-E2EBackend {
 
     # What the server keeps, as the scenarios need to know it: rclone's own
     # serve webdav keeps no hashes; S3 keeps MD5s, no empty folders, and
-    # costs a request per file time; OneDrive keeps its own kind of hash.
+    # costs a request per file time; OneDrive keeps its own kind of hash, and
+    # finds folders by an ID.
     $script:E2EServerHashes = $Backend -in "s3", "onedrive"
     $script:E2EServerKeepsEmptyFolders = $Backend -ne "s3"
     $script:E2EServerSlowTimes = $Backend -eq "s3"
+    $script:E2EServerRemembersFolderIds = $Backend -eq "onedrive"
 
     if ($Backend -eq "remote") {
         # A real server: nothing is started, and everything happens in a new

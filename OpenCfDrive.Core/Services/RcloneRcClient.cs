@@ -784,6 +784,14 @@ public sealed partial class RcloneRcClient : IDisposable
     }
 
     /// <summary>
+    /// Has rclone open its remotes anew (<c>fscache/clear</c>), and so forget
+    /// the folder IDs it remembers. The server is asked nothing, and requests
+    /// under way go on.
+    /// </summary>
+    public Task ForgetFolderIdsAsync(CancellationToken cancellationToken = default) =>
+        PostAsync("fscache/clear", new { }, cancellationToken);
+
+    /// <summary>
     /// Moves a whole directory within the same remote (<c>sync/move</c>). Uses the server's own
     /// directory move where it has one; otherwise rclone copies and deletes.
     /// </summary>

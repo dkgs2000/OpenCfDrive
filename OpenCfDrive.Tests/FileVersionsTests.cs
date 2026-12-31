@@ -81,4 +81,13 @@ public class FileVersionsTests
         Assert.True(FromFsInfo("""{"Features":{}}""").CanHaveEmptyDirectories);
         Assert.False(FromFsInfo("""{"Features":{"CanHaveEmptyDirectories":false}}""").CanHaveEmptyDirectories);
     }
+
+    [Fact]
+    public void FolderIds_AreRemembered_WhereRcloneSaysSo_OrWasNotAskedYet()
+    {
+        Assert.True(FromFsInfo("""{"Features":{"DirCacheFlush":true}}""").RemembersFolderIds); // OneDrive, Google Drive
+        Assert.False(FromFsInfo("""{"Features":{"DirCacheFlush":false}}""").RemembersFolderIds); // WebDAV, SFTP, S3
+        Assert.False(FromFsInfo("""{"Features":{}}""").RemembersFolderIds);
+        Assert.True(RemoteCapabilities.Unknown.RemembersFolderIds);
+    }
 }

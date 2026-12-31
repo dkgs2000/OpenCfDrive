@@ -1750,6 +1750,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 noListing = await HoldAsync(_listingGate, cancellationToken).ConfigureAwait(false);
             }
 
+            // Another device may have renamed or deleted a folder since. (The
+            // client's own writes are uploads in the plan too: not for those.)
+            if (plan.Steps.Count + plan.Folders.Count + changedUploads.Count > 0)
+            {
+                try
+                {
+                    await AskServerAsync(() => ForgetFolderIdsAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not ServerUnreachableException && _server is not null && ServerConnection.IsUnreachable(ex) && !_stopping.IsCancellationRequested)
+                {
+                    _server.Failed(ex.Message); // as a step does
+                    throw;
+                }
+            }
+
             // In the order they were made here: each finds the server as this
             // PC was at that moment. One that waits (or fails) holds its
             // names, and those its changes went through, and with them every
@@ -1853,7 +1868,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
-            // The step that met it took the drive offline then (StepAsync).
+            // What met it took the drive offline then (StepAsync).
             ReportKeptOffline(LocalChangePlanner.Plan(_changes.Pending(), this, DateTimeOffset.UtcNow));
         }
         finally
@@ -1959,6 +1974,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _log);
 
     private ServerChanges? _guarded;
+
+    /// <summary>
+    /// Where the server finds folders by an ID, rclone goes on using the ID it
+    /// remembers for a path after that folder was renamed or deleted: what is
+    /// meant for a new folder of the old name goes to the renamed one, and to
+    /// a deleted one nothing can be sent. So the IDs are forgotten before
+    /// changes are sent (another device may have renamed or deleted a folder),
+    /// and after a folder is moved: rclone moves it as a remote of its own,
+    /// and the drive's remote is not told.
+    /// </summary>
+    private Task ForgetFolderIdsAsync(CancellationToken cancellationToken) =>
+        _capabilities.RemembersFolderIds ? Rc.ForgetFolderIdsAsync(cancellationToken) : Task.CompletedTask;
 
     /// <summary>
     /// Runs something that asks the server. If it fails because the server is
@@ -5014,6 +5041,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     _movesBegun[(oldRelative, newRelative)] = 0;
                     await Rc.MoveDirectoryAsync(fs, oldRemote, newRemote, cancellationToken).ConfigureAwait(false);
+                    await ForgetFolderIdsAsync(cancellationToken).ConfigureAwait(false);
                     await Rc.RemoveEmptyDirectoriesAsync(fs, oldRemote, cancellationToken).ConfigureAwait(false);
                 }
                 : cancellationToken => Rc.MoveFileAsync(fs, oldRemote, newRemote, cancellationToken))).ConfigureAwait(false);

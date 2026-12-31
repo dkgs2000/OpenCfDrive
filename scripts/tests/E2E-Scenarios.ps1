@@ -364,6 +364,9 @@ function Test-ServerHasHashes { return $script:E2EServerHashes }
 # changed or not). A new file shows the time of the listing.
 function Test-ServerListsWithoutTimes { return $script:E2EServerSlowTimes }
 
+# OneDrive finds folders by an ID, and rclone remembers the ID of each path.
+function Test-ServerRemembersFolderIds { return $script:E2EServerRemembersFolderIds }
+
 # A budget for what differs by server. -TimeLookups: files a sync run finds
 # changed, each one lookup more on S3 (new ones cost none there now, so a
 # budget that counts them too is only looser). -HashesLocal: a conflict, where
@@ -517,7 +520,7 @@ function Read-LogSlice([string]$Path, [long]$From, [long]$To) {
 function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
     $activity = [ordered]@{
         Uploads = 0; DownloadBytes = 0L; ServerRenames = 0; ServerDeletes = 0; ServerFolders = 0
-        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; ConfigReads = 0; OtherCalls = 0; Errors = 0
+        Listings = 0; Lookups = 0; ServerChecks = 0; LocalHashes = 0; ConfigReads = 0; IdsForgotten = 0; OtherCalls = 0; Errors = 0
     }
     $lines = New-Object System.Collections.Generic.List[string]
 
@@ -541,6 +544,8 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
             '^operations/hashsumfile$' { $activity.LocalHashes++ }
             # rclone reads its own config file for it; the server is not asked.
             '^config/get$' { $activity.ConfigReads++ }
+            # rclone forgets the folder IDs it remembers; the server is not asked.
+            '^fscache/clear$' { $activity.IdsForgotten++ }
             default { $activity.OtherCalls++ }
         }
         if ($parameters.Length -gt 160) { $parameters = $parameters.Substring(0, 160) + "..." }
@@ -562,9 +567,9 @@ function Measure-ServiceActivity([string]$ServiceLog, [string]$RcloneLog) {
 }
 
 function Format-Activity($Counts) {
-    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, config {9}, other {10}, err {11}" -f `
+    return "up {0}, down {1} B, mv {2}, rm {3}, mkdir {4}, list {5}, stat {6}, check {7}, hash {8}, config {9}, forget {10}, other {11}, err {12}" -f `
         $Counts.Uploads, $Counts.DownloadBytes, $Counts.ServerRenames, $Counts.ServerDeletes, $Counts.ServerFolders,
-        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.ConfigReads, $Counts.OtherCalls, $Counts.Errors
+        $Counts.Listings, $Counts.Lookups, $Counts.ServerChecks, $Counts.LocalHashes, $Counts.ConfigReads, $Counts.IdsForgotten, $Counts.OtherCalls, $Counts.Errors
 }
 
 # Throws if the client did more than the scenario's budget allows. Listings
@@ -575,6 +580,8 @@ function Assert-WithinBudget($Activity, [hashtable]$Budget) {
     $over = @()
     foreach ($key in @($Activity.Counts.Keys)) {
         if ($key -in @("Listings", "Lookups", "ServerChecks") -and -not $Budget.ContainsKey($key)) { continue }
+        # Once for each run that sends something, and each folder move.
+        if ($key -eq "IdsForgotten" -and (Test-ServerRemembersFolderIds)) { continue }
         $allowed = if ($Budget.ContainsKey($key)) { $Budget[$key] } else { 0 }
         # One sent again is looked up first.
         if ($key -in @("Uploads", "Lookups")) { $allowed += $Activity.Resends }

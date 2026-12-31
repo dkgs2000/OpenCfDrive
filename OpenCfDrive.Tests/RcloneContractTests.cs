@@ -436,6 +436,35 @@ public class RcloneContractTests
         }
     }
 
+    /// <summary>
+    /// rclone keeps an opened remote, with the folder IDs it remembers, while
+    /// it is used. After this none is left, and the next request opens it anew.
+    /// </summary>
+    [SkippableFact]
+    public async Task ForgetFolderIds_LeavesNoOpenedRemote_AndTheNextRequestWorks()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["alpha.txt"] = "alpha"u8.ToArray() });
+        using var rc = new RcloneRcClient(env.RcUrl);
+        using var client = new HttpClient();
+        async Task<int> OpenedAsync()
+        {
+            using var response = await client.PostAsync($"{env.RcUrl}/fscache/entries", null);
+            response.EnsureSuccessStatusCode();
+            using var answer = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            return answer.RootElement.GetProperty("entries").GetInt32();
+        }
+
+        Assert.Single(await rc.ListFilesAsync(env.RemoteSpec));
+        Assert.NotEqual(0, await OpenedAsync());
+
+        await rc.ForgetFolderIdsAsync();
+
+        Assert.Equal(0, await OpenedAsync());
+        Assert.Single(await rc.ListFilesAsync(env.RemoteSpec));
+    }
+
     [SkippableFact]
     public void RcServe_ReturnsAllSeededBytes()
     {

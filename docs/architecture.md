@@ -716,6 +716,20 @@ The invariants below spell out how.
   listing waits for a move that's under way, then lists the folder where it
   went. Answered with nothing, the folder would be marked fully populated and
   stay empty.
+- **rclone is told to forget folder IDs** (`fscache/clear`) where the server
+  finds folders by an ID, as OneDrive and Google Drive do. rclone remembers the
+  ID of each path while the drive uses the remote, and nothing it does later
+  corrects the path of a folder that was renamed or deleted. A new folder under
+  the old name was never made and its files went into the renamed one, the
+  clean-up after a folder rename deleted the renamed folder if it was empty, and
+  a file edited in a folder that another device had deleted could never be sent
+  (issue #96). So the IDs are forgotten once before a run sends changes, and
+  after each folder move. Only where rclone says that it remembers them
+  (`DirCacheFlush` in `operations/fsinfo`): elsewhere it would only cost, on SFTP
+  a new login for each save. It costs a lookup for each folder above what is
+  sent. rclone's 1Fichier remembers them and doesn't say so. While a run is
+  sending, another device's rename or delete of a folder isn't noticed: what is
+  still sent goes into the renamed folder, or fails and is sent by a later run.
 - **Downloads and moves don't overlap either.** A file renamed here, or in a
   folder renamed here, whose move hasn't reached the server yet, is read from
   the path its placeholder names, which the server still has. The move waits

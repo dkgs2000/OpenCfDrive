@@ -408,7 +408,9 @@ download. It fails the scenario if the cost went over, or if the scenario
 logged an error. For example, renaming a file must cost exactly one server
 move: no download, no upload. Each move may also have rclone read its own
 config once (`config/get`, for the kind of remote), which asks the server
-nothing. The results table shows what each scenario cost.
+nothing. rclone may be told to forget the folder IDs it remembers
+(`fscache/clear`) only on a server that finds folders by ID. The results table
+shows what each scenario cost.
 
 Where the cost differs by server, the scenario says so. On S3 a sync run looks
 up the time of each file it finds new or changed (a listing with times would
