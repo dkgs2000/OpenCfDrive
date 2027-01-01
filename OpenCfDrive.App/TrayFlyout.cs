@@ -41,6 +41,7 @@ internal sealed class TrayFlyout : Form
     private Bitmap? _picture;
     private Point _near;
     private TransferList? _transfers;
+    private long _syncPressed;
     private IReadOnlyList<NotSyncedItem> _notSynced = [];
     private IReadOnlyList<ConflictItem> _conflicts = [];
 
@@ -59,7 +60,7 @@ internal sealed class TrayFlyout : Form
         _settings.Click += (_, _) => Go(() => _app.ShowWindow(Drive, WindowPage.Settings));
         _folder.Click += (_, _) => Go(Drive.OpenFolder);
         _status.Click += (_, _) => Go(() => _app.ShowWindow(Drive, app.Drives.Count > 1 ? WindowPage.Status : null));
-        _sync.Click += async (_, _) => await Drive.SyncNowAsync();
+        _sync.Click += async (_, _) => await SyncOrCancelAsync();
         _list.Chosen += transfer => Go(() => Drive.ShowItem(transfer.Path));
         _list.TabIndex = 0;
         Controls.AddRange([_list, _nothing, _folder, _sync, _status, _settings]);
@@ -100,6 +101,23 @@ internal sealed class TrayFlyout : Form
         _nothing.Text = ""; // until they are here
         ShowDrive(drive);
         DriveChosen?.Invoke();
+    }
+
+    /// <summary>
+    /// While the server is checked, the button that started it ends it. Not
+    /// with the second half of a double click, which would end it at once.
+    /// </summary>
+    private async Task SyncOrCancelAsync()
+    {
+        if (!Drive.Checking)
+        {
+            _syncPressed = Environment.TickCount64;
+            await Drive.SyncNowAsync();
+        }
+        else if (Environment.TickCount64 - _syncPressed > SystemInformation.DoubleClickTime)
+        {
+            Drive.CancelSyncNow();
+        }
     }
 
     /// <summary>When it went away, in <see cref="Environment.TickCount64"/>: the click that closes it must not open it again.</summary>
@@ -155,7 +173,14 @@ internal sealed class TrayFlyout : Form
         }
 
         _folder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
-        _sync.Enabled = !Drive.Busy && !Drive.Checking && snapshot.CanSyncNow;
+        var (sync, glyph, says) = Drive.Checking ? ("Cancel", Theme.CloseGlyph, TrayApp.CancelCheckText) : (TrayApp.SyncNowText, Theme.SyncGlyph, TrayApp.SyncNowText);
+        if (_sync.Text != sync)
+        {
+            (_sync.Glyph, _sync.Text, _sync.AccessibleName) = (glyph, sync, says);
+            PerformLayout(); // the buttons are as wide as their words
+        }
+
+        _sync.Enabled = !Drive.Busy && (Drive.Checking || snapshot.CanSyncNow);
         AccessibleName = $"{(_rows is null ? "OpenCfDrive" : Drive.Name)}: {_headline}. {_detail}";
         Invalidate();
     }
@@ -369,14 +394,13 @@ internal sealed class TrayFlyout : Form
 /// <summary>A flat button: a glyph, and its words beside it.</summary>
 internal sealed class GlyphButton : Button
 {
-    private readonly string _glyph;
     private readonly bool _showText;
     private Font? _glyphs;
     private bool _hover;
 
     public GlyphButton(string text, string glyph, bool showText = true)
     {
-        (_glyph, _showText) = (glyph, showText);
+        (Glyph, _showText) = (glyph, showText);
         Text = text;
         AccessibleName = text;
         Cursor = Cursors.Hand;
@@ -386,6 +410,10 @@ internal sealed class GlyphButton : Button
         FlatStyle = FlatStyle.Flat;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
     }
+
+    /// <summary>Drawn with the words: set it before them, which has it drawn anew.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string Glyph { get; set; }
 
     public override Size GetPreferredSize(Size proposedSize) =>
         new((Font.Height * 2) + (_showText ? TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix).Width + (Font.Height / 2) : 0), Font.Height * 2);
@@ -427,7 +455,7 @@ internal sealed class GlyphButton : Button
         var icon = new Rectangle(0, 0, Font.Height * 2, Height);
         if ((_glyphs ??= Theme.Icons(Font, 7f / 6)) is { } glyphs)
         {
-            TextRenderer.DrawText(g, _glyph, glyphs, icon, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Glyph, glyphs, icon, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
         if (_showText)

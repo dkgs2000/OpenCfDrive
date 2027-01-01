@@ -91,6 +91,35 @@ public sealed class ServerDownContractTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A folder the server does not find is gone once the one above was listed.
+    /// That it is still there after that is a problem, which its own turns
+    /// tell: "sync now" looks beside the runs, and may come between the two.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFolderTheServerDoesNotFind_IsAProblemAtItsTurns_NotAtASyncNow()
+    {
+        SkipIfUnavailable();
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await using var drive = await StartDriveAsync(env, server);
+
+        server.RefusesListingWith = 404;
+        server.RefusesListingOf = "/three/";
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Contains(drive.Logged, line => line.Contains("The server no longer has 'three'", StringComparison.Ordinal));
+        Assert.Empty(drive.Problems);
+
+        for (var turn = 0; turn < 2; turn++)
+        {
+            drive.Engine.PollSchedule.MakeAllDue();
+            await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        }
+
+        Assert.Contains("could not list 'three'", Assert.Single(drive.Problems));
+    }
+
+    /// <summary>
     /// The server takes connections and says nothing, and rclone asks it at
     /// the start what it can do: the drive starts all the same, offline. It is
     /// asked again once it answers.

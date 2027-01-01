@@ -46,7 +46,8 @@ public sealed class SyncWorker(
             BuildStatus,
             lifetime.StopApplication,
             message => logger.LogInformation("{Message}", message),
-            syncNow: () => _engine?.SyncNowAsync() ?? Task.CompletedTask,
+            checkNow: cancellationToken => _engine?.CheckNowAsync(cancellationToken) ?? Task.CompletedTask,
+            syncNow: cancellationToken => _engine?.SyncNowAsync(cancellationToken) ?? Task.CompletedTask,
             pulse: BuildPulse,
             scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
             transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty));

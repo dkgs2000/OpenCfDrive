@@ -181,7 +181,8 @@ public sealed partial class MainFormLayoutTests
     /// <summary>
     /// "Sync now" shows for a running drive. It can be pressed once the drive
     /// is connected, offline too (asking then tries the server again), and
-    /// says that the server is being checked while it is.
+    /// says that the server is being checked while it is. Only then there is a
+    /// "Cancel" beside it.
     /// </summary>
     [Fact]
     public void SyncNow_IsOfferedForAConnectedDrive_AndSaysWhileItChecks() => Sta.Run(() =>
@@ -194,6 +195,14 @@ public sealed partial class MainFormLayoutTests
             form.Show();
             Application.DoEvents();
             var button = Descendants(form).OfType<Button>().Single(b => b.Text is "Sync now" || b.Text.StartsWith("Checking the server", StringComparison.Ordinal));
+            var cancel = Descendants(form).OfType<Button>().Single(b => b.AccessibleName == TrayApp.CancelCheckText);
+            Assert.Equal(app.Fakes[0].Checking, Shown(cancel));
+            if (Shown(cancel))
+            {
+                cancel.PerformClick();
+                Assert.Equal(["cancel sync now"], app.Fakes[0].Asked);
+            }
+
             return (button.Visible, button.Enabled, button.Text);
         }
 
@@ -773,7 +782,7 @@ public sealed partial class MainFormLayoutTests
             var app = Samples.App(state);
             using var menu = new TrayMenu(app);
             menu.Follow();
-            string[] about = [TrayApp.SyncNowText, "Start syncing", "Stop syncing", "Restart syncing"];
+            string[] about = [TrayApp.SyncNowText, TrayApp.CancelCheckText, "Start syncing", "Stop syncing", "Restart syncing"];
             var offered = menu.Items.Cast<ToolStripItem>().Where(i => i == menu.InstallUpdate || about.Contains(i.Text))
                 .Where(i => i.Enabled && i.Available).Select(i => i.Text);
             return (menu.Items[0].Text!, string.Join(", ", offered));
@@ -781,10 +790,59 @@ public sealed partial class MainFormLayoutTests
 
         Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing"), Menu("up to date"));
         Assert.Equal(("Offline, box:", "Sync now, Stop syncing, Restart syncing"), Menu("offline"));
-        Assert.Equal(("Up to date, box:", "Stop syncing, Restart syncing"), Menu("checking the server"));
+        Assert.Equal(("Up to date, box:", "Cancel checking the server, Stop syncing, Restart syncing"), Menu("checking the server"));
         Assert.Equal(("Not set up, OpenCfDrive", ""), Menu("not set up"));
         Assert.Equal(("rclone not found, box:", "Start syncing"), Menu("rclone not found"));
         Assert.Equal(("Up to date, box:", "Sync now, Stop syncing, Restart syncing, Restart and update to 1.4.0"), Menu("update ready"));
+    });
+
+    /// <summary>
+    /// What starts a "Sync now" in the menu and in the window at the icon ends
+    /// it while it is under way; a double click only starts it.
+    /// </summary>
+    [Fact]
+    public void WhereASyncNowIsStarted_ItCanBeCancelled() => Sta.Run(() =>
+    {
+        var app = Samples.App("up to date");
+        var drive = app.Fakes[0];
+        using var menu = new TrayMenu(app);
+        using var flyout = new TrayFlyout(app) { Opacity = 0 };
+        flyout.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
+        flyout.Show();
+        var button = Descendants(flyout).OfType<GlyphButton>().Single(b => b.Text == "Sync now");
+        var width = button.Width;
+        void Now(bool checking)
+        {
+            drive.Checking = checking;
+            menu.Follow();
+            flyout.ShowDrive(drive);
+            Application.DoEvents();
+        }
+
+        Now(checking: false);
+        button.PerformClick();
+        Now(checking: true);
+        button.PerformClick(); // the second half of a double click
+        Assert.Equal(["sync now"], drive.Asked);
+        Assert.Equal(("Cancel", TrayApp.CancelCheckText, true), (button.Text, button.AccessibleName, button.Enabled));
+        Assert.NotEqual(width, button.Width);
+        menu.Items.Cast<ToolStripItem>().Single(i => i.Text == TrayApp.CancelCheckText).PerformClick();
+        Assert.Equal(["sync now", "cancel sync now"], drive.Asked);
+
+        Now(checking: false);
+        Assert.Equal(("Sync now", "Sync now", width), (button.Text, button.AccessibleName, button.Width));
+        menu.Items.Cast<ToolStripItem>().Single(i => i.Text == "Sync now").PerformClick();
+        Assert.Equal(["sync now", "cancel sync now", "sync now"], drive.Asked);
+
+        // One started elsewhere is ended with the first click.
+        using var another = new TrayFlyout(app) { Opacity = 0 };
+        drive.Checking = true;
+        another.PlaceNear(Screen.PrimaryScreen!.WorkingArea.Location);
+        another.Show();
+        another.ShowDrive(drive);
+        Application.DoEvents();
+        Descendants(another).OfType<GlyphButton>().Single(b => b.Text == "Cancel").PerformClick();
+        Assert.Equal("cancel sync now", drive.Asked[^1]);
     });
 
     /// <summary>While there are conflicts, the menu says so, and leads to them, beside the files not synced.</summary>
@@ -1856,6 +1914,8 @@ public sealed partial class MainFormLayoutTests
         public Task RestartAsync() => Ask("restart");
 
         public Task SyncNowAsync() => Ask("sync now");
+
+        public void CancelSyncNow() => Asked.Add("cancel sync now");
 
         public void OpenFolder() => Asked.Add("open folder");
 

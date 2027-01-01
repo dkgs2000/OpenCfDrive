@@ -409,6 +409,163 @@ public sealed class FolderDeleteContractTests : IDisposable
         Assert.All(folders, folder => Assert.True(File.Exists(drive.PathOf($@"{folder}\b.txt")), folder));
     }
 
+    /// <summary>
+    /// "Sync now" is no folder's turn: however often it is asked for, each one
+    /// is next looked at when it would have been. (It was a turn of each once:
+    /// a quiet folder waited twice as long after every one.)
+    /// </summary>
+    [SkippableFact]
+    public async Task SyncNow_LeavesEveryFoldersTurnsAsTheyAre()
+    {
+        Put("quiet/a.txt", "quiet/sub/b.txt", "downloaded/a.txt");
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        Cmd($"type \"{drive.PathOf(@"downloaded\a.txt")}\"");
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        string[] folders = ["quiet", "quiet/sub", "downloaded"];
+        (DateTimeOffset?, TimeSpan?)[] Turns() => [.. folders.Select(f => (drive.Engine.PollSchedule.NextTurnOf(f), drive.Engine.PollSchedule.WaitOf(f)))];
+        var before = Turns();
+        Assert.DoesNotContain((null, null), before);
+
+        Put("quiet/sub/new.txt");
+        for (var time = 0; time < 3; time++)
+        {
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        }
+
+        Assert.True(File.Exists(drive.PathOf(@"quiet\sub\new.txt")));
+        Assert.Equal(before, Turns());
+    }
+
+    /// <summary>
+    /// What "sync now" finds and can't put in place, as a program has the file
+    /// open, is tried again at the folder's next turn. That is brought forward:
+    /// it may have been half an hour off.
+    /// </summary>
+    [SkippableFact]
+    public async Task WhatSyncNowCannotPutInPlace_HasTheFolderLookedAtSoonAgain()
+    {
+        var longest = Environment.GetEnvironmentVariable(FolderPollSchedule.MaxIntervalVariable);
+        Environment.SetEnvironmentVariable(FolderPollSchedule.MaxIntervalVariable, "864000");
+        try
+        {
+            Put("open/a.txt", "quiet/a.txt");
+            await using var drive = await StartAsync();
+            Cmd($"dir /s /b \"{drive.Root}\"");
+            Cmd($"type \"{drive.PathOf(@"open\a.txt")}\"");
+            var schedule = drive.Engine.PollSchedule;
+            schedule.MakeAllDue();
+            await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+            var longer = schedule.Interval * 2;
+            Assert.Equal((longer, longer), (schedule.WaitOf("open"), schedule.WaitOf("quiet")));
+
+            await using (File.Open(drive.PathOf(@"open\a.txt"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                RcloneTestEnvironment.PutFile(Url, "open/a.txt", "another version"u8.ToArray());
+                await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            }
+
+            Assert.Equal((schedule.Interval, longer), (schedule.WaitOf("open"), schedule.WaitOf("quiet")));
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            Assert.Equal("another version", Cmd($"type \"{drive.PathOf(@"open\a.txt")}\""));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(FolderPollSchedule.MaxIntervalVariable, longest);
+        }
+    }
+
+    /// <summary>What is saved while "sync now" looks at the folders is sent at once, not after the last of them.</summary>
+    [SkippableFact]
+    public async Task WhatIsSavedDuringASyncNow_IsSentMeanwhile()
+    {
+        await using var drive = await HalfWayAsync(out var halfWay, out var goOn);
+        var check = drive.Engine.CheckNowAsync();
+        await halfWay.WaitAsync(Timeout);
+
+        var sent = drive.Next("Uploaded");
+        await File.WriteAllTextAsync(drive.PathOf("mine.txt"), "mine");
+        await sent.WaitAsync(Timeout);
+        Assert.True(OnServer("mine.txt"));
+        Assert.False(check.IsCompleted);
+
+        goOn.SetResult();
+        await (await check.WaitAsync(Timeout)).WaitAsync(Timeout);
+    }
+
+    /// <summary>"Sync now" ends where it is cancelled, whole folders at a time; the next one looks at all of them.</summary>
+    [SkippableFact]
+    public async Task ACancelledSyncNow_LooksAtNoMoreFolders()
+    {
+        await using var drive = await HalfWayAsync(out var halfWay, out var goOn);
+        string[] folders = [.. LocalFolders(drive)];
+        Put([.. folders.Select(folder => $"{folder}/new.txt")]);
+        int Here() => folders.Count(folder => File.Exists(drive.PathOf($@"{folder}\new.txt")));
+        using var cancel = new CancellationTokenSource();
+        var check = drive.Engine.CheckNowAsync(cancel.Token);
+        await halfWay.WaitAsync(Timeout);
+        cancel.Cancel();
+        goOn.SetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check.WaitAsync(Timeout));
+        Assert.Null(drive.Engine.Activity.Checked);
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.InRange(Here(), 1, folders.Length - 1);
+
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+        Assert.Equal(folders.Length, Here());
+        Assert.Empty(drive.Problems);
+    }
+
+    /// <summary>One asked for while another is under way looks at every folder itself: the other may be past what changed since.</summary>
+    [SkippableFact]
+    public async Task ASecondSyncNow_LooksAtEveryFolderAgain()
+    {
+        await using var drive = await HalfWayAsync(out var halfWay, out var goOn);
+        var first = drive.Engine.SyncNowAsync();
+        await halfWay.WaitAsync(Timeout);
+        var folder = LocalFolders(drive)[0];
+        Put($"{folder}/late.txt");
+        var second = drive.Engine.SyncNowAsync();
+        goOn.SetResult();
+
+        await Task.WhenAll(first, second).WaitAsync(Timeout);
+        Assert.True(File.Exists(drive.PathOf($@"{folder}\late.txt")));
+    }
+
+    /// <summary>
+    /// "Sync now" looks at the folders beside an upload, and is over before it.
+    /// A folder renamed here that the server does not know of yet, as its turn
+    /// comes after the upload, is looked at after that.
+    /// </summary>
+    [SkippableFact]
+    public async Task ASyncNow_DoesNotWaitForAnUpload_ButARenamedFolderDoes()
+    {
+        Skip.If(_env is null, "rclone.exe or Cloud Files unavailable.");
+        using var server = new TamperingServer(Url);
+        Put("docs/a.txt", "trip/a.txt");
+        await using var drive = await StartAsync(server.Url);
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        await SyncTwiceAsync(drive);
+
+        server.Hold();
+        await File.WriteAllTextAsync(drive.PathOf("large.txt"), "large");
+        await server.Held.Task.WaitAsync(Timeout);
+        Cmd($"ren \"{drive.PathOf("trip")}\" travel");
+        Put("docs/new.txt", "trip/new.txt");
+
+        var rest = await drive.Engine.CheckNowAsync().WaitAsync(Timeout);
+        Assert.True(File.Exists(drive.PathOf(@"docs\new.txt")));
+        Assert.False(rest.IsCompleted);
+        Assert.Null(drive.Engine.Activity.Checked);
+
+        server.Release();
+        await rest.WaitAsync(Timeout);
+        Assert.Equal((true, true, false), (OnServer("large.txt"), OnServer("travel/new.txt"), OnServer("trip")));
+        Assert.True(File.Exists(drive.PathOf(@"travel\new.txt")));
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>"Sync now" says how far it is, up to the last folder, and then no more; the runs the interval starts say nothing.</summary>
     [SkippableFact]
     public async Task SyncNow_SaysHowFarItIs()
@@ -611,6 +768,31 @@ public sealed class FolderDeleteContractTests : IDisposable
         foreach (var file in files)
         {
             RcloneTestEnvironment.PutFile(Url, file, System.Text.Encoding.UTF8.GetBytes(file));
+        }
+    }
+
+    /// <summary>A drive with some opened folders, whose next "sync now" stops half way until it is let go on.</summary>
+    private Task<Drive> HalfWayAsync(out Task halfWay, out TaskCompletionSource goOn)
+    {
+        var (reached, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource());
+        (halfWay, goOn) = (reached.Task, go);
+        return PrepareAsync();
+
+        async Task<Drive> PrepareAsync()
+        {
+            Put([.. Enumerable.Range(0, 6).Select(i => $"f{i}/a.txt")]);
+            var drive = await StartAsync();
+            Cmd($"dir /s /b \"{drive.Root}\"");
+            await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+            drive.Engine.ActivityChanged += () =>
+            {
+                // Told by the look itself, in between two folders.
+                if (drive.Engine.Activity.Checked >= 50 && reached.TrySetResult())
+                {
+                    go.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+                }
+            };
+            return drive;
         }
     }
 

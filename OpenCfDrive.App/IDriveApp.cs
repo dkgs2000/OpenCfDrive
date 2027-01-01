@@ -43,6 +43,9 @@ internal interface IDrive
     /// <summary>Has the service look at the server now; tells the user if it could not.</summary>
     Task SyncNowAsync();
 
+    /// <summary>Ends that, if it is under way.</summary>
+    void CancelSyncNow();
+
     void OpenFolder();
 
     /// <summary>Shows a file of the drive in Explorer (its path in the drive, with forward slashes).</summary>

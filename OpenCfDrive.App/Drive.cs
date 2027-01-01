@@ -66,6 +66,7 @@ internal sealed class Drive : IDrive, IDisposable
     private string? _stateTold;
     private bool _watching;
     private int _actions;
+    private CancellationTokenSource? _check;
     private bool _closed;
 
     public Drive(IDriveHost host, SynchronizationContext ui, DriveEntry entry, RcloneChecks rclone)
@@ -102,7 +103,7 @@ internal sealed class Drive : IDrive, IDisposable
     public string? Doing { get; private set; }
 
     /// <summary>A "Sync now" is under way: the service is looking at the server.</summary>
-    public bool Checking { get; private set; }
+    public bool Checking => _check is not null;
 
     /// <summary>Lets go of the service, which goes on syncing.</summary>
     public void Dispose()
@@ -327,8 +328,8 @@ internal sealed class Drive : IDrive, IDisposable
     /// <summary>
     /// "Sync now": the service looks at the server at once, at every folder
     /// it keeps current, without waiting for each one's turn. Meanwhile the
-    /// icon's tooltip, its menu and the window's button say that it is
-    /// checking; syncing can still be stopped. A run that did not finish is
+    /// icon's tooltip and the window say that it is checking, and it can be
+    /// cancelled (<see cref="CancelSyncNow"/>). One that did not finish is
     /// told, as the user asked for it. That the server cannot be reached, the
     /// icon shows.
     /// </summary>
@@ -342,23 +343,28 @@ internal sealed class Drive : IDrive, IDisposable
         var root = latest.Settings.SyncRoot.Value;
         var wasOffline = latest.Status?.State == ServiceState.Offline;
         var actions = _actions;
-        ShowChecking(true);
+        using var check = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+        ShowCheck(check);
         bool finished;
         try
         {
-            finished = await ServiceControl.RequestSyncAsync(root, ServiceControl.SyncRequestTimeout);
+            finished = await ServiceControl.RequestCheckAsync(root, check.Token);
 
-            // Offline, the run only has the service try the server again,
-            // and is answered before the server is: whether it answers shows
-            // when the service says the drive is back online.
-            if (finished && wasOffline)
+            // Offline, that only has the service try the server again, and is
+            // answered before the server is: whether it answers shows when the
+            // service says the drive is back online. Then it can be looked at.
+            if (finished && wasOffline && await BackOnlineAsync(BackOnlineWait, check.Token))
             {
-                await BackOnlineAsync(BackOnlineWait);
+                finished = await ServiceControl.RequestCheckAsync(root, check.Token);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            finished = true; // as far as the user wanted it
         }
         finally
         {
-            ShowChecking(false);
+            ShowCheck(null);
         }
 
         if (_closed)
@@ -372,16 +378,23 @@ internal sealed class Drive : IDrive, IDisposable
         if (!finished && _actions == actions)
         {
             Tell(ServiceControl.IsRunning(root)
-                ? "OpenCfDrive could not finish checking the server: the sync run failed or took too long. The log may say why."
+                ? "OpenCfDrive could not finish checking the server. The log may say why."
                 : "OpenCfDrive could not check the server: the sync service stopped.");
         }
     }
 
     /// <summary>
-    /// Waits until the service says its drive is no longer offline (it tells
-    /// a watching app each change), at most for <paramref name="wait"/>.
+    /// Ends a "Sync now": no more folders are looked at. What is being sent or
+    /// downloaded goes on, and each folder still has its normal checks.
     /// </summary>
-    private async Task BackOnlineAsync(TimeSpan wait)
+    public void CancelSyncNow() => _check?.Cancel();
+
+    /// <summary>
+    /// Waits until the service says its drive is no longer offline (it tells
+    /// a watching app each change), at most for <paramref name="wait"/>;
+    /// whether it did.
+    /// </summary>
+    private async Task<bool> BackOnlineAsync(TimeSpan wait, CancellationToken cancellationToken)
     {
         var back = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Look(DriveSnapshot snapshot)
@@ -401,11 +414,12 @@ internal sealed class Drive : IDrive, IDisposable
                 Look(latest);
             }
 
-            await back.Task.WaitAsync(wait, _closing.Token);
+            await back.Task.WaitAsync(wait, cancellationToken);
+            return true;
         }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        catch (TimeoutException)
         {
-            // Still offline, as the icon shows, or the app is closing.
+            return false; // as the icon shows
         }
         finally
         {
@@ -414,10 +428,10 @@ internal sealed class Drive : IDrive, IDisposable
         }
     }
 
-    /// <summary>Marks a "Sync now" under way (or over): the icon's tooltip and the window say so.</summary>
-    private void ShowChecking(bool checking)
+    /// <summary>Marks a "Sync now" under way, or over (null): the icon's tooltip and the window say so.</summary>
+    private void ShowCheck(CancellationTokenSource? check)
     {
-        Checking = checking;
+        _check = check;
         Changed();
     }
 

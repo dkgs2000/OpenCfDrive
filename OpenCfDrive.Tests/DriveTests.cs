@@ -564,6 +564,111 @@ public sealed class DriveTests : IDisposable
     });
 
     /// <summary>The process that syncs the folder now, or null.</summary>
+    /// <summary>
+    /// "Sync now" can be cancelled, which ends it in the service and is no
+    /// problem to tell. One that fails is told. Of an offline drive it first
+    /// has the server tried again, and then the folders looked at.
+    /// </summary>
+    [Fact]
+    public void ASyncNow_CanBeCancelled_AndGoesOnOnceTheServerIsBack() => OneThread.Run(async () =>
+    {
+        Save(Photos);
+        await using var service = new StandInService(Photos.SyncRoot!);
+        var host = new DriveHost();
+        using var drives = await DrivesAsync(host);
+        var drive = drives.All[0];
+        await host.UntilAsync(() => drive.Latest is { CanSyncNow: true });
+
+        var sync = drive.SyncNowAsync();
+        Assert.True(drive.Checking);
+        var asked = await service.Checks.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+        await drive.SyncNowAsync(); // one at a time: the second does nothing
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var told = asked.Left.Register(cancelled.SetResult);
+        drive.CancelSyncNow();
+        await sync.WaitAsync(TimeSpan.FromSeconds(60));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.False(drive.Checking);
+        Assert.Empty(host.Problems);
+        drive.CancelSyncNow(); // none is under way
+
+        sync = drive.SyncNowAsync();
+        asked = await service.Checks.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+        asked.Done.SetException(new IOException("No such folder."));
+        await sync.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal("Photos: OpenCfDrive could not finish checking the server. The log may say why.", Assert.Single(host.Problems));
+
+        service.Now(ServiceState.Offline);
+        await host.UntilAsync(() => drive.Latest?.Status?.State == ServiceState.Offline);
+        sync = drive.SyncNowAsync();
+        asked = await service.Checks.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+        asked.Done.SetResult();
+        service.Now(ServiceState.Syncing);
+        asked = await service.Checks.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.True(drive.Checking);
+        asked.Done.SetResult();
+        await sync.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.False(drive.Checking);
+        Assert.Single(host.Problems);
+    });
+
+    /// <summary>What the app sees of a drive's service, with a "sync now" that a test answers.</summary>
+    private sealed class StandInService : IAsyncDisposable
+    {
+        private readonly ServiceControlServer _server;
+        private readonly ManualResetEventSlim _over = new();
+        private readonly Thread _owner;
+        private ServiceState _state = ServiceState.Syncing;
+        private long _revision = 1;
+
+        public StandInService(string root)
+        {
+            // It runs for as long as a thread of its own has the mutex.
+            var runs = new ManualResetEventSlim();
+            _owner = new Thread(() =>
+            {
+                using var mutex = new Mutex(initiallyOwned: true, ServiceControl.InstanceMutexName(root));
+                runs.Set();
+                _over.Wait();
+                mutex.ReleaseMutex();
+            });
+            _owner.Start();
+            runs.Wait();
+            _server = new ServiceControlServer(
+                ServiceControl.PipeName(root),
+                () => new ServiceStatus(
+                    Environment.ProcessId, DateTimeOffset.UtcNow, "1.0.0", root, "nas:photos", "", _state, "", Registered: true, Connected: true,
+                    ItemsTracked: 0, BytesDownloaded: 0, LogPath: "", RecentActivity: [], Activity: SyncActivity.None, Revision: Interlocked.Read(ref _revision)),
+                () => { },
+                checkNow: left =>
+                {
+                    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Checks.Writer.TryWrite((left, done));
+                    return done.Task;
+                },
+                pulse: () => new ServicePulse(Environment.ProcessId, Interlocked.Read(ref _revision), _state, "", SyncActivity.None, 0));
+            _server.Start();
+        }
+
+        /// <summary>Those asked for: cancelled when the app leaves, over when the test says so.</summary>
+        public System.Threading.Channels.Channel<(CancellationToken Left, TaskCompletionSource Done)> Checks { get; } =
+            System.Threading.Channels.Channel.CreateUnbounded<(CancellationToken, TaskCompletionSource)>();
+
+        public void Now(ServiceState state)
+        {
+            _state = state;
+            Interlocked.Increment(ref _revision);
+            _server.NotifyChanged();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _server.DisposeAsync();
+            _over.Set();
+            _owner.Join();
+        }
+    }
+
     private static async Task<int?> ServiceOfAsync(SavedDrive drive) => (await ServiceControl.GetStatusAsync(drive.SyncRoot!, TimeSpan.FromSeconds(10)))?.ProcessId;
 
     /// <summary>Ends the process as a crash does, with an exception code.</summary>

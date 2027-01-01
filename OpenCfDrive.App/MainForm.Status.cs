@@ -19,6 +19,7 @@ internal sealed partial class MainForm
     private readonly DriveBar _progress = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 8) };
     private readonly Button _openFolder = Theme.Button("Open folder");
     private readonly Button _syncNow = Theme.Button(TrayApp.SyncNowText);
+    private readonly Button _cancelSync = Theme.Button("Cancel");
     private readonly Button _start = Theme.Button("Start syncing");
     private readonly Button _stop = Theme.Button("Stop syncing");
     private readonly Button _restart = Theme.Button("Restart");
@@ -66,6 +67,8 @@ internal sealed partial class MainForm
         _folder.LinkClicked += (_, _) => Drive.OpenFolder();
         _openFolder.Click += (_, _) => Drive.OpenFolder();
         _syncNow.Click += async (_, _) => await Drive.SyncNowAsync();
+        _cancelSync.Click += (_, _) => Drive.CancelSyncNow();
+        _cancelSync.AccessibleName = TrayApp.CancelCheckText;
         _start.Click += async (_, _) => await Drive.StartAsync();
         _stop.Click += async (_, _) => await Drive.StopAsync();
         _restart.Click += async (_, _) => await Drive.RestartAsync();
@@ -90,7 +93,7 @@ internal sealed partial class MainForm
         hero.SetRowSpan(_heroIcon, 4);
         hero.AddRow(null, _headlineDetail);
         hero.AddRow(null, _progress);
-        hero.AddRow(null, Theme.ButtonRow(_setUp, _openFolder, _syncNow, _start, _stop, _restart, _troubleshoot));
+        hero.AddRow(null, Theme.ButtonRow(_setUp, _openFolder, _syncNow, _cancelSync, _start, _stop, _restart, _troubleshoot));
         _headlineDetail.Margin = new Padding(0, 0, 0, 6);
 
         var drive = new Card(2);
@@ -188,8 +191,9 @@ internal sealed partial class MainForm
         _openFolder.Visible = setUp || snapshot.Running;
         _openFolder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
 
-        // Sync now, for a running drive; while the server is checked, it says so.
+        // Sync now, for a running drive; while the server is checked, it says so, and that can be cancelled.
         _syncNow.Visible = snapshot.Running;
+        _cancelSync.Visible = snapshot.Running && idle && Drive.Checking;
         ShowProgress();
         _syncNow.Enabled = idle && !Drive.Checking && snapshot.CanSyncNow;
         _start.Visible = setUp && !snapshot.Running;

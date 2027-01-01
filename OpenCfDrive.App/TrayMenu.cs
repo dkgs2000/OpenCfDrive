@@ -48,7 +48,16 @@ internal sealed class TrayMenu : ContextMenuStrip
             NotSynced.Click += (_, _) => _app.ShowWindow(drive, WindowPage.Status);
             Conflicts.Click += (_, _) => _app.ShowWindow(drive, WindowPage.Status);
             OpenFolder.Click += (_, _) => drive.OpenFolder();
-            SyncNow.Click += async (_, _) => await drive.SyncNowAsync();
+            SyncNow.Click += async (_, _) =>
+            {
+                if (drive.Checking)
+                {
+                    drive.CancelSyncNow();
+                    return;
+                }
+
+                await drive.SyncNowAsync();
+            };
             Start.Click += async (_, _) => await drive.StartAsync();
             Stop.Click += async (_, _) => await drive.StopAsync();
             Restart.Click += async (_, _) => await drive.RestartAsync();
@@ -103,8 +112,8 @@ internal sealed class TrayMenu : ContextMenuStrip
 
             OpenFolder.Enabled = latest is not null && Directory.Exists(latest.Settings.SyncRoot.Value);
             var running = latest?.Running ?? false;
-            SyncNow.Text = Drive.Checking ? TrayApp.CheckingText : TrayApp.SyncNowText;
-            SyncNow.Enabled = !busy && !Drive.Checking && latest is { CanSyncNow: true };
+            (SyncNow.Text, SyncNow.Tag) = Drive.Checking ? (TrayApp.CancelCheckText, Theme.CloseGlyph) : (TrayApp.SyncNowText, Theme.SyncGlyph);
+            SyncNow.Enabled = !busy && (Drive.Checking || latest is { CanSyncNow: true });
             Start.Enabled = !busy && latest is { Running: false, Entry.MayRun: true };
             Stop.Enabled = !busy && running;
             Restart.Enabled = !busy && latest is { Running: true, Entry.MayRun: true };
