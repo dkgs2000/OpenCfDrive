@@ -53,9 +53,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         new(SyncScheduler.ConfiguredInterval(), FolderPollSchedule.ConfiguredMaxInterval());
 
     /// <summary>
-    /// How many folders that hold nothing local a run lists at most, unless
-    /// "sync now" was asked for: there can be thousands, and one is listed at
-    /// a time.
+    /// How many folders that hold nothing local a run lists at most: there can
+    /// be thousands, and one is listed at a time.
     /// </summary>
     internal const int OnlineOnlyPerRun = 10;
 
@@ -71,14 +70,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private volatile Tuple<IReadOnlyList<string>, IReadOnlyList<string>> _keptCurrent = new([], []);
 
-    /// <summary>"Sync now" was asked for: the next full run puts every folder that holds nothing local in <see cref="_askedFor"/>.</summary>
-    private volatile bool _allAskedFor;
+    /// <summary>Held by the "sync now" that looks at the folders. Another waits, and then looks at all of them again.</summary>
+    private readonly SemaphoreSlim _syncNowGate = new(1, 1);
 
-    /// <summary>Of those, the ones not listed yet, where a run stopped to let another have its turn.</summary>
-    private volatile IReadOnlyList<string> _askedFor = [];
-
-    /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
-    private volatile int _askedForSoFar;
+    /// <summary>How far that one is, in percent of the folders; -1 when there is none.</summary>
+    private int _checkedPercent = -1;
 
     /// <summary>The items left out for their name that were logged (see <see cref="LeaveOutUnusable"/>).</summary>
     private readonly ConcurrentDictionary<string, byte> _leftOut = new(StringComparer.Ordinal);
@@ -207,7 +203,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Held by each background listing until what it found is applied, and by
     /// a sync run while it sends renames, deletes and new folders: a listing
     /// from before one of those, applied after it, would bring back what it
-    /// took away. A look at a folder a window shows comes between two steps of
+    /// took away. A look at a folder a window shows, or for a "sync now", comes between two steps of
     /// a run, and beside its uploads, which can take hours: what is being sent
     /// is left alone (<see cref="IsOwnChangeInFlight"/>).
     /// </summary>
@@ -362,7 +358,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
         Looked: _changesCounted ? 0 : Volatile.Read(ref _lookedPercent),
-        Unsent: _changes.HasMoveOrDelete);
+        Unsent: _changes.HasMoveOrDelete,
+        Checked: Volatile.Read(ref _checkedPercent) is >= 0 and var percent ? percent : null);
 
     // Whether that was so when it was last told.
     private int _unsent;
@@ -1077,10 +1074,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// where its entries land on disk. Their rows keep the server's paths
     /// until the move re-keys them.
     /// </param>
+    /// <param name="counts">False for a "sync now", which leaves the folder's turns as they are (<see cref="CheckNowAsync"/>).</param>
     internal async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
         string relativeDirectory,
         CancellationToken cancellationToken,
-        string? landingDirectory = null)
+        string? landingDirectory = null,
+        bool counts = true)
     {
         var listedAt = DateTimeOffset.UtcNow;
         var known = _store.GetChildren(relativeDirectory)
@@ -1273,10 +1272,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // not count: each listing hands it out again, so it is tried again at
         // every one, less and less often too, and one that never can be shown
         // does not keep its folder asked about at every run.
-        _pollSchedule.Listed(
-            relativeDirectory,
-            fingerprint,
-            changed: changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r)));
+        var toApply = changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r));
+        if (counts)
+        {
+            _pollSchedule.Listed(relativeDirectory, fingerprint, changed: toApply);
+        }
+        else if (toApply)
+        {
+            // Its next turn is the next try, and may be half an hour off.
+            _pollSchedule.Touch(relativeDirectory);
+        }
 
         _shown?.Listed(relativeDirectory, DateTimeOffset.UtcNow - listedAt);
 
@@ -1486,30 +1491,109 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     }
 
     /// <summary>
-    /// Syncs now (the app's or a script's "sync now"): the local changes, then
-    /// a look at the server, at every folder it keeps current however long
-    /// each was to wait. Completes once all of them were looked at, which
-    /// takes several runs where changes are made here meanwhile (<see cref="ListedWhileARunWaits"/>).
+    /// "Sync now", as the app asks for it: a run sends the local changes, and
+    /// beside it every folder opened here is looked at on the server, once. That
+    /// is a task of its own: what is changed here meanwhile is sent without
+    /// waiting for it, and it leaves alone when each folder has its turn
+    /// (<see cref="FolderPollSchedule"/>). It was every folder's turn once, and
+    /// the more often it was asked for, the longer the quiet ones waited.
+    ///
+    /// Completes once all were looked at, or the server could not be reached.
+    /// What is sent can take hours longer. The result completes once that is
+    /// over too, and the folders that had to wait for it were looked at: one
+    /// renamed or deleted here is not known to the server by its name before.
     /// </summary>
-    public async Task SyncNowAsync()
+    /// <param name="cancellationToken">Ends the looking, after the folder it is at; what is sent goes on.</param>
+    public async Task<Task> CheckNowAsync(CancellationToken cancellationToken = default)
     {
-        _pollSchedule.MakeAllDue();
         _retries.MakeAllDue();
         _stepRetries.MakeAllDue();
         _keptRetries.MakeAllDue();
         if (_scheduler is not { } scheduler)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        _allAskedFor = true;
-        int before;
-        do
+        var sending = scheduler.SyncNowAsync();
+        var looked = new HashSet<string>(StringComparer.Ordinal);
+        using (await HoldAsync(_syncNowGate, cancellationToken).ConfigureAwait(false))
         {
-            before = _askedForSoFar;
-            await scheduler.SyncNowAsync().ConfigureAwait(false);
+            ShowChecked(0);
+            try
+            {
+                // The look at the start comes first, and the run does it. Where
+                // it could not (it says why), nothing is looked at yet.
+                if (!_lookedAtStart.Task.IsCompleted)
+                {
+                    await sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (!_lookedAtStart.Task.IsCompleted || await LookAtOpenedAsync(looked, ShowChecked, cancellationToken).ConfigureAwait(false))
+                {
+                    return sending;
+                }
+            }
+            finally
+            {
+                ShowChecked(null);
+            }
         }
-        while (_askedFor.Count > 0 && _askedForSoFar != before);
+
+        return LookAtTheRestAsync();
+
+        async Task LookAtTheRestAsync()
+        {
+            await sending.ConfigureAwait(false);
+            await LookAtOpenedAsync(looked, progress: null, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The same, until what was changed here is sent too: for scripts and tests.</summary>
+    public async Task SyncNowAsync(CancellationToken cancellationToken = default) =>
+        await (await CheckNowAsync(cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+    /// <summary>
+    /// Looks at each opened folder that is not in <paramref name="looked"/>,
+    /// parents first, one at a time and in between what the runs do. False when
+    /// some have to wait until a run has sent what was renamed or deleted here.
+    /// Offline it ends: once the server is back, every folder has its turn.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Asked before each folder. One begun is finished: what its listing found
+    /// is in the store before it is on disk.
+    /// </param>
+    private async Task<bool> LookAtOpenedAsync(HashSet<string> looked, Action<int?>? progress, CancellationToken cancellationToken)
+    {
+        var folders = ListedDirectories().Where(directory => !looked.Contains(directory)).ToList();
+        var all = true;
+        for (var i = 0; i < folders.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await LookAtNowAsync(folders[i], leaveToWindows: true, _stopping.Token, counts: false).ConfigureAwait(false))
+            {
+                looked.Add(folders[i]);
+            }
+            else if (_server is { IsOnline: true })
+            {
+                all = false;
+            }
+            else
+            {
+                return true;
+            }
+
+            progress?.Invoke((int)((i + 1) * 100L / folders.Count));
+        }
+
+        return all;
+    }
+
+    private void ShowChecked(int? percent)
+    {
+        if (Interlocked.Exchange(ref _checkedPercent, percent ?? -1) != (percent ?? -1))
+        {
+            OnActivityChanged();
+        }
     }
 
     /// <summary>
@@ -1520,6 +1604,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>Until Explorer shows every sync state set so far, which opens the files one by one; for tests.</summary>
     internal Task WhenItemStatesShownAsync(TimeSpan timeout) => _itemStates.WhenIdleAsync(timeout);
+
+    /// <summary>When each folder has its turn (tests).</summary>
+    internal FolderPollSchedule PollSchedule => _pollSchedule;
 
     /// <summary>What Explorer shows for each file (tests).</summary>
     internal ItemStates ItemStates => _itemStates;
@@ -1558,8 +1645,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// to the server as one plan, then what listings found changed on the
     /// server is applied. A full run then looks at every listed folder too.
     /// One run at a time, so none of this runs beside another part of it; a
-    /// look at a folder a window shows comes in between (see
-    /// <see cref="_listingGate"/>).
+    /// look at a folder a window shows, or for a "sync now", comes in between
+    /// (see <see cref="_listingGate"/>).
     /// </summary>
     private async Task RunAsync(bool full, CancellationToken cancellationToken)
     {
@@ -2317,11 +2404,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// server has no cheap way to say that nothing changed (Nextcloud asks for
     /// one ETag), so a folder whose listing keeps coming back the same is
     /// listed less and less often, and at every run again once it changes or
-    /// is used here (<see cref="FolderPollSchedule"/>). "Sync now" and coming
-    /// back online list them all. Folders that hold something local (the root,
+    /// is used here (<see cref="FolderPollSchedule"/>). Coming back online makes
+    /// it every folder's turn; "sync now" looks at them all beside the runs
+    /// (<see cref="CheckNowAsync"/>). Folders that hold something local (the root,
     /// a pinned folder, a downloaded, kept or edited file) come first; of those
     /// that hold nothing, a run takes the few that waited longest
-    /// (<see cref="OnlineOnlyPerRun"/>), or all after "sync now". Folders never opened are left
+    /// (<see cref="OnlineOnlyPerRun"/>). Folders never opened are left
     /// to be listed when they are; one that was is never given on-demand
     /// population again, as a folder with contents that Windows takes for not
     /// listed cannot be deleted in Explorer: it is not looked into, does not
@@ -2368,7 +2456,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // waits longer each time (see FolderPollSchedule).
         if (!await _pollSchedule.RunAsync(keptCurrent, RefreshInTurnAsync, cancellationToken).ConfigureAwait(false))
         {
-            _askedFor = []; // back online, all are due anyway
             return;
         }
 
@@ -2377,41 +2464,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Nextcloud's runs downloads its kept files that are online-only.
         keptNotHere.ForEach(DownloadIfKept);
 
-        if (_allAskedFor)
-        {
-            // Asked for again before all were listed: it goes on from there,
-            // or on a large drive the last ones would never have their turn.
-            _allAskedFor = false;
-            var left = _askedFor.ToHashSet(StringComparer.Ordinal);
-            _askedFor = [.. onlineOnly.Where(left.Contains), .. onlineOnly.Where(directory => !left.Contains(directory))];
-        }
-
-        var asked = _askedFor;
-        var taken = 0;
         var since = System.Diagnostics.Stopwatch.StartNew();
-        var reached = await _pollSchedule.CheckAsync(
-            asked.Count > 0 ? InTurn(asked).Where(_pollSchedule.IsDue) : InTurn(_pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun)),
+        await _pollSchedule.CheckAsync(
+            _pollSchedule.LongestDue(onlineOnly, OnlineOnlyPerRun)
+                .TakeWhile(_ => since.Elapsed <= ListedWhileARunWaits || _scheduler is not { IsRunWaiting: true }),
             RefreshInTurnAsync,
             cancellationToken).ConfigureAwait(false);
-        if (asked.Count > 0)
-        {
-            _askedFor = reached ? asked.Skip(taken).ToList() : [];
-            _askedForSoFar += taken;
-        }
-
-        IEnumerable<string> InTurn(IReadOnlyList<string> directories)
-        {
-            foreach (var directory in directories)
-            {
-                if (since.Elapsed > ListedWhileARunWaits && _scheduler is { IsRunWaiting: true })
-                {
-                    yield break;
-                }
-
-                taken++;
-                yield return directory;
-            }
-        }
     }
 
     /// <summary>
@@ -2614,7 +2672,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// to wait, which could be for as long as a large upload takes: the
     /// listing leaves those items alone.
     /// </summary>
-    private async Task<bool> LookAtNowAsync(string directory, bool leaveToWindows, CancellationToken cancellationToken)
+    /// <param name="counts">False where it leaves the folder's turns as they are. One that can't be listed is tried again soon all the same.</param>
+    private async Task<bool> LookAtNowAsync(string directory, bool leaveToWindows, CancellationToken cancellationToken, bool counts = true)
     {
         await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false); // as a run does
         if (_server is not { IsOnline: true } server)
@@ -2638,7 +2697,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             // False where that finds the server gone: again once it is back.
             return (leaveToWindows && !IsListed(localDirectory)) ||
-                   await _pollSchedule.CheckAsync([directory], RefreshDirectoryAsync, cancellationToken).ConfigureAwait(false);
+                   await _pollSchedule.CheckAsync([directory], (folder, token) => RefreshDirectoryAsync(folder, token, counts), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2706,7 +2765,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <see cref="FolderCheck.NotFound"/> when the server has no such folder
     /// any more: the run then lists the folder above, which removes it here.
     /// </summary>
-    private async Task<FolderCheck> RefreshDirectoryAsync(string directory, CancellationToken cancellationToken)
+    /// <param name="counts">False for a "sync now" (see <see cref="ListNewRemoteEntriesAsync"/>).</param>
+    private async Task<FolderCheck> RefreshDirectoryAsync(string directory, CancellationToken cancellationToken, bool counts = true)
     {
         if (!Directory.Exists(LocalPathOf(directory)))
         {
@@ -2721,7 +2781,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Only a drive that is stopping has none any more.
             var server = _server ?? throw new OperationCanceledException(cancellationToken);
             entries = await server.RunAsync(
-                token => ListNewRemoteEntriesAsync(directory, token),
+                token => ListNewRemoteEntriesAsync(directory, token, counts: counts),
                 SyncRootConnection.BackgroundListingLimit,
                 $"the listing of '{directory}'",
                 cancellationToken).ConfigureAwait(false);
@@ -2740,8 +2800,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // last listed (which can be a while ago: see
             // FolderPollSchedule): the run lists that one now, and its
             // listing removes this folder here. Said as a problem only
-            // if the folder above still lists it.
-            if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
+            // if the folder above still lists it. A "sync now" leaves saying
+            // so to the folder's own turn: it looks beside the runs, and its
+            // look and theirs can both come before that of the folder above.
+            if (directory.Length > 0 && IsNotFound(ex) && (!counts || _notFound.Add(directory)))
             {
                 _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
                 return FolderCheck.NotFound;

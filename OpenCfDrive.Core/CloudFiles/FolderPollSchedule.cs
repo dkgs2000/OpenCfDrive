@@ -233,8 +233,9 @@ public sealed class FolderPollSchedule
     /// The folder could not be listed: it is tried again after one interval,
     /// then after twice as long each time, up to <see cref="MaxInterval"/>, as
     /// Nextcloud does with what fails. Left due, a few that always fail would
-    /// be all that <see cref="LongestDue"/> ever takes. How long it waits once
-    /// it can be listed again stays.
+    /// be all that <see cref="LongestDue"/> ever takes. A look before its turn
+    /// (the user asked, or a window shows it) does not put that turn off. How
+    /// long it waits once it can be listed again stays.
     /// </summary>
     private void Failed(string directory)
     {
@@ -242,10 +243,12 @@ public sealed class FolderPollSchedule
         {
             var now = _time.GetUtcNow();
             var last = _entries.GetValueOrDefault(directory) ?? new Entry(string.Empty, Interval, now, now);
+            var hadItsTurn = last.Next <= now + Interval / 2;
             var wait = last.Failing is not { } failing ? Interval
-                : last.Next <= now + Interval / 2 ? Doubled(failing)
+                : hadItsTurn ? Doubled(failing)
                 : failing;
-            _entries[directory] = last with { LookedAt = now, Next = now + Spread(wait), Failing = wait };
+            var next = now + Spread(wait);
+            _entries[directory] = last with { LookedAt = now, Next = hadItsTurn || next < last.Next ? next : last.Next, Failing = wait };
         }
     }
 
@@ -286,7 +289,7 @@ public sealed class FolderPollSchedule
         }
     }
 
-    /// <summary>Every folder is due ("sync now", back online). How long each had waited stays.</summary>
+    /// <summary>Every folder is due (back online). How long each had waited stays.</summary>
     public void MakeAllDue()
     {
         lock (_gate)
@@ -317,6 +320,15 @@ public sealed class FolderPollSchedule
         lock (_gate)
         {
             return _entries.TryGetValue(directory, out var entry) ? entry.Wait : null;
+        }
+    }
+
+    /// <summary>When the folder's next turn is; null if never listed. For tests.</summary>
+    internal DateTimeOffset? NextTurnOf(string directory)
+    {
+        lock (_gate)
+        {
+            return _entries.TryGetValue(directory, out var entry) ? entry.Next : null;
         }
     }
 

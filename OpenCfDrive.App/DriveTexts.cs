@@ -33,7 +33,7 @@ internal static class DriveTexts
 
         if (drive.Checking)
         {
-            return TrayApp.CheckingText;
+            return Checking(drive);
         }
 
         var (health, headline, detail) = latest.Summary;
@@ -42,6 +42,9 @@ internal static class DriveTexts
                 ? $"{headline}: {char.ToLowerInvariant(detail[0])}{detail[1..].TrimEnd('.')}"
             : headline;
     }
+
+    /// <summary>"Checking the server (43%)": what a drive says while a "Sync now" is under way.</summary>
+    public static string Checking(IDrive drive) => drive.Checked is { } percent ? $"Checking the server ({percent}%)" : TrayApp.CheckingText;
 
     /// <summary>
     /// The icon's tooltip. With one drive, its headline and, while it syncs,

@@ -107,8 +107,11 @@ internal sealed class TamperingServer : IDisposable
     /// <summary>How often a file or folder was asked for while the server was down (a folder's path ends in '/').</summary>
     public int LookupsWhileDown(string path) => _lookupsWhileDown.Count(p => p == path);
 
-    /// <summary>The folder ("/docs/") that the server does not list: 403 Forbidden; null for none.</summary>
+    /// <summary>The folder ("/docs/") that the server does not list, with <see cref="RefusesListingWith"/>; null for none.</summary>
     public string? RefusesListingOf { get; set; }
+
+    /// <summary>403 Forbidden, or another status: 404 is a folder that is gone, which the one above still lists.</summary>
+    public int RefusesListingWith { get; set; } = 403;
 
     /// <summary>Requests of this kind (MOVE, DELETE) are refused, with <see cref="RefusalStatus"/>; null for none.</summary>
     public string? Refuses { get; set; }
@@ -368,8 +371,7 @@ internal sealed class TamperingServer : IDisposable
 
             if (request.HttpMethod == "PROPFIND" && request.Headers["Depth"] == "1" && path == RefusesListingOf)
             {
-                context.Response.StatusCode = 403;
-                context.Response.StatusDescription = "Forbidden";
+                context.Response.StatusCode = RefusesListingWith;
                 context.Response.Close();
                 return;
             }

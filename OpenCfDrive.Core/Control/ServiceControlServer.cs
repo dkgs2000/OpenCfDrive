@@ -12,14 +12,13 @@ public sealed class ServiceControlServer : IAsyncDisposable
 {
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>How long a sync request may take before it is answered anyway.</summary>
-    internal static readonly TimeSpan SyncTimeout = TimeSpan.FromMinutes(5);
 
     private readonly string _pipeName;
     private readonly Func<ServiceStatus> _getStatus;
     private readonly Action _requestStop;
     private readonly Action<string>? _log;
-    private readonly Func<Task>? _syncNow;
+    private readonly Func<CancellationToken, Task>? _checkNow;
+    private readonly Func<CancellationToken, Task>? _syncNow;
     private readonly Func<Task>? _scheduledSync;
     private readonly Func<ServicePulse>? _pulse;
     private readonly Func<CancellationToken, Task<TransferList>>? _transfers;
@@ -27,7 +26,8 @@ public sealed class ServiceControlServer : IAsyncDisposable
     private readonly CancellationTokenSource _stopping = new();
     private Task? _loop;
 
-    /// <param name="syncNow">A sync run with the server; the request is answered when it has finished.</param>
+    /// <param name="checkNow">A "sync now"; answered when every folder was looked at, and cancelled when the one who asked leaves before.</param>
+    /// <param name="syncNow">The same, until what was changed here is sent too.</param>
     /// <param name="pulse">What a watching app is sent, at once and after each <see cref="NotifyChanged"/>.</param>
     /// <param name="scheduledSync">A sync run as the interval starts one; answered when it has finished.</param>
     /// <param name="transfers">The files on their way and lately sent or downloaded.</param>
@@ -36,7 +36,8 @@ public sealed class ServiceControlServer : IAsyncDisposable
         Func<ServiceStatus> getStatus,
         Action requestStop,
         Action<string>? log = null,
-        Func<Task>? syncNow = null,
+        Func<CancellationToken, Task>? checkNow = null,
+        Func<CancellationToken, Task>? syncNow = null,
         Func<ServicePulse>? pulse = null,
         Func<Task>? scheduledSync = null,
         Func<CancellationToken, Task<TransferList>>? transfers = null)
@@ -45,6 +46,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
         _getStatus = getStatus;
         _requestStop = requestStop;
         _log = log;
+        _checkNow = checkNow;
         _syncNow = syncNow;
         _scheduledSync = scheduledSync;
         _pulse = pulse;
@@ -101,10 +103,11 @@ public sealed class ServiceControlServer : IAsyncDisposable
         }
     }
 
-    /// <summary>The sync run a request asks for, or null for any other request.</summary>
-    private Func<Task>? SyncFor(string? request) =>
-        string.Equals(request, ServiceControl.SyncRequest, StringComparison.OrdinalIgnoreCase) ? _syncNow
-        : string.Equals(request, ServiceControl.ScheduledSyncRequest, StringComparison.OrdinalIgnoreCase) ? _scheduledSync
+    /// <summary>The sync a request asks for, or null for any other request.</summary>
+    private Func<CancellationToken, Task>? SyncFor(string? request) =>
+        string.Equals(request, ServiceControl.CheckRequest, StringComparison.OrdinalIgnoreCase) ? _checkNow
+        : string.Equals(request, ServiceControl.SyncRequest, StringComparison.OrdinalIgnoreCase) ? _syncNow
+        : string.Equals(request, ServiceControl.ScheduledSyncRequest, StringComparison.OrdinalIgnoreCase) && _scheduledSync is { } scheduled ? _ => scheduled()
         : null;
 
     private async Task HandleAsync(NamedPipeServerStream pipe)
@@ -139,10 +142,22 @@ public sealed class ServiceControlServer : IAsyncDisposable
             }
             else if (SyncFor(request) is { } sync)
             {
-                // Answered once the run has finished, so the client can wait on it.
-                var run = sync();
-                var finished = await Task.WhenAny(run, Task.Delay(SyncTimeout, _stopping.Token)).ConfigureAwait(false) == run;
-                answer = finished && run.IsCompletedSuccessfully ? """{"synced":true}""" : """{"synced":false}""";
+                // Answered once it has finished, however long that takes, so
+                // the client can wait on it. One that leaves before wants it
+                // no more: it sends nothing else, so the read ends only then.
+                using var left = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+                using var answered = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+                var run = sync(left.Token);
+                var gone = reader.ReadLineAsync(answered.Token).AsTask();
+                if (await Task.WhenAny(run, gone).ConfigureAwait(false) == gone)
+                {
+                    await left.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                await answered.CancelAsync().ConfigureAwait(false);
+                await ((Task)gone).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                answer = run.IsCompletedSuccessfully ? """{"synced":true}""" : """{"synced":false}""";
             }
             else
             {

@@ -163,7 +163,7 @@ The invariants below spell out how.
   the background sync (`SyncScheduler`, copied from Nextcloud's sync runs): one
   run at start, one every 30 s (Nextcloud's `remotePollInterval`;
   `OPENCFDRIVE_REMOTE_POLL_SECONDS` overrides it), one right after the server
-  is back, and one on the service's `sync` control request. A run first sends
+  is back, and one on "sync now" (below). A run first sends
   the deletes and renames kept from an offline spell, then lists the listed
   folders (the platform keeps that state on disk) one at a time, parents
   first, never recursively. Not all of them at every run. Nextcloud asks its
@@ -180,24 +180,47 @@ The invariants below spell out how.
   waits one interval again. "The same" is a fingerprint of the listing: each
   item's name, kind, size, time and hash, but not a folder's own time, which
   rclone reports as the time of the listing on remotes that keep none. The
-  top folder is listed at every run. The `sync` request and coming back
-  online list every folder; a restart does too (the waits are kept in
+  top folder is listed at every run. Coming back
+  online makes it every folder's turn; a restart does too (the waits are kept in
   memory). A folder the server answers "not found" for was deleted or renamed
   there, or a folder above it was, and those above may not be due for a
   while: they are listed at once, nearest first, until one is found, and its
   listing removes what is gone. Of the folders that hold nothing local a run
   lists the ten that have been due the longest (`OnlineOnlyPerRun`): there can
-  be thousands, and they are listed one at a time. The `sync` request lists
-  them all. What is changed here meanwhile is sent by the next run, so a run
-  that has listed such folders for 5 s stops as soon as another one waits, and
-  the `sync` request goes on in the next; asked again before it is through, it
-  goes on with those it had not come to. A folder the server answers with an
+  be thousands, and they are listed one at a time. What is changed here
+  meanwhile is sent by the next run, so a run that has listed such folders for
+  5 s stops as soon as another one waits. A folder the server answers with an
   error is tried again after one interval, then after twice as long each time,
   up to the same 30 min: otherwise ten that always fail would be all that a run
   takes. For the same reason one whose listing had the drive go offline comes
   after all others once it is back.
   Folders never opened are not listed until they
   are. The client never relies on server notifications.
+- **"Sync now" is a task of its own, beside the runs** (`CheckNowAsync`). It has
+  a run send the local changes, and lists every listed folder once, one at a
+  time, in between the run's steps and beside its uploads, as the looks at
+  folders a window shows do.
+  - It is no folder's turn: when each is next listed, and how long it waits,
+    stay as they are. It was every folder's turn once, and as a turn that finds
+    nothing new doubles the wait, the more often it was asked for, the less
+    often quiet folders were listed. There are two exceptions, both for what
+    has to be tried again after one interval: a folder that could not be listed
+    (one that fails again keeps the turn it has), and one where a changed or
+    deleted file was found, which may be open in a program.
+  - A folder the server no longer has is removed by the listing of the one above
+    it. That it is still there after that is said as a problem by the run alone:
+    a run's look and this one can both come before that listing.
+  - It has no time limit. Each listing has (5 min), and without an answer from
+    the server the drive goes offline, which ends it.
+  - The app asks for it with `check`, which is answered once all folders were
+    looked at; an upload can go on for hours after that. Closing the connection
+    cancels it, between two folders: what a listing found is in the store before
+    it is on disk. So there is never one that nobody waits for. `sync`, for
+    scripts and tests, is answered once the local changes are sent too.
+  - A folder renamed or deleted here, or in such a one, is not known to the
+    server by that name until a run has sent it, and is looked at after that.
+  - One at a time: another one waits, and then lists every folder itself, as the
+    first may be past what has changed since.
 - **A folder once listed is never given on-demand population again.** Versions
   up to 0.7.4 did that to online-only folders, to have Windows ask for them when
   they were next opened. Such a folder has its contents on disk but counts as
@@ -1456,7 +1479,12 @@ The engine counts what it is doing (`CloudSyncEngine.Activity`, a
   own, as nothing made on this PC is unsent for it, which is what the app warns
   of before a drive is removed;
 - the conflicts not settled yet (see
-  [Detecting conflicts](#detecting-conflicts)).
+  [Detecting conflicts](#detecting-conflicts));
+- how far a "sync now" is (`Checked`): the folders it has looked at, of all
+  opened here. Folders and not time, as nobody knows before how long each
+  takes. The app shows it only for one the user asked it for
+  (`IDrive.Progress`, which the start's percentage shares with it), and draws
+  both with `DriveBar`.
 
 It raises `ActivityChanged` at each change.
 

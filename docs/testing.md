@@ -361,7 +361,10 @@ drive, after which the server is expected to match:
   the drive was unregistered, no new file replaces one that is only online
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
-  lists it and brings the change (S36)
+  lists it and brings the change (S36). `FolderDeleteContractTests` has the rest
+  on a real drive: it says how far it is, leaves when each folder has its turn
+  as it is, sends what is saved meanwhile, is not held up by an upload, and ends
+  between two folders when it is cancelled. `DriveTests` has the app's side
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one

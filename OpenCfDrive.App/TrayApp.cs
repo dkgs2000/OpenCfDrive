@@ -146,6 +146,9 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
     /// <summary>What it says instead while the service looks at the server.</summary>
     public const string CheckingText = "Checking the server...";
 
+    /// <summary>What ends it, where it says so by itself (the window's button stands beside the bar).</summary>
+    public const string CancelCheckText = "Cancel checking the server";
+
     public Version CurrentVersion => Updates.Current;
 
     public UpdateStatus UpdateStatus => Updates.Status;
@@ -220,9 +223,15 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
             _flyout!.ShowDrive(drive);
         }
 
+        // The window reads the whole status every two seconds while it is
+        // open; only how far a "Sync now" is follows at once.
         if (!pulse)
         {
             _window?.ShowDrive(drive);
+        }
+        else if (drive.Checking)
+        {
+            _window?.ShowCheck(drive);
         }
     }
 

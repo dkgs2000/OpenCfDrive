@@ -7,8 +7,8 @@ namespace OpenCfDrive.Core.Control;
 
 /// <summary>
 /// How the app reaches a running service: a named pipe per drive that only
-/// the same user can open. A request is one line ("status", "stop", "sync",
-/// "sync-scheduled"),
+/// the same user can open. A request is one line ("status", "stop", "check",
+/// "sync", "sync-scheduled"),
 /// the answer one line of JSON; "watch" is answered with a line at every
 /// change, as long as the connection stays open.
 /// </summary>
@@ -17,12 +17,20 @@ public static class ServiceControl
     public const string StatusRequest = "status";
     public const string StopRequest = "stop";
 
-    /// <summary>Look at the server now; answered once that sync run has finished.</summary>
+    /// <summary>
+    /// "Sync now": send what was changed here, and look at every opened folder
+    /// on the server; answered once all were looked at, however long that
+    /// takes. What is still being sent then goes on. The looking ends when the
+    /// one who asked leaves.
+    /// </summary>
+    public const string CheckRequest = "check";
+
+    /// <summary>The same, answered once what was changed here is sent too. For scripts and tests.</summary>
     public const string SyncRequest = "sync";
 
     /// <summary>
     /// A sync run as the interval starts one: only the folders that are due
-    /// are asked about (see FolderPollSchedule), where "sync" asks about all.
+    /// are asked about (see FolderPollSchedule), where "check" asks about all.
     /// For scripts and tests; answered once the run has finished.
     /// </summary>
     public const string ScheduledSyncRequest = "sync-scheduled";
@@ -34,18 +42,10 @@ public static class ServiceControl
     public const string WatchRequest = "watch";
 
     /// <summary>
-    /// How long to give <see cref="RequestSyncAsync"/>: a little more than the
-    /// service lets a sync run take before it answers anyway, so that its own
-    /// answer comes first.
+    /// How long a request whose answer may take any time waits for the service
+    /// to take its connection. A running service takes it at once.
     /// </summary>
-    public static readonly TimeSpan SyncRequestTimeout = ServiceControlServer.SyncTimeout + TimeSpan.FromSeconds(15);
-
-    /// <summary>
-    /// How long a sync request waits for the service to take its connection.
-    /// A running service takes it at once, so no service is known long before
-    /// the time a sync run is given.
-    /// </summary>
-    private static readonly TimeSpan SyncConnectTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
 
     internal static readonly JsonSerializerOptions Json = new()
     {
@@ -126,18 +126,16 @@ public static class ServiceControl
         await SendAsync(PipeName(syncRoot), StopRequest, timeout, cancellationToken).ConfigureAwait(false) is not null;
 
     /// <summary>
-    /// Asks the service to look at the server now, and waits for that sync
-    /// run; true once it has finished. False when no service answers, the run
-    /// failed, the service stopped meanwhile, or the run took longer than
-    /// <paramref name="timeout"/> (within <see cref="SyncRequestTimeout"/>
-    /// the service answers either way). A run that finished says nothing
-    /// about the server: a drive that could not reach it is offline, as its
-    /// status says.
+    /// Asks for a "sync now" (<see cref="CheckRequest"/>), and waits for it,
+    /// however long it takes; true once every folder was looked at. False when
+    /// no service answers, it failed, or the service stopped meanwhile. One
+    /// that finished says nothing about the server: a drive that could not
+    /// reach it is offline, as its status says.
     /// </summary>
-    public static async Task<bool> RequestSyncAsync(
-        string syncRoot, TimeSpan timeout, CancellationToken cancellationToken = default)
+    /// <param name="cancellationToken">Ends the looking, in the service too.</param>
+    public static async Task<bool> RequestCheckAsync(string syncRoot, CancellationToken cancellationToken = default)
     {
-        var answer = await SendAsync(PipeName(syncRoot), SyncRequest, timeout, cancellationToken, SyncConnectTimeout).ConfigureAwait(false);
+        var answer = await SendAsync(PipeName(syncRoot), CheckRequest, Timeout.InfiniteTimeSpan, cancellationToken, ConnectTimeout).ConfigureAwait(false);
         if (answer is null)
         {
             return false;
@@ -240,11 +238,7 @@ public static class ServiceControl
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or TimeoutException or UnauthorizedAccessException)
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             return null;
         }
     }

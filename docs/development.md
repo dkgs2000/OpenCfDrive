@@ -170,7 +170,7 @@ go over a newer version on the server.
 
 The app asks the running service for its status through a named pipe,
 `opencfdrive-<hash>` (the same hash as the database), which only the same user
-can open. A request is one line, such as `status`, `stop` or `sync`, and the
+can open. A request is one line, such as `status`, `stop` or `check`, and the
 answer is one line of JSON.
 
 ## Project layout

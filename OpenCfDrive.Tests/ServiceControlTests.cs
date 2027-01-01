@@ -103,6 +103,7 @@ public sealed class ServiceControlTests
     }
 
     [Theory]
+    [InlineData(ServiceControl.CheckRequest, "check")]
     [InlineData(ServiceControl.SyncRequest, "now")]
     [InlineData(ServiceControl.ScheduledSyncRequest, "scheduled")]
     public async Task ASyncRequest_RunsItsKindOfSyncRun_AndIsAnsweredWhenThatHasFinished(string request, string expected)
@@ -120,7 +121,8 @@ public sealed class ServiceControlTests
 
         await using var server = new ServiceControlServer(
             ServiceControl.PipeName(root), () => SampleStatus(root), () => { },
-            syncNow: () => Run("now"),
+            checkNow: _ => Run("check"),
+            syncNow: _ => Run("now"),
             scheduledSync: () => Run("scheduled"));
         server.Start();
 
@@ -160,22 +162,21 @@ public sealed class ServiceControlTests
     }
 
     [Fact]
-    public async Task RequestSync_IsAnsweredOnceTheRunHasFinished()
+    public async Task RequestCheck_IsAnsweredOnceItHasFinished()
     {
         var root = UniqueRoot();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var server = new ServiceControlServer(
             ServiceControl.PipeName(root), () => SampleStatus(root), () => { },
-            syncNow: () =>
+            checkNow: _ =>
             {
                 started.TrySetResult();
                 return finish.Task;
             });
         server.Start();
 
-        // Given as long as the app gives it: only the run's end answers it here.
-        var synced = ServiceControl.RequestSyncAsync(root, ServiceControl.SyncRequestTimeout);
+        var synced = ServiceControl.RequestCheckAsync(root);
         await started.Task.WaitAsync(Timeout);
         Assert.False(synced.IsCompleted);
 
@@ -183,33 +184,62 @@ public sealed class ServiceControlTests
         Assert.True(await synced.WaitAsync(Timeout));
     }
 
+    /// <summary>Whoever asked for it cancels it by leaving; the service goes on, and takes the next one.</summary>
     [Fact]
-    public async Task RequestSync_OfARunThatFails_ReturnsFalse()
+    public async Task ACancelledCheck_IsCancelledInTheService()
+    {
+        var root = UniqueRoot();
+        var checks = System.Threading.Channels.Channel.CreateUnbounded<CancellationToken>();
+        await using var server = new ServiceControlServer(
+            ServiceControl.PipeName(root), () => SampleStatus(root), () => { },
+            checkNow: cancellationToken =>
+            {
+                checks.Writer.TryWrite(cancellationToken);
+                return Task.Delay(System.Threading.Timeout.Infinite, cancellationToken);
+            });
+        server.Start();
+        for (var time = 0; time < 2; time++)
+        {
+            using var cancel = new CancellationTokenSource();
+            var check = ServiceControl.RequestCheckAsync(root, cancel.Token);
+            var inTheService = await checks.Reader.ReadAsync().AsTask().WaitAsync(Timeout);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var told = inTheService.Register(cancelled.SetResult);
+            Assert.False(inTheService.IsCancellationRequested);
+
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check.WaitAsync(Timeout));
+            await cancelled.Task.WaitAsync(Timeout);
+        }
+    }
+
+    [Fact]
+    public async Task RequestCheck_OfOneThatFails_ReturnsFalse()
     {
         var root = UniqueRoot();
         await using var server = new ServiceControlServer(
             ServiceControl.PipeName(root), () => SampleStatus(root), () => { },
-            syncNow: () => Task.FromException(new IOException("The run failed.")));
+            checkNow: _ => Task.FromException(new IOException("The run failed.")));
         server.Start();
 
-        Assert.False(await ServiceControl.RequestSyncAsync(root, ServiceControl.SyncRequestTimeout).WaitAsync(Timeout));
+        Assert.False(await ServiceControl.RequestCheckAsync(root).WaitAsync(Timeout));
     }
 
     [Fact]
-    public async Task RequestSync_ReturnsFalse_WhenTheServiceStopsMeanwhile()
+    public async Task RequestCheck_ReturnsFalse_WhenTheServiceStopsMeanwhile()
     {
         var root = UniqueRoot();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var never = new TaskCompletionSource();
         var server = new ServiceControlServer(
             ServiceControl.PipeName(root), () => SampleStatus(root), () => { },
-            syncNow: () =>
+            checkNow: _ =>
             {
                 started.TrySetResult();
                 return never.Task;
             });
         server.Start();
-        var synced = ServiceControl.RequestSyncAsync(root, ServiceControl.SyncRequestTimeout);
+        var synced = ServiceControl.RequestCheckAsync(root);
         await started.Task.WaitAsync(Timeout);
 
         await server.DisposeAsync();
@@ -218,26 +248,20 @@ public sealed class ServiceControlTests
     }
 
     [Fact]
-    public async Task RequestSync_OfAServiceThatDoesNotKnowIt_ReturnsFalse()
+    public async Task RequestCheck_OfAServiceThatDoesNotKnowIt_ReturnsFalse()
     {
         var root = UniqueRoot();
         await using var server = new ServiceControlServer(ServiceControl.PipeName(root), () => SampleStatus(root), () => { });
         server.Start();
 
-        Assert.False(await ServiceControl.RequestSyncAsync(root, ServiceControl.SyncRequestTimeout).WaitAsync(Timeout));
-    }
-
-    [Fact]
-    public async Task RequestSync_WithoutAService_ReturnsFalse()
-    {
-        Assert.False(await ServiceControl.RequestSyncAsync(UniqueRoot(), TimeSpan.FromMilliseconds(300)).WaitAsync(Timeout));
+        Assert.False(await ServiceControl.RequestCheckAsync(root).WaitAsync(Timeout));
     }
 
     [Fact]
     public async Task ARequestWhoseAnswerMayTakeLong_StillLearnsSoonThatNoServiceIsThere()
     {
         var answer = ServiceControl.SendAsync(
-            ServiceControl.PipeName(UniqueRoot()), ServiceControl.SyncRequest, ServiceControl.SyncRequestTimeout, CancellationToken.None,
+            ServiceControl.PipeName(UniqueRoot()), ServiceControl.CheckRequest, System.Threading.Timeout.InfiniteTimeSpan, CancellationToken.None,
             connectTimeout: TimeSpan.FromMilliseconds(300));
 
         Assert.Null(await answer.WaitAsync(Timeout));

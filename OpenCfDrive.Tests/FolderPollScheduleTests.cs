@@ -455,7 +455,7 @@ public sealed class FolderPollScheduleTests
     }
 
     [Fact]
-    public async Task SyncNow_ListsEveryFolder()
+    public async Task BackOnline_EveryFolderIsListed()
     {
         var schedule = NewSchedule();
         var server = new CountingServer(schedule, "", "a", "a/b");
@@ -560,6 +560,29 @@ public sealed class FolderPollScheduleTests
         server.Asked.Clear();
         await RunAfterAsync(server, Interval);
         Assert.Contains("a", server.Asked);
+    }
+
+    /// <summary>However often the user has it looked at in between, a folder that fails has its next turn when it would have had it.</summary>
+    [Fact]
+    public async Task AFolderThatFails_KeepsItsTurn_WhenItIsLookedAtBefore()
+    {
+        var schedule = NewSchedule();
+        Task Fail() => schedule.CheckAsync(["a"], (_, _) => Task.FromResult(FolderCheck.Failed));
+        for (var i = 0; i < 4; i++)
+        {
+            await Fail();
+            _clock.Advance(schedule.NextTurnOf("a")!.Value - _clock.GetUtcNow());
+        }
+
+        await Fail();
+        var turn = schedule.NextTurnOf("a");
+        for (var i = 0; i < 5; i++)
+        {
+            _clock.Advance(Interval);
+            await Fail();
+        }
+
+        Assert.Equal(turn, schedule.NextTurnOf("a"));
     }
 
     /// <summary>A run takes only a few of the folders that hold nothing local: ones that always fail must not be all it takes.</summary>
