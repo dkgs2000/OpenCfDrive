@@ -1,11 +1,11 @@
 namespace OpenCfDrive.App;
 
-/// <summary>How far a drive's start is (<see cref="DriveSnapshot.Started"/>): a thin bar, filled from the left.</summary>
-internal sealed class StartBar : Control
+/// <summary>How far a drive's start or its "Sync now" is (<see cref="IDrive.Progress"/>): a thin bar, filled from the left.</summary>
+internal sealed class DriveBar : Control
 {
     private int? _percent;
 
-    public StartBar()
+    public DriveBar()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         SetStyle(ControlStyles.Selectable, false);

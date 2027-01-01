@@ -220,9 +220,15 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp, IDriveHost
             _flyout!.ShowDrive(drive);
         }
 
+        // The window reads the whole status every two seconds while it is
+        // open; only how far a "Sync now" is follows at once.
         if (!pulse)
         {
             _window?.ShowDrive(drive);
+        }
+        else if (drive.Checking)
+        {
+            _window?.ShowCheck(drive);
         }
     }
 

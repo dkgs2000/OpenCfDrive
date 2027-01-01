@@ -361,7 +361,8 @@ drive, after which the server is expected to match:
   the drive was unregistered, no new file replaces one that is only online
 - a scheduled sync run does not list again a folder holding a downloaded file
   whose listing did not change, and a server change there waits; "sync now"
-  lists it and brings the change (S36)
+  lists it and brings the change (S36), and says how far it is
+  (`SyncNowProgressTests`, and `FolderDeleteContractTests` on a real drive)
 - Explorer item states cover waiting to upload (cleared after a successful
   upload), conflict copy (kept after it is uploaded), and a failed sync. A file
   that only came from the server never gets one

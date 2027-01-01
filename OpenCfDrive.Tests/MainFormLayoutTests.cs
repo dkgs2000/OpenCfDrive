@@ -193,13 +193,13 @@ public sealed partial class MainFormLayoutTests
             form.ShowDrive(app.Drives[0]);
             form.Show();
             Application.DoEvents();
-            var button = Descendants(form).OfType<Button>().Single(b => b.Text is "Sync now" or "Checking the server...");
+            var button = Descendants(form).OfType<Button>().Single(b => b.Text is "Sync now" || b.Text.StartsWith("Checking the server", StringComparison.Ordinal));
             return (button.Visible, button.Enabled, button.Text);
         }
 
         Assert.Equal((true, true, "Sync now"), SyncNow(Samples.App("up to date")));
         Assert.Equal((true, true, "Sync now"), SyncNow(Samples.App("offline")));
-        Assert.Equal((true, false, "Checking the server..."), SyncNow(Samples.App("checking the server")));
+        Assert.Equal((true, false, "Checking the server (43%)"), SyncNow(Samples.App("checking the server")));
         Assert.False(SyncNow(Samples.App("not set up")).Shown);
         Assert.False(SyncNow(Samples.App("rclone not found")).Shown);
 
@@ -221,15 +221,69 @@ public sealed partial class MainFormLayoutTests
         form.Show();
         Application.DoEvents();
 
-        var bar = Descendants(form).OfType<StartBar>().Single();
+        var bar = Descendants(form).OfType<DriveBar>().Single();
         Assert.True(Shown(bar));
-        Assert.Equal((43, bar.LogicalToDeviceUnits(StartBar.Thickness)), (bar.Percent, bar.Height));
+        Assert.Equal((43, bar.LogicalToDeviceUnits(DriveBar.Thickness)), (bar.Percent, bar.Height));
         Assert.Contains(Descendants(form).OfType<Label>(), label => Shown(label) && label.Text == "Starting (43%)");
 
         app.Fakes[0].Latest = Samples.App("up to date").Latest;
         form.ShowDrive(app.Drives[0]);
         Application.DoEvents();
         Assert.False(bar.Visible);
+    });
+
+    /// <summary>
+    /// A "Sync now" has the same bar, with the percentage, on the Status page,
+    /// in the list of drives and in the window at the icon. They follow what
+    /// the service says at once.
+    /// </summary>
+    [Fact]
+    public void ASyncNow_ShowsHowFarItIs() => Sta.Run(() =>
+    {
+        var app = Samples.App("checking the server");
+        var (drive, running) = (app.Fakes[0], app.Latest!);
+        DriveSnapshot Now(ServiceState state, int? percent) =>
+            running with { Status = running.Status! with { State = state, Activity = new SyncActivity(Checked: percent) } };
+
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowDrive(drive);
+        form.Show();
+        using var flyout = new TrayFlyout(app);
+        Application.DoEvents();
+
+        var bar = Descendants(form).OfType<DriveBar>().Single();
+        var button = Descendants(form).OfType<Button>().Single(b => b.Text == "Checking the server (43%)");
+        var row = Descendants(form).OfType<DriveRow>().Single();
+        (int? Bar, string Button, string Row) Shows() => (Shown(bar) ? bar.Percent : null, button.Text, row.Line);
+        Assert.Equal((43, "Checking the server (43%)", "Checking (43%)"), Shows());
+
+        app.Now(Now(ServiceState.Syncing, 60), changed =>
+        {
+            form.ShowCheck(changed);
+            flyout.ShowDrive(changed);
+        });
+        Assert.Equal((60, "Checking the server (60%)", "Checking (60%)"), Shows());
+        Assert.EndsWith("Checking the server (60%)", flyout.AccessibleName, StringComparison.Ordinal);
+        Assert.Equal("Checking the server (60%)", DriveTexts.State(drive));
+
+        // Offline it only tries the server again; a service from before does not say how far it is.
+        foreach (var unknown in new[] { Now(ServiceState.Offline, 0), Now(ServiceState.Syncing, null) })
+        {
+            app.Now(unknown, form.ShowDrive);
+            Assert.Equal((null, "Checking the server...", "box:"), Shows());
+        }
+
+        // Stopped meanwhile: the window says that.
+        app.Now(Now(ServiceState.Syncing, 60), form.ShowDrive);
+        drive.Doing = "Stopping";
+        form.ShowDrive(drive);
+        Assert.Equal((null, "box:"), (Shows().Bar, Shows().Row));
+
+        // Over, or one that a script asked for: not the user's.
+        (drive.Doing, drive.Checking) = (null, false);
+        form.ShowDrive(drive);
+        Assert.Equal((null, "Sync now", "box:"), Shows());
     });
 
     /// <summary>
@@ -1566,7 +1620,7 @@ public sealed partial class MainFormLayoutTests
         [
             "not set up", "up to date", "syncing", "offline", "rclone not found", "own rclone", "update ready", "long names",
             "checking the server", "rclone stopped", "files not synced", "conflicts", "files not synced and conflicts",
-            "two drives", "five drives", "starting", "one of two starting",
+            "two drives", "five drives", "starting", "one of two starting", "one of two checking the server",
         ];
 
         private const string Root = @"C:\Users\someone\OpenCfDrive";
@@ -1575,6 +1629,7 @@ public sealed partial class MainFormLayoutTests
         {
             "two drives" => Several(("up to date", "Work"), ("syncing", "Photos")),
             "one of two starting" => Several(("up to date", "Work"), ("starting", "Photos")),
+            "one of two checking the server" => Several(("up to date", "Work"), ("checking the server", "Photos")),
             "five drives" => Several(
                 ("up to date", "Work"), ("syncing", "Photos"), ("offline", "Backup of the old computer in the attic, from before the move"),
                 ("rclone stopped", "Music"), ("files not synced", "Archive")),
@@ -1610,7 +1665,10 @@ public sealed partial class MainFormLayoutTests
                 },
                 Status = latest.Status is { } status ? status with { SyncRoot = folder, Remote = remote! } : null,
                 RemoteInfo = latest.RemoteInfo is { } info ? info with { Remote = SyncStatePaths.NormalizeRemote(remote!) } : null,
-            });
+            })
+            {
+                Checking = IsChecked(state),
+            };
         }
 
         private static FakeApp One(string state)
@@ -1659,7 +1717,8 @@ public sealed partial class MainFormLayoutTests
                 "syncing" => new SyncActivity(Sending: 3, Downloading: 1),
                 "offline" => new SyncActivity(Waiting: 2),
                 "starting" => new SyncActivity(Looking: true, Looked: 43),
-                "up to date" or "update ready" or "long names" or "checking the server" => SyncActivity.None,
+                "checking the server" => new SyncActivity(Checked: 43),
+                "up to date" or "update ready" or "long names" => SyncActivity.None,
                 "files not synced" => new SyncActivity(Failing: 7),
                 "conflicts" => new SyncActivity(Conflicts: 2),
                 "files not synced and conflicts" => new SyncActivity(Failing: 7, Conflicts: 4),
@@ -1710,9 +1769,12 @@ public sealed partial class MainFormLayoutTests
                 Saved = saved,
                 UpdateStatus = update,
             };
-            app.Fakes[0].Checking = state == "checking the server"; // a "Sync now" under way
+            app.Fakes[0].Checking = IsChecked(state);
             return app;
         }
+
+        /// <summary>A "Sync now" is under way.</summary>
+        private static bool IsChecked(string state) => state == "checking the server";
 
         public static TransferList Transfers()
         {

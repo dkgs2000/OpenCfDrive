@@ -137,6 +137,13 @@ internal sealed record DriveSnapshot(
     };
 
     /// <summary>
+    /// How far a "Sync now" is with its look at the server, in percent; null
+    /// when none is under way, or the service does not say. Offline there is
+    /// nothing to look at: the service only tries the server again.
+    /// </summary>
+    public int? Checked => Status is { State: ServiceState.Syncing, Activity: { } activity } ? activity.Checked : null;
+
+    /// <summary>
     /// Nothing syncs, and that stays so until the user does something: only
     /// then is the drive's state worth a notification. A server that can't be
     /// reached answers again some time, and an rclone that stopped is started

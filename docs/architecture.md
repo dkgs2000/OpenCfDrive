@@ -1456,7 +1456,13 @@ The engine counts what it is doing (`CloudSyncEngine.Activity`, a
   own, as nothing made on this PC is unsent for it, which is what the app warns
   of before a drive is removed;
 - the conflicts not settled yet (see
-  [Detecting conflicts](#detecting-conflicts)).
+  [Detecting conflicts](#detecting-conflicts));
+- how far a "sync now" is (`Checked`, counted by `SyncNowProgress`): the folders
+  the runs have come to, of those that were due as the first one began its look
+  at the server. Folders and not time, as nobody knows before how long each
+  takes. The app shows it only for one the user asked it for
+  (`IDrive.Progress`, which the start's percentage shares with it), and draws
+  both with `DriveBar`.
 
 It raises `ActivityChanged` at each change.
 

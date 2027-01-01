@@ -47,7 +47,7 @@ internal sealed partial class MainForm : Form
     private readonly NavItem _troubleshootingNav = new("Troubleshooting", Theme.RepairGlyph);
     private readonly NavItem _generalNav = new("General", Theme.GeneralGlyph);
     private readonly NavItem _aboutNav = new("About", Theme.InfoGlyph);
-    private readonly DriveRows _drives = new(drive => Shortened(RemoteOf(drive))) { Dock = DockStyle.Top, BackColor = Theme.Page, Whole = RemoteOf };
+    private readonly DriveRows _drives = new(LineOf) { Dock = DockStyle.Top, BackColor = Theme.Page, Whole = RemoteOf };
     private readonly NavLine _belowDrives = new();
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, BackColor = Theme.Page };
 
@@ -432,6 +432,16 @@ internal sealed partial class MainForm : Form
         }
     }
 
+    /// <summary>Shows how far a drive's "Sync now" is, and no more: this comes often.</summary>
+    public void ShowCheck(IDrive drive)
+    {
+        _drives.Show(drive);
+        if (drive == Drive)
+        {
+            ShowProgress();
+        }
+    }
+
     private void ShowChosen()
     {
         UseWaitCursor = Drive.Doing is not null;
@@ -456,6 +466,9 @@ internal sealed partial class MainForm : Form
         _installUpdate.Enabled = _updateNow.Enabled = AllIdle;
         ShowRcloneButtons();
     }
+
+    /// <summary>What stands below a drive's name: its remote, or how far a "Sync now" is, in the few words there is room for.</summary>
+    private static string LineOf(IDrive drive) => drive.Checked is { } percent ? $"Checking ({percent}%)" : Shortened(RemoteOf(drive));
 
     private static string RemoteOf(IDrive drive) =>
         drive.Latest is { } latest && (latest.Settings.HasRemote || latest.Status is not null) ? latest.Remote

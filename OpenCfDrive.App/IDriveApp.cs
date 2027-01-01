@@ -25,6 +25,12 @@ internal interface IDrive
     /// <summary>A "Sync now" is under way: the service is looking at the server.</summary>
     bool Checking { get; }
 
+    /// <summary>How far that is, in percent; null when none is under way, or how far is not known.</summary>
+    int? Checked => Checking && Doing is null ? Latest?.Checked : null;
+
+    /// <summary>How far its start or a "Sync now" is, for a bar; null when neither is under way.</summary>
+    int? Progress => Latest?.Started ?? Checked;
+
     /// <summary>Nothing is under way, so something can be started.</summary>
     bool Idle => !Busy && Doing is null;
 

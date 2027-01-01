@@ -409,6 +409,31 @@ public sealed class FolderDeleteContractTests : IDisposable
         Assert.All(folders, folder => Assert.True(File.Exists(drive.PathOf($@"{folder}\b.txt")), folder));
     }
 
+    /// <summary>"Sync now" says how far it is, up to the last folder, and then no more; the runs the interval starts say nothing.</summary>
+    [SkippableFact]
+    public async Task SyncNow_SaysHowFarItIs()
+    {
+        var folders = Enumerable.Range(0, CloudSyncEngine.OnlineOnlyPerRun + 8).Select(i => $"f{i:00}").ToList();
+        Put([.. folders.Select(folder => $"{folder}/a.txt"), "downloaded/a.txt"]);
+        await using var drive = await StartAsync();
+        Cmd($"dir /s /b \"{drive.Root}\"");
+        Cmd($"type \"{drive.PathOf(@"downloaded\a.txt")}\"");
+
+        var said = new System.Collections.Concurrent.ConcurrentQueue<int?>();
+        drive.Engine.ActivityChanged += () => said.Enqueue(drive.Engine.Activity.Checked);
+        await drive.Engine.SyncNowAsync().WaitAsync(Timeout);
+
+        // The top folder and the others, each in its turn.
+        var all = folders.Count + 2;
+        var percents = said.TakeWhile(percent => percent is not null).Distinct().ToList();
+        Assert.Equal(Enumerable.Range(0, all + 1).Select(i => (int?)(i * 100 / all)), percents);
+        Assert.Null(drive.Engine.Activity.Checked);
+
+        said.Clear();
+        await drive.Engine.ScheduledSyncAsync().WaitAsync(Timeout);
+        Assert.All(said, Assert.Null);
+    }
+
     /// <summary>Deleted, made again on the server, opened and deleted again.</summary>
     [SkippableFact]
     public async Task AFolderThatCameBack_IsDeletedAgain()

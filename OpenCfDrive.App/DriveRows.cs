@@ -194,7 +194,7 @@ internal sealed class DriveRow : ChoiceItem
     private readonly bool _alone;
     private readonly GlyphButton? _settings;
     private DriveIndicator _indicator = DriveIndicator.NotSetUp;
-    private int? _started;
+    private int? _progress;
     private Bitmap? _picture;
     private Font? _bold;
 
@@ -248,8 +248,8 @@ internal sealed class DriveRow : ChoiceItem
         }
 
         var indicator = DriveTexts.IndicatorOf(Drive);
-        var started = Drive.Latest?.Started;
-        if ((Text, Line, _indicator, _started) == (Drive.Name, line, indicator, started))
+        var progress = Drive.Progress;
+        if ((Text, Line, _indicator, _progress) == (Drive.Name, line, indicator, progress))
         {
             return;
         }
@@ -261,7 +261,7 @@ internal sealed class DriveRow : ChoiceItem
             _picture = null;
         }
 
-        (Text, Line, _started) = (Drive.Name, line, started);
+        (Text, Line, _progress) = (Drive.Name, line, progress);
         Invalidate();
     }
 
@@ -302,10 +302,10 @@ internal sealed class DriveRow : ChoiceItem
         const TextFormatFlags Drawn = Flags | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
         TextRenderer.DrawText(g, Text, Bold, new Rectangle(area.Left, top, area.Width, name), Ink(SystemColors.ControlText), Drawn);
         TextRenderer.DrawText(g, Line, Font, new Rectangle(area.Left, top + name, area.Width, line), Ink(Theme.Subtle), Drawn);
-        if (_started is { } percent)
+        if (_progress is { } percent)
         {
-            var bar = LogicalToDeviceUnits(StartBar.Thickness);
-            StartBar.Draw(g, new Rectangle(area.Left, Height - bar - LogicalToDeviceUnits(2), area.Width, bar), percent, Ink(Theme.Accent), Back);
+            var bar = LogicalToDeviceUnits(DriveBar.Thickness);
+            DriveBar.Draw(g, new Rectangle(area.Left, Height - bar - LogicalToDeviceUnits(2), area.Width, bar), percent, Ink(Theme.Accent), Back);
         }
     }
 

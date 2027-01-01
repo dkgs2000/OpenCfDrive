@@ -80,6 +80,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>How many of them the runs have come to, ever: a run that adds none was stopped, or is offline.</summary>
     private volatile int _askedForSoFar;
 
+    /// <summary>How far a "sync now" is, for <see cref="Activity"/>.</summary>
+    private readonly SyncNowProgress _syncNowProgress;
+
     /// <summary>The items left out for their name that were logged (see <see cref="LeaveOutUnusable"/>).</summary>
     private readonly ConcurrentDictionary<string, byte> _leftOut = new(StringComparer.Ordinal);
 
@@ -308,6 +311,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _scheduler?.RequestLocalRun();
         };
         _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
+        _syncNowProgress = new SyncNowProgress(OnActivityChanged);
         _itemStates.FailingChanged += OnActivityChanged;
         _openProblems = new OpenProblems(LocalPathOf);
         _openProblems.Changed += OnActivityChanged;
@@ -362,7 +366,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
         Looked: _changesCounted ? 0 : Volatile.Read(ref _lookedPercent),
-        Unsent: _changes.HasMoveOrDelete);
+        Unsent: _changes.HasMoveOrDelete,
+        Checked: _syncNowProgress.Percent);
 
     // Whether that was so when it was last told.
     private int _unsent;
@@ -1502,14 +1507,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
-        _allAskedFor = true;
-        int before;
-        do
+        _syncNowProgress.Begin();
+        try
         {
-            before = _askedForSoFar;
-            await scheduler.SyncNowAsync().ConfigureAwait(false);
+            _allAskedFor = true;
+            int before;
+            do
+            {
+                before = _askedForSoFar;
+                await scheduler.SyncNowAsync().ConfigureAwait(false);
+            }
+            while (_askedFor.Count > 0 && _askedForSoFar != before);
         }
-        while (_askedFor.Count > 0 && _askedForSoFar != before);
+        finally
+        {
+            _syncNowProgress.End();
+        }
     }
 
     /// <summary>
@@ -2352,6 +2365,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
+        _syncNowProgress.ToLookAt(listed.Where(directory => directory.Length == 0 || _pollSchedule.IsDue(directory)));
 
         // Not the top folder: the watch has it open, and every run lists it.
         _reads?.Follow(listed.Where(directory => directory.Length > 0).Select(LocalPathOf));
@@ -2586,7 +2600,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         using (await HoldAsync(_listingGate, cancellationToken).ConfigureAwait(false))
         {
-            return await RefreshDirectoryAsync(directory, cancellationToken).ConfigureAwait(false);
+            var found = await RefreshDirectoryAsync(directory, cancellationToken).ConfigureAwait(false);
+            _syncNowProgress.CameTo(directory);
+            return found;
         }
     }
 

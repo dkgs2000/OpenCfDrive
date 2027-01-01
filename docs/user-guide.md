@@ -205,14 +205,17 @@ choose **Theme** on the General page. Windows 10 has no dark mode for them.
 **Sync now**, on the Status page and in the icon's menu, makes the drive send
 your changes and ask the server about every folder it keeps up to date, right
 away instead of at their next turn. Use it when you know something changed on
-the server and don't want to wait. You can press it while the sync service
-runs and the drive is connected. While it works, the button and the menu say
+the server and don't want to wait. You can press it while the sync service runs
+and the drive is connected. While it works, the button and the menu say
 **Checking the server...**, and so does the icon when you point at it; you can
-still stop syncing meanwhile. When it's done, what changed on the server shows
-in the folders and under Recent activity. If the server can't be reached, the
-drive goes offline, and the Status page says why. Pressing **Sync now** while
-it's offline tries the server again at once. If the check itself couldn't
-finish, a message says so.
+still stop syncing meanwhile. A bar with a percentage, on the Status page, in
+the list of drives and in the window at the icon, shows how many of the folders
+it has checked. It stays at 0% while your changes are sent, which comes first,
+and can pause at a folder that takes the server long. When it's done, what
+changed on the server shows in the folders and under Recent activity. If the
+server can't be reached, the drive goes offline, and the Status page says why.
+Pressing **Sync now** while it's offline tries the server again at once. If the
+check itself couldn't finish, a message says so.
 
 **Settings** holds the drive's remote, folder and name. Changes take effect when
 you press **Save**; **Discard changes** puts back what's saved. Below them you

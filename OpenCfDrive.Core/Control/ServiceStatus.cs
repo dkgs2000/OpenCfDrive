@@ -74,9 +74,10 @@ public sealed record ServiceStatus(
 /// Deletes or renames made here wait to be sent; the numbers don't have those
 /// made since the current run began.
 /// </param>
+/// <param name="Checked">How far a "sync now" is with its look at the server, in percent; null when none is under way.</param>
 public sealed record SyncActivity(
     int Sending = 0, int Downloading = 0, int Waiting = 0, int Failing = 0, int Conflicts = 0, int HeldOpen = 0, bool Looking = false,
-    bool Unsent = false, int NotReceived = 0, int Looked = 0)
+    bool Unsent = false, int NotReceived = 0, int Looked = 0, int? Checked = null)
 {
     public static SyncActivity None { get; } = new();
 
